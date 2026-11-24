@@ -669,7 +669,7 @@ fn map_pages_locked(
                 })
             })
             .count();
-        if !map(physical, base + i * PAGE, run * PAGE, first.clone()) {
+        if !map_inner(physical, base + i * PAGE, run * PAGE, first.clone(), run == 1) {
             if run > 1 {
                 for k in 0..run {
                     let slice = Slice {
@@ -690,8 +690,10 @@ fn map_pages_locked(
 }
 
 /// One page at each address; null `pages`, or a page number 0, unmaps
-/// (the title passes 0 for addresses to clear). Coalesces contiguous runs
-/// under a single `physical()` + `title_memory_remapping()` lock.
+/// (the title passes 0 for addresses to clear). Holds one `physical()` +
+/// `title_memory_remapping()` lock across the batch while keeping each
+/// scatter entry an independent 64 KiB (`PAGE`) view so unmapping or remapping
+/// one page never temporarily unmaps unchanged neighboring views.
 pub extern "system" fn XMemMapPhysicalPagesScatter(
     addresses: *const *mut c_void,
     n: usize,
@@ -713,30 +715,20 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
     };
     let mut physical = physical();
     let _changing = victory_gpu::title_memory_remapping();
-    let mut i = 0;
-    while i < n {
-        let base = addrs[i] as usize;
-        let is_unmap = page_slice.is_none_or(|s| s[i] == 0);
-        let mut run = 1;
-        while i + run < n {
-            if Some(addrs[i + run] as usize) != base.checked_add(run * PAGE) {
-                break;
-            }
-            let next_unmap = page_slice.is_none_or(|s| s[i + run] == 0);
-            if next_unmap != is_unmap {
-                break;
-            }
-            run += 1;
+    for i in 0..n {
+        let addr = addrs[i] as usize;
+        unmap(&mut physical, addr, PAGE);
+        let page_num = page_slice.map_or(0, |s| s[i]);
+        if page_num == 0 {
+            continue;
         }
-        let sub_pages = if is_unmap {
-            None
-        } else {
-            page_slice.map(|s| &s[i..i + run])
+        let Some(slice) = physical.pages.get(&page_num).cloned() else {
+            tracing::warn!(page = page_num, "XMemMapPhysicalPagesScatter: unknown page");
+            return 0;
         };
-        if !map_pages_locked(&mut physical, base, run, sub_pages) {
+        if !map(&mut physical, addr, PAGE, slice) {
             return 0;
         }
-        i += run;
     }
     1
 }
@@ -779,6 +771,16 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
 /// Maps `slice` and the slices after it over `[base, base + len)`, which
 /// must lie in one placeholder.
 fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
+    map_inner(physical, base, len, slice, true)
+}
+
+fn map_inner(
+    physical: &mut Physical,
+    base: usize,
+    len: usize,
+    slice: Slice,
+    warn_on_fail: bool,
+) -> bool {
     // SAFETY: coalesce adjacent placeholders first when mapping a multi-page
     // run over previously split placeholders, then split around the range and
     // map the section; all act only on placeholders.
@@ -808,12 +810,14 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
         )
     };
     if view.Value as usize != base {
-        tracing::warn!(
-            address = format_args!("{base:#x}"),
-            len,
-            error = %std::io::Error::last_os_error(),
-            "mapping physical pages failed (not a placeholder?)"
-        );
+        if warn_on_fail {
+            tracing::warn!(
+                address = format_args!("{base:#x}"),
+                len,
+                error = %std::io::Error::last_os_error(),
+                "mapping physical pages failed (not a placeholder?)"
+            );
+        }
         return false;
     }
     if !commit(base, len) {
@@ -1428,10 +1432,18 @@ mod tests {
             XMemMapPhysicalPagesScatter(scattered_addrs.as_ptr(), 3, map_pages.as_ptr()),
             1
         );
-        // Second and third entries form one contiguous 2-page view.
+        // Each scatter entry maps its own independent 1-page view so unmapping a
+        // neighbor never tears down adjacent live views under concurrent worker reads.
         assert_eq!(
             physical().views.get(&(placeholder as usize)).map(|v| v.0),
-            Some(2 * PAGE)
+            Some(PAGE)
+        );
+        assert_eq!(
+            physical()
+                .views
+                .get(&(placeholder.wrapping_byte_add(PAGE) as usize))
+                .map(|v| v.0),
+            Some(PAGE)
         );
         assert_eq!(
             physical()
@@ -1500,6 +1512,10 @@ mod tests {
             assert_eq!(unsafe { (*addr).cast::<u8>().read() }, (idx + 41) as u8);
         }
         assert_eq!(XMemMapPhysicalPagesScatter(addrs.as_ptr(), 6, std::ptr::null()), 1);
+        // Contiguous multi-page XMemMapPhysicalPages also succeeds cleanly across split placeholders.
+        assert_eq!(XMemMapPhysicalPages(placeholder, 6, pages.as_ptr()), placeholder);
+        assert_eq!(query(addrs[5]).host.State, MEM_COMMIT);
+        assert_eq!(XMemMapPhysicalPages(placeholder, 6, std::ptr::null()), placeholder);
         assert_eq!(XMemFreePhysicalPages(6, pages.as_ptr()), 1);
     }
 }
