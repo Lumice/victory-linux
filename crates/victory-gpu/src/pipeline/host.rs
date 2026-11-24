@@ -217,10 +217,13 @@ impl GraphicsState {
         if !formats.iter().any(|&fmt| is_integer_rt_format(fmt)) {
             return blend;
         }
-        if !blend.IndependentBlendEnable.as_bool() && blend.RenderTarget[0].BlendEnable.as_bool() {
-            blend.IndependentBlendEnable = true.into();
-            let shared = blend.RenderTarget[0];
-            blend.RenderTarget[1..].fill(shared);
+        if !blend.IndependentBlendEnable.as_bool() {
+            blend.RenderTarget[0].LogicOpEnable = false.into();
+            if blend.RenderTarget[0].BlendEnable.as_bool() {
+                blend.IndependentBlendEnable = true.into();
+                let shared = blend.RenderTarget[0];
+                blend.RenderTarget[1..].fill(shared);
+            }
         }
         for (rt, &fmt) in blend.RenderTarget[..active].iter_mut().zip(formats) {
             if is_integer_rt_format(fmt) {
@@ -1043,6 +1046,26 @@ mod tests {
         assert!(!sanitized_indep.RenderTarget[0].BlendEnable.as_bool());
         assert!(!sanitized_indep.RenderTarget[0].LogicOpEnable.as_bool());
         assert!(sanitized_indep.RenderTarget[1].BlendEnable.as_bool());
+
+        let mut logic_shared = GraphicsState::default();
+        logic_shared.targets.NumRenderTargets = 2;
+        logic_shared.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        logic_shared.targets.RTFormats[1] = DXGI_FORMAT_R32_UINT;
+        logic_shared.blend.IndependentBlendEnable = false.into();
+        logic_shared.blend.RenderTarget[0].BlendEnable = false.into();
+        logic_shared.blend.RenderTarget[0].LogicOpEnable = true.into();
+        let sanitized_logic = logic_shared.host_blend();
+        assert!(!sanitized_logic.IndependentBlendEnable.as_bool());
+        assert!(!sanitized_logic.RenderTarget[0].LogicOpEnable.as_bool());
+        assert!(!sanitized_logic.RenderTarget[1].LogicOpEnable.as_bool());
+
+        logic_shared.blend.RenderTarget[0].BlendEnable = true.into();
+        let sanitized_both = logic_shared.host_blend();
+        assert!(sanitized_both.IndependentBlendEnable.as_bool());
+        assert!(sanitized_both.RenderTarget[0].BlendEnable.as_bool());
+        assert!(!sanitized_both.RenderTarget[0].LogicOpEnable.as_bool());
+        assert!(!sanitized_both.RenderTarget[1].BlendEnable.as_bool());
+        assert!(!sanitized_both.RenderTarget[1].LogicOpEnable.as_bool());
 
         let mut none_active = GraphicsState::default();
         none_active.targets.NumRenderTargets = 1;

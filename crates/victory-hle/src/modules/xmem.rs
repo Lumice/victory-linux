@@ -19,10 +19,14 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER,
     MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
-    MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
-    MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
-    SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQueryEx,
+    MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS,
+    MapViewOfFile3, MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE,
+    SEC_COMMIT, SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree,
+    VirtualQueryEx,
 };
+
+// winnt.h: `MEM_COALESCE_PLACEHOLDERS = 0x00000001` (lives in `Win32_System_SystemServices` in `windows-sys`).
+const MEM_COALESCE_PLACEHOLDERS: u32 = 0x0000_0001;
 use windows_sys::Win32::System::ProcessStatus::{
     K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
     PROCESS_MEMORY_COUNTERS,
@@ -318,22 +322,23 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     // whole reservation, or a header-prefixed block.
     unsafe {
         if attributes & ALLOC_32BIT != 0 {
-            let span = victory_gpu::allocation_span(address as usize);
-            if span != 0 && !victory_gpu::reading_on_this_thread() {
+            if !victory_gpu::reading_on_this_thread() {
                 let _changing = victory_gpu::title_memory_remapping();
-                victory_gpu::title_memory_freeing(address as usize, span);
-                if VirtualFree(address, 0, MEM_RELEASE) != 0 {
+                let span = victory_gpu::allocation_span(address as usize);
+                if span != 0 {
+                    victory_gpu::title_memory_freeing(address as usize, span);
+                }
+                if VirtualFree(address, 0, MEM_RELEASE) != 0 && span != 0 {
                     victory_gpu::title_memory_remapped(address as usize, span);
                 }
             } else {
-                if span != 0 && victory_gpu::reading_on_this_thread() {
+                let span = victory_gpu::allocation_span(address as usize);
+                if span != 0 {
                     tracing::warn!(
                         address = format_args!("{:#x}", address as usize),
                         span,
                         "XMemFreeDefault called while thread holds title_memory_reading"
                     );
-                }
-                if span != 0 {
                     victory_gpu::title_memory_freeing(address as usize, span);
                 }
                 if VirtualFree(address, 0, MEM_RELEASE) != 0 && span != 0 {
@@ -664,8 +669,20 @@ fn map_pages_locked(
                 })
             })
             .count();
-        if !map(physical, base + i * PAGE, run * PAGE, first) {
-            return false;
+        if !map(physical, base + i * PAGE, run * PAGE, first.clone()) {
+            if run > 1 {
+                for k in 0..run {
+                    let slice = Slice {
+                        section: Arc::clone(&first.section),
+                        index: first.index + k,
+                    };
+                    if !map(physical, base + (i + k) * PAGE, PAGE, slice) {
+                        return false;
+                    }
+                }
+            } else {
+                return false;
+            }
         }
         i += run;
     }
@@ -702,7 +719,7 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
         let is_unmap = page_slice.is_none_or(|s| s[i] == 0);
         let mut run = 1;
         while i + run < n {
-            if addrs[i + run] as usize != base + run * PAGE {
+            if Some(addrs[i + run] as usize) != base.checked_add(run * PAGE) {
                 break;
             }
             let next_unmap = page_slice.is_none_or(|s| s[i + run] == 0);
@@ -762,10 +779,17 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
 /// Maps `slice` and the slices after it over `[base, base + len)`, which
 /// must lie in one placeholder.
 fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
-    // SAFETY: splits the placeholder around the range (failing harmlessly
-    // when the range is the whole placeholder), then maps the section
-    // there; both act only on placeholders.
+    // SAFETY: coalesce adjacent placeholders first when mapping a multi-page
+    // run over previously split placeholders, then split around the range and
+    // map the section; all act only on placeholders.
     let view = unsafe {
+        if len > PAGE {
+            VirtualFree(
+                base as *mut c_void,
+                len,
+                MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS,
+            );
+        }
         VirtualFree(
             base as *mut c_void,
             len,
@@ -1444,5 +1468,38 @@ mod tests {
         );
         assert_eq!(query(mixed_addrs[0]).host.State, MEM_RESERVE);
         assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
+    }
+
+    #[test]
+    fn scatter_remap_coalesces_across_split_placeholders() {
+        let placeholder = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            8 * PAGE,
+            PAGES_64K,
+            GRAPHICS,
+            PAGE_NOACCESS,
+        );
+        assert!(!placeholder.is_null());
+        let pages = allocate(6);
+        let addrs: Vec<*mut c_void> = (0..6).map(|k| placeholder.wrapping_byte_add(k * PAGE)).collect();
+        // First map non-consecutive slices across 0..4 to split them into 1-page placeholders.
+        let split_pages = [pages[3], pages[1], pages[4], pages[0]];
+        assert_eq!(
+            XMemMapPhysicalPagesScatter(addrs.as_ptr(), 4, split_pages.as_ptr()),
+            1
+        );
+        // Now unmap and remap a single contiguous 6-page run across split (0..4) + untouched (4..6).
+        assert_eq!(XMemMapPhysicalPagesScatter(addrs.as_ptr(), 6, pages.as_ptr()), 1);
+        for (idx, addr) in addrs.iter().enumerate() {
+            assert_eq!(query(*addr).host.State, MEM_COMMIT);
+            // SAFETY: mapped 64 KiB page.
+            unsafe { (*addr).cast::<u8>().write((idx + 41) as u8) };
+        }
+        for (idx, addr) in addrs.iter().enumerate() {
+            // SAFETY: mapped 64 KiB page.
+            assert_eq!(unsafe { (*addr).cast::<u8>().read() }, (idx + 41) as u8);
+        }
+        assert_eq!(XMemMapPhysicalPagesScatter(addrs.as_ptr(), 6, std::ptr::null()), 1);
+        assert_eq!(XMemFreePhysicalPages(6, pages.as_ptr()), 1);
     }
 }

@@ -734,6 +734,7 @@ impl Staging {
                 };
                 drop(_mapped);
                 if !copied {
+                    last.asked = 0;
                     return 0;
                 }
                 let hash = blake3::hash(read);

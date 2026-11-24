@@ -157,6 +157,10 @@ pub fn loop_limit() -> u32 {
 ///   whether a barrier is what stops the card: with it no run can stand in
 ///   a barrier.
 ///
+pub fn host_max_wave() -> u32 {
+    lower::host_max_wave()
+}
+
 /// Part of the translation: the shader cache keys on it (`victory-gpu`'s
 /// does).
 pub fn group_sync() -> u8 {

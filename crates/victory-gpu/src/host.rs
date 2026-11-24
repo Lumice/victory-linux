@@ -5702,6 +5702,21 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     if title_dst {
         // The kernel writes the destination: it must not be guarded.
         crate::watch::writing(dst as usize, len);
+        let s = src as usize;
+        let d = dst as usize;
+        if d > s && d < s.saturating_add(len) {
+            let mut tmp = vec![0u8; len];
+            if read(src, tmp.as_mut_ptr(), len) {
+                write_mapped(dst, tmp.as_ptr(), len);
+                return;
+            }
+            if !ask_first && !crate::texture::committed(dst, len) {
+                return;
+            }
+            copy_mapped(tmp.as_mut_ptr(), src, len, false);
+            write_mapped(dst, tmp.as_ptr(), len);
+            return;
+        }
     }
     #[cfg(feature = "diagnostics")]
     let moved = std::time::Instant::now();
@@ -5825,9 +5840,6 @@ pub(crate) fn read_into_now(src: *const u8, dst: &mut [u8]) -> bool {
         let mut offset = 0;
         while offset < dst.len() {
             let chunk = (dst.len() - offset).min(INPROC_CHUNK);
-            let Some(_reading) = crate::watch::title_memory_reading_now() else {
-                return false;
-            };
             let s = src.wrapping_add(offset);
             let d = dst.as_mut_ptr().wrapping_add(offset);
             if !range_readable_by_query(s as usize, chunk)
@@ -7192,6 +7204,33 @@ mod dxc_and_fence {
                     .all(|&b| b == 0x33)
             );
             assert_ne!(VirtualFree(dst.cast(), 0, MEM_RELEASE), 0);
+        }
+    }
+
+    #[test]
+    fn copy_mapped_preserves_overlapping_forward_title_copy() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const PAGE: usize = 4096;
+        // SAFETY: private RW allocation released at the end of the test.
+        let buf = unsafe {
+            VirtualAlloc(std::ptr::null(), 3 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+        } as *mut u8;
+        assert!(!buf.is_null());
+        // SAFETY: committed 3 pages.
+        unsafe {
+            std::slice::from_raw_parts_mut(buf, PAGE).fill(0xAA);
+            std::slice::from_raw_parts_mut(buf.add(PAGE), PAGE).fill(0xBB);
+            std::slice::from_raw_parts_mut(buf.add(2 * PAGE), PAGE).fill(0xCC);
+            super::copy_mapped(buf.add(PAGE), buf, 2 * PAGE, true);
+            assert!(std::slice::from_raw_parts(buf.add(PAGE), PAGE).iter().all(|&b| b == 0xAA));
+            assert!(
+                std::slice::from_raw_parts(buf.add(2 * PAGE), PAGE)
+                    .iter()
+                    .all(|&b| b == 0xBB)
+            );
+            assert_ne!(VirtualFree(buf.cast(), 0, MEM_RELEASE), 0);
         }
     }
 }

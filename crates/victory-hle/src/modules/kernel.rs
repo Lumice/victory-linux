@@ -463,28 +463,33 @@ fn virtual_free_impl(
     }
     #[cfg(windows)]
     {
+        if !victory_gpu::reading_on_this_thread() {
+            let _changing = victory_gpu::title_memory_remapping();
+            let span = if size != 0 {
+                size
+            } else {
+                victory_gpu::allocation_span(address as usize)
+            };
+            if span != 0 {
+                victory_gpu::title_memory_freeing(address as usize, span);
+            }
+            let ok = forward(process);
+            if ok != 0 && span != 0 {
+                victory_gpu::title_memory_remapped(address as usize, span);
+            }
+            return ok;
+        }
         let span = if size != 0 {
             size
         } else {
             victory_gpu::allocation_span(address as usize)
         };
-        if span != 0 && !victory_gpu::reading_on_this_thread() {
-            let _changing = victory_gpu::title_memory_remapping();
-            victory_gpu::title_memory_freeing(address as usize, span);
-            let ok = forward(process);
-            if ok != 0 {
-                victory_gpu::title_memory_remapped(address as usize, span);
-            }
-            return ok;
-        }
-        if span != 0 && victory_gpu::reading_on_this_thread() {
+        if span != 0 {
             tracing::warn!(
                 address = format_args!("{:#x}", address as usize),
                 span,
                 "VirtualFree called while thread holds title_memory_reading"
             );
-        }
-        if span != 0 {
             victory_gpu::title_memory_freeing(address as usize, span);
         }
         let ok = forward(process);

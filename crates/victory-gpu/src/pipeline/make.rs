@@ -140,7 +140,9 @@ pub(crate) fn now(p: &Arc<Pending>) -> bool {
                 .spawn_scoped(scope, || p.make());
             match spawned {
                 Ok(handle) => {
-                    let _ = handle.join();
+                    if handle.join().is_err() {
+                        tracing::warn!("pipeline build worker panicked");
+                    }
                 }
                 Err(_) => p.make(),
             }

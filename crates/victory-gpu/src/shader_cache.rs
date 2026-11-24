@@ -54,8 +54,9 @@ fn build() -> &'static [u8; 32] {
         match exe {
             Ok(mut bytes) => {
                 bytes.extend_from_slice(&limit.to_le_bytes());
-                // Which group barriers wait is part of the translation too.
+                // Which group barriers wait and which host wave width is targeted.
                 bytes.push(victory_shader::emit::group_sync());
+                bytes.extend_from_slice(&victory_shader::emit::host_max_wave().to_le_bytes());
                 // So are the switches that pick the form of a wave64 program:
                 // without them here a run with `VICTORY_WAVE_WIDE=0` was
                 // served the translations an earlier run of the same
@@ -64,6 +65,7 @@ fn build() -> &'static [u8; 32] {
                     "VICTORY_WAVE_WIDE",
                     "VICTORY_WAVE_DEEP_SKIPS",
                     "VICTORY_WAVE_OWN_BITS",
+                    "VICTORY_WAVE_LOCAL",
                     "VICTORY_F16_NEAREST",
                 ] {
                     bytes.extend_from_slice(name.as_bytes());

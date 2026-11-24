@@ -674,6 +674,8 @@ pub(crate) fn on_wine() -> bool {
 
 thread_local! {
     static READING_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static READING_GUARD: std::cell::RefCell<Option<std::sync::RwLockReadGuard<'static, ()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Whether this thread currently holds a [`title_memory_reading`] guard.
@@ -683,17 +685,23 @@ pub fn reading_on_this_thread() -> bool {
 
 /// What a read of title memory in place holds ([`title_memory_reading`]).
 pub struct Reading {
-    _guard: Option<std::sync::RwLockReadGuard<'static, ()>>,
     _not_send: std::marker::PhantomData<*const ()>,
 }
 
 impl Drop for Reading {
     fn drop(&mut self) {
-        READING_DEPTH.with(|depth| {
+        let remaining = READING_DEPTH.with(|depth| {
             let prev = depth.get();
-            debug_assert_eq!(self._guard.is_some(), prev == 1);
-            depth.set(prev.saturating_sub(1));
+            debug_assert!(prev > 0, "Reading dropped with zero depth");
+            let next = prev.saturating_sub(1);
+            depth.set(next);
+            next
         });
+        if remaining == 0 {
+            READING_GUARD.with(|cell| {
+                cell.borrow_mut().take();
+            });
+        }
     }
 }
 
@@ -706,14 +714,15 @@ pub fn title_memory_reading() -> Reading {
     if depth > 0 {
         READING_DEPTH.with(|d| d.set(depth + 1));
         return Reading {
-            _guard: None,
             _not_send: std::marker::PhantomData,
         };
     }
     let guard = MAPPING.read().unwrap_or_else(|e| e.into_inner());
+    READING_GUARD.with(|cell| {
+        *cell.borrow_mut() = Some(guard);
+    });
     READING_DEPTH.with(|d| d.set(1));
     Reading {
-        _guard: Some(guard),
         _not_send: std::marker::PhantomData,
     }
 }
@@ -726,7 +735,6 @@ pub fn title_memory_reading_now() -> Option<Reading> {
     if depth > 0 {
         READING_DEPTH.with(|d| d.set(depth + 1));
         return Some(Reading {
-            _guard: None,
             _not_send: std::marker::PhantomData,
         });
     }
@@ -735,9 +743,11 @@ pub fn title_memory_reading_now() -> Option<Reading> {
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => return None,
     };
+    READING_GUARD.with(|cell| {
+        *cell.borrow_mut() = Some(guard);
+    });
     READING_DEPTH.with(|d| d.set(1));
     Some(Reading {
-        _guard: Some(guard),
         _not_send: std::marker::PhantomData,
     })
 }
@@ -788,20 +798,20 @@ pub(crate) fn try_copy_bytes(dst: *mut u8, src: *const u8, len: usize) -> bool {
         return true;
     }
     install();
-    struct RecoveryReset;
+    struct RecoveryReset(CopyRecovery);
     impl Drop for RecoveryReset {
         fn drop(&mut self) {
-            COPY_RECOVERY.with(|slot| slot.set(CopyRecovery::default()));
+            COPY_RECOVERY.with(|slot| slot.set(self.0));
         }
     }
     COPY_RECOVERY.with(|slot| {
-        let _reset = RecoveryReset;
+        let _reset = RecoveryReset(slot.get());
         let slot_ptr = slot.as_ptr().cast::<usize>();
         let ok: u32;
         // SAFETY: `slot_ptr` points to this thread's `[lo, hi, recover]` table.
         // Recording `[lo, hi)` strictly before `rep movsb` ensures any access
         // violation inside the copy instruction redirects RIP to `recover` via
-        // `on_write` and clears the slot cleanly.
+        // `on_write`, restoring any outer recovery slot on unwind/return.
         unsafe {
             std::arch::asm!(
                 "lea {tmp}, [rip + 20f]",
@@ -810,6 +820,7 @@ pub(crate) fn try_copy_bytes(dst: *mut u8, src: *const u8, len: usize) -> bool {
                 "mov qword ptr [{slot} + 8], {tmp}",
                 "lea {tmp}, [rip + 22f]",
                 "mov qword ptr [{slot} + 16], {tmp}",
+                "cld",
                 "20:",
                 "rep movsb",
                 "21:",
@@ -860,7 +871,9 @@ fn install() {
             // since this one faulted, and a copy may have guarded it again since
             // (then it is ours again, not read-only for some other reason).
             let mut g = guards();
-            if open(&mut g, at, at + 1) {
+            if let Some(end) = at.checked_add(1)
+                && open(&mut g, at, end)
+            {
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::GuardFaults, 1);
                 return EXCEPTION_CONTINUE_EXECUTION;
@@ -1318,9 +1331,12 @@ mod mapping_tests {
         let inner_now = super::title_memory_reading_now().expect("reentrant try_read");
         assert!(super::reading_on_this_thread());
         drop(inner_now);
-        drop(inner);
-        assert!(super::reading_on_this_thread());
+        // Dropping outer before inner must still keep `MAPPING` read-locked until `inner` drops.
         drop(outer);
+        assert!(super::reading_on_this_thread());
+        std::thread::sleep(Duration::from_millis(25));
+        assert!(!changed.load(Ordering::SeqCst));
+        drop(inner);
         assert!(!super::reading_on_this_thread());
         writer.join().unwrap();
         assert!(changed.load(Ordering::SeqCst));
