@@ -156,13 +156,6 @@ pub fn loop_limit() -> u32 {
 ///   them, so such programs compute wrong values). For one run that tells
 ///   whether a barrier is what stops the card: with it no run can stand in
 ///   a barrier.
-///
-pub fn host_max_wave() -> u32 {
-    lower::host_max_wave()
-}
-
-/// Part of the translation: the shader cache keys on it (`victory-gpu`'s
-/// does).
 pub fn group_sync() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("VICTORY_GROUP_SYNC").ok().as_deref().map(str::trim) {
@@ -170,6 +163,11 @@ pub fn group_sync() -> u8 {
         Some("1") => 1,
         _ => 2,
     })
+}
+
+/// Host wave width selected for this build (`victory-gpu` shader cache keys on it).
+pub fn host_max_wave() -> u32 {
+    lower::host_max_wave()
 }
 
 /// The clean-up passes that run over a translated program before it is

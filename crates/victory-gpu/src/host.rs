@@ -5705,12 +5705,12 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
         let s = src as usize;
         let d = dst as usize;
         if d > s && d < s.saturating_add(len) {
+            if !ask_first && !crate::texture::committed(dst, len) {
+                return;
+            }
             let mut tmp = vec![0u8; len];
             if read(src, tmp.as_mut_ptr(), len) {
                 write_mapped(dst, tmp.as_ptr(), len);
-                return;
-            }
-            if !ask_first && !crate::texture::committed(dst, len) {
                 return;
             }
             copy_mapped(tmp.as_mut_ptr(), src, len, false);
@@ -5829,9 +5829,9 @@ pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
     read(src, dst.as_mut_ptr(), dst.len())
 }
 
-/// Non-blocking [`read_into`] for `VICTORY_TEXTURE_NO_WAIT=1`: returns `false`
-/// immediately instead of blocking if `MAPPING` is currently held or waited on
-/// by a writer.
+/// Non-blocking [`read_into`] for `VICTORY_TEXTURE_NO_WAIT=1`: under Wine in-process
+/// copy, validates readable pages via `VirtualQuery` + VEH `try_copy_bytes` without
+/// blocking on `MAPPING`.
 pub(crate) fn read_into_now(src: *const u8, dst: &mut [u8]) -> bool {
     if dst.is_empty() {
         return true;
@@ -7230,6 +7230,27 @@ mod dxc_and_fence {
                     .iter()
                     .all(|&b| b == 0xBB)
             );
+            assert_ne!(VirtualFree(buf.cast(), 0, MEM_RELEASE), 0);
+        }
+    }
+
+    #[test]
+    fn copy_mapped_overlapping_forward_title_copy_skips_unmapped_dst_tail() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const PAGE: usize = 4096;
+        // SAFETY: private 3-page reservation with only pages 0..2 committed, released below.
+        let buf = unsafe { VirtualAlloc(std::ptr::null(), 3 * PAGE, MEM_RESERVE, PAGE_READWRITE) }
+            as *mut u8;
+        assert!(!buf.is_null());
+        unsafe {
+            assert!(!VirtualAlloc(buf.cast(), 2 * PAGE, MEM_COMMIT, PAGE_READWRITE).is_null());
+            std::slice::from_raw_parts_mut(buf, PAGE).fill(0xAA);
+            std::slice::from_raw_parts_mut(buf.add(PAGE), PAGE).fill(0xBB);
+            super::copy_mapped(buf.add(PAGE), buf, 2 * PAGE, true);
+            assert!(std::slice::from_raw_parts(buf, PAGE).iter().all(|&b| b == 0xAA));
+            assert!(std::slice::from_raw_parts(buf.add(PAGE), PAGE).iter().all(|&b| b == 0xBB));
             assert_ne!(VirtualFree(buf.cast(), 0, MEM_RELEASE), 0);
         }
     }
