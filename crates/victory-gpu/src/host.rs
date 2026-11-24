@@ -379,6 +379,100 @@ fn card_clock_watch(clock: &'static CardClock) {
     }
 }
 
+const FENCE_WARN_MS: u32 = 5_000;
+
+/// Waits on `event` in `slice_ms` intervals until signalled (`WAIT_OBJECT_0`)
+/// or `completed()` reaches `target`, invoking `on_slice(elapsed_ms, completed)`
+/// on each `WAIT_TIMEOUT`. Returns non-zero (`u32::MAX`) if D3D12 reports the
+/// device-removal fence sentinel (`u64::MAX`).
+///
+/// # Safety
+///
+/// `event` must be a valid Win32 event handle.
+unsafe fn wait_fence_event_with(
+    event: HANDLE,
+    target: u64,
+    slice_ms: u32,
+    mut completed: impl FnMut() -> u64,
+    mut on_slice: impl FnMut(u64, u64),
+) -> u32 {
+    const WAIT_OK: u32 = 0;
+    const WAIT_TIMED_OUT: u32 = 0x102;
+    const WAIT_DEVICE_REMOVED: u32 = u32::MAX;
+    let started = std::time::Instant::now();
+    loop {
+        // SAFETY: `event` is a valid Win32 event handle passed by caller.
+        let code = unsafe { WaitForSingleObject(event, slice_ms) }.0;
+        let done = completed();
+        if done == u64::MAX {
+            return WAIT_DEVICE_REMOVED;
+        }
+        if code == WAIT_OK || done >= target {
+            return WAIT_OK;
+        }
+        if code == WAIT_TIMED_OUT {
+            on_slice(started.elapsed().as_millis() as u64, done);
+            continue;
+        }
+        return code;
+    }
+}
+
+/// Waits for `event` (associated with `fence` reaching `target`) in
+/// `FENCE_WARN_MS` slices, emitting non-fatal periodic `tracing::warn!`
+/// breadcrumbs if a host GPU wait takes `>= 5_000 ms`.
+///
+/// # Safety
+///
+/// `event` must be a valid Win32 event handle associated with `fence` reaching `target`.
+unsafe fn wait_fence_event(
+    device: &ID3D12Device,
+    fence: &ID3D12Fence,
+    target: u64,
+    event: HANDLE,
+    what: &'static str,
+) {
+    let mut slices = 0u64;
+    // SAFETY: caller guarantees `event` is valid; `fence` and `device` are live D3D12 objects.
+    let code = unsafe {
+        wait_fence_event_with(
+            event,
+            target,
+            FENCE_WARN_MS,
+            // SAFETY: `fence` is a live `ID3D12Fence` (covered by enclosing `unsafe`).
+            || fence.GetCompletedValue(),
+            |elapsed_ms, completed| {
+                slices += 1;
+                // SAFETY: `device` is a live `ID3D12Device` (covered by enclosing `unsafe`).
+                let removed = device.GetDeviceRemovedReason();
+                tracing::warn!(
+                    what,
+                    elapsed_ms,
+                    target,
+                    completed,
+                    slices,
+                    removed = ?removed.err(),
+                    "host GPU fence wait still waiting"
+                );
+            },
+        )
+    };
+    if code != 0 {
+        // SAFETY: `fence` and `device` are live D3D12 objects.
+        let completed = unsafe { fence.GetCompletedValue() };
+        // SAFETY: `device` is a live `ID3D12Device`.
+        let removed = unsafe { device.GetDeviceRemovedReason() };
+        tracing::warn!(
+            what,
+            code,
+            target,
+            completed,
+            removed = ?removed.err(),
+            "host GPU fence wait ended without normal completion"
+        );
+    }
+}
+
 /// For the frame-rate line: [`CARD_CLOCK_US`] per frame, `ms` being the
 /// frame's time.
 fn card_clock_line(frames: f64, ms: f64) {
@@ -892,27 +986,281 @@ fn plane_pass() -> Option<&'static PlanePass> {
     .as_ref()
 }
 
-/// Compiles function `entry` of `source` for `target` with the system's
-/// compiler, as the indirect-argument clamp is (`crate::indirect`).
-pub(crate) fn compile(
+type DxcCreateInstanceFn = unsafe extern "system" fn(
+    *const windows::core::GUID,
+    *const windows::core::GUID,
+    *mut *mut std::ffi::c_void,
+) -> windows::core::HRESULT;
+
+struct DxcToolchain {
+    _dxil: usize,
+    _dxcompiler: usize,
+    create: DxcCreateInstanceFn,
+}
+
+fn wide_z(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn wide_path(p: &std::path::Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    p.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+}
+
+fn load_library_wide(wide: &[u16]) -> Option<usize> {
+    // SAFETY: `wide` is nul-terminated UTF-16; loaded handles are pinned for process lifetime.
+    let h = unsafe { windows_sys::Win32::System::LibraryLoader::LoadLibraryW(wide.as_ptr()) };
+    (!h.is_null()).then_some(h as usize)
+}
+
+fn load_dxil_first() -> (usize, Option<std::path::PathBuf>) {
+    if let Some(env_path) = std::env::var_os("VICTORY_DXIL").filter(|v| !v.is_empty()) {
+        let path = std::path::PathBuf::from(env_path);
+        if let Some(h) = load_library_wide(&wide_path(&path)) {
+            tracing::info!(path = %path.display(), "loaded dxil.dll from VICTORY_DXIL");
+            return (h, path.parent().map(std::path::Path::to_path_buf));
+        }
+        tracing::warn!(path = %path.display(), "VICTORY_DXIL did not load; continuing dxil.dll search");
+    }
+    if let Some(exe_dir) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+    {
+        let beside = exe_dir.join("dxil.dll");
+        if beside.is_file()
+            && let Some(h) = load_library_wide(&wide_path(&beside))
+        {
+            tracing::debug!(path = %beside.display(), "loaded dxil.dll beside executable");
+            return (h, Some(exe_dir));
+        }
+    }
+    if let Some(h) = load_library_wide(&wide_z("dxil.dll")) {
+        tracing::debug!("loaded dxil.dll via LoadLibraryW");
+        return (h, None);
+    }
+    (0, None)
+}
+
+fn dxc_toolchain() -> Option<&'static DxcToolchain> {
+    static TOOLCHAIN: OnceLock<Option<DxcToolchain>> = OnceLock::new();
+    TOOLCHAIN
+        .get_or_init(|| {
+            use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
+            let (mut dxil_h, dxil_dir) = load_dxil_first();
+            let exe_dir = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(std::path::Path::to_path_buf));
+
+            let mut candidates = Vec::new();
+            if let Some(env_dxc) = std::env::var_os("VICTORY_DXCOMPILER").filter(|v| !v.is_empty()) {
+                candidates.push(std::path::PathBuf::from(env_dxc));
+            }
+            if let Some(dir) = &dxil_dir {
+                candidates.push(dir.join("dxcompiler.dll"));
+            }
+            if let Some(dir) = &exe_dir
+                && dxil_dir.as_ref() != Some(dir)
+            {
+                candidates.push(dir.join("dxcompiler.dll"));
+            }
+
+            let resolve = |h: usize| -> Option<DxcCreateInstanceFn> {
+                // SAFETY: `h` is a valid loaded module handle; symbol is nul-terminated.
+                let proc = unsafe {
+                    GetProcAddress(h as *mut std::ffi::c_void, b"DxcCreateInstance\0".as_ptr())
+                }?;
+                // SAFETY: `DxcCreateInstance` matches `DxcCreateInstanceFn`.
+                Some(unsafe {
+                    std::mem::transmute::<unsafe extern "system" fn() -> isize, DxcCreateInstanceFn>(
+                        proc,
+                    )
+                })
+            };
+
+            for path in &candidates {
+                if !path.is_file() {
+                    continue;
+                }
+                if dxil_h == 0
+                    && let Some(dir) = path.parent()
+                {
+                    let sibling = dir.join("dxil.dll");
+                    if sibling.is_file()
+                        && let Some(h) = load_library_wide(&wide_path(&sibling))
+                    {
+                        dxil_h = h;
+                    }
+                }
+                if let Some(h) = load_library_wide(&wide_path(path))
+                    && let Some(create) = resolve(h)
+                {
+                    tracing::info!(
+                        path = %path.display(),
+                        dxil_loaded = dxil_h != 0,
+                        "loaded dxcompiler.dll"
+                    );
+                    return Some(DxcToolchain {
+                        _dxil: dxil_h,
+                        _dxcompiler: h,
+                        create,
+                    });
+                }
+            }
+
+            if let Some(h) = load_library_wide(&wide_z("dxcompiler.dll"))
+                && let Some(create) = resolve(h)
+            {
+                tracing::info!(dxil_loaded = dxil_h != 0, "loaded dxcompiler.dll from PATH");
+                return Some(DxcToolchain {
+                    _dxil: dxil_h,
+                    _dxcompiler: h,
+                    create,
+                });
+            }
+
+            tracing::warn!("dxcompiler.dll not found on disk; helper HLSL compilation will fall back to D3DCompile");
+            None
+        })
+        .as_ref()
+}
+
+/// Maps SM 5.x shader profiles used by helper shaders to SM 6.0 for DXC.
+pub(crate) fn dxc_target(target: &str) -> &str {
+    match target {
+        "cs_5_1" | "cs_5_0" => "cs_6_0",
+        "vs_5_1" | "vs_5_0" => "vs_6_0",
+        "ps_5_1" | "ps_5_0" => "ps_6_0",
+        other => other,
+    }
+}
+
+fn compile_with_dxc(
+    toolchain: &DxcToolchain,
     source: &str,
-    entry: windows::core::PCSTR,
-    target: windows::core::PCSTR,
+    name: &str,
+    entry: &str,
+    target: &str,
 ) -> windows::core::Result<Vec<u8>> {
+    use windows::Win32::Foundation::E_FAIL;
+    use windows::Win32::Graphics::Direct3D::Dxc::{
+        CLSID_DxcCompiler, DXC_CP_UTF8, DxcBuffer, IDxcBlob, IDxcCompiler3, IDxcIncludeHandler,
+        IDxcResult,
+    };
+    thread_local! {
+        static COMPILER: std::cell::RefCell<Option<IDxcCompiler3>> = const { std::cell::RefCell::new(None) };
+    }
+    let compiler = COMPILER.with(|cell| -> windows::core::Result<IDxcCompiler3> {
+        if let Some(existing) = cell.borrow().as_ref() {
+            return Ok(existing.clone());
+        }
+        let mut raw = std::ptr::null_mut();
+        // SAFETY: `toolchain.create` is resolved from pinned `dxcompiler.dll`; GUIDs and out pointer are valid.
+        let hr = unsafe { (toolchain.create)(&CLSID_DxcCompiler, &IDxcCompiler3::IID, &mut raw) };
+        if hr.is_err() || raw.is_null() {
+            return Err(windows::core::Error::from_hresult(if hr.is_err() {
+                hr
+            } else {
+                E_FAIL
+            }));
+        }
+        // SAFETY: `DxcCreateInstance` returned S_OK with an owning `IDxcCompiler3` pointer.
+        let instance = unsafe { IDxcCompiler3::from_raw(raw) };
+        *cell.borrow_mut() = Some(instance.clone());
+        Ok(instance)
+    })?;
+
+    let sm6 = dxc_target(target);
+    let args_wide = ["-E", entry, "-T", sm6, "-O3"].map(wide_z);
+    let arg_ptrs: [PCWSTR; 5] = std::array::from_fn(|i| PCWSTR(args_wide[i].as_ptr()));
+    let buf = DxcBuffer {
+        Ptr: source.as_ptr().cast(),
+        Size: source.len(),
+        Encoding: DXC_CP_UTF8.0,
+    };
+    // SAFETY: `buf` and `arg_ptrs` reference live buffers through `Compile`.
+    let result: IDxcResult =
+        unsafe { compiler.Compile(&buf, Some(&arg_ptrs), None::<&IDxcIncludeHandler>) }?;
+    // SAFETY: `result` is a live `IDxcResult`.
+    let status = unsafe { result.GetStatus() }?;
+    if status.is_err() {
+        // SAFETY: `result` is live; error blob buffer stays valid through `err`.
+        let errors = unsafe {
+            result.GetErrorBuffer().ok().map(|err| {
+                let ptr = err.GetBufferPointer().cast::<u8>();
+                let len = err.GetBufferSize();
+                let text = if ptr.is_null() || len == 0 {
+                    &[][..]
+                } else {
+                    std::slice::from_raw_parts(ptr, len)
+                };
+                String::from_utf8_lossy(text).trim_end_matches('\0').to_owned()
+            })
+        };
+        tracing::warn!(
+            shader = name,
+            entry,
+            target = sm6,
+            error = %errors.unwrap_or_default(),
+            "DXC shader compilation failed"
+        );
+        return Err(windows::core::Error::from_hresult(status));
+    }
+    // SAFETY: compilation succeeded; object blob bytes live through `blob`.
+    let mut bytes = unsafe {
+        let blob: IDxcBlob = result.GetResult()?;
+        let ptr = blob.GetBufferPointer().cast::<u8>();
+        let len = blob.GetBufferSize();
+        if ptr.is_null() || len == 0 {
+            Vec::new()
+        } else {
+            std::slice::from_raw_parts(ptr, len).to_vec()
+        }
+    };
+    if bytes.len() >= 20
+        && &bytes[..4] == b"DXBC"
+        && bytes[4..20] == [0u8; 16]
+    {
+        if let Ok(mut validator) = victory_shader::emit::validator::Validator::load(
+            victory_shader::emit::validator::Validator::default_path().as_deref(),
+        ) {
+            let _ = validator.validate(&mut bytes);
+        }
+        if bytes[4..20] == [0u8; 16] {
+            tracing::warn!(
+                shader = name,
+                entry,
+                target = sm6,
+                "DXC emitted an unsigned DXIL container (dxil.dll was not loaded)"
+            );
+        }
+    }
+    Ok(bytes)
+}
+
+fn compile_d3dcompile(
+    source: &str,
+    name: &str,
+    entry: &str,
+    target: &str,
+) -> windows::core::Result<Vec<u8>> {
+    use std::ffi::CString;
+    use windows::Win32::Foundation::E_FAIL;
     use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
     use windows::Win32::Graphics::Direct3D::ID3DBlob;
+    let to_cstr = |s: &str| CString::new(s).map_err(|_| windows::core::Error::from_hresult(E_FAIL));
+    let (c_name, c_entry, c_target) = (to_cstr(name)?, to_cstr(entry)?, to_cstr(target)?);
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
-    // SAFETY: the source and names live through the call; out pointers ours.
+    // SAFETY: `source` and C-strings live through `D3DCompile`; out pointers are ours.
     let compiled = unsafe {
         D3DCompile(
             source.as_ptr().cast(),
             source.len(),
-            windows::core::s!("victory"),
+            windows::core::PCSTR(c_name.as_ptr().cast()),
             None,
             None,
-            entry,
-            target,
+            windows::core::PCSTR(c_entry.as_ptr().cast()),
+            windows::core::PCSTR(c_target.as_ptr().cast()),
             0,
             0,
             &mut code,
@@ -921,23 +1269,73 @@ pub(crate) fn compile(
     };
     if let Err(e) = compiled {
         if let Some(errors) = errors {
-            // SAFETY: the blob's own bytes.
+            // SAFETY: the blob's own bytes live through `errors`.
             let text = unsafe {
-                std::slice::from_raw_parts(
-                    errors.GetBufferPointer().cast::<u8>(),
-                    errors.GetBufferSize(),
-                )
+                let ptr = errors.GetBufferPointer().cast::<u8>();
+                let len = errors.GetBufferSize();
+                if ptr.is_null() || len == 0 {
+                    &[][..]
+                } else {
+                    std::slice::from_raw_parts(ptr, len)
+                }
             };
-            tracing::warn!("a shader of ours: {}", String::from_utf8_lossy(text));
+            tracing::warn!(
+                shader = name,
+                entry,
+                target,
+                "a shader of ours: {}",
+                String::from_utf8_lossy(text)
+            );
         }
         return Err(e);
     }
     let code = code.ok_or_else(windows::core::Error::empty)?;
-    // SAFETY: the blob's own bytes.
+    // SAFETY: the blob's own bytes live through `code`.
     let bytes = unsafe {
-        std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize())
+        let ptr = code.GetBufferPointer().cast::<u8>();
+        let len = code.GetBufferSize();
+        if ptr.is_null() || len == 0 {
+            Vec::new()
+        } else {
+            std::slice::from_raw_parts(ptr, len).to_vec()
+        }
     };
-    Ok(bytes.to_vec())
+    Ok(bytes)
+}
+
+/// Compiles `entry` of `source` (`name` for diagnostics) using `dxcompiler.dll`
+/// (`IDxcCompiler3::Compile`, preloading `dxil.dll` for container signing),
+/// falling back to `D3DCompile` only if `dxcompiler.dll` is missing on disk.
+pub(crate) fn compile_hlsl(
+    source: &str,
+    name: &str,
+    entry: &str,
+    target: &str,
+) -> windows::core::Result<Vec<u8>> {
+    if let Some(toolchain) = dxc_toolchain() {
+        compile_with_dxc(toolchain, source, name, entry, target)
+    } else {
+        compile_d3dcompile(source, name, entry, target)
+    }
+}
+
+/// Compiles function `entry` of `source` for `target` via [`compile_hlsl`].
+pub(crate) fn compile(
+    source: &str,
+    entry: windows::core::PCSTR,
+    target: windows::core::PCSTR,
+) -> windows::core::Result<Vec<u8>> {
+    let cstr = |p: windows::core::PCSTR| -> windows::core::Result<String> {
+        if p.is_null() {
+            return Err(windows::core::Error::empty());
+        }
+        // SAFETY: callers pass valid nul-terminated ASCII/UTF-8 strings.
+        unsafe { std::ffi::CStr::from_ptr(p.0.cast()) }
+            .to_str()
+            .map(str::to_owned)
+            .map_err(|_| windows::core::Error::empty())
+    };
+    compile_hlsl(source, "victory", &cstr(entry)?, &cstr(target)?)
 }
 
 impl PlanePass {
@@ -2249,7 +2647,7 @@ fn late_helper() {
         // SAFETY: our fence and event.
         unsafe {
             if host.fence.SetEventOnCompletion(target, event).is_ok() {
-                WaitForSingleObject(event, INFINITE);
+                wait_fence_event(&host.device, &host.fence, target, event, "late helper");
             }
         }
         {
@@ -2388,7 +2786,7 @@ fn relay_worker() {
                 // SAFETY: the host's fence and this thread's event.
                 let waited = unsafe {
                     host.fence.SetEventOnCompletion(target, event).map(|()| {
-                        WaitForSingleObject(event, INFINITE);
+                        wait_fence_event(&host.device, &host.fence, target, event, "relay worker");
                     })
                 };
                 if waited.is_err() {
@@ -2903,38 +3301,16 @@ impl Host {
     }
 
     fn make_card_work(&self) -> windows::core::Result<CardWork> {
-        use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
-        use windows::Win32::Graphics::Direct3D::ID3DBlob;
-        let mut code: Option<ID3DBlob> = None;
-        // SAFETY: the source and names live through the call; the out
-        // pointer is ours.
-        unsafe {
-            D3DCompile(
-                CARD_COMPARE.as_ptr().cast(),
-                CARD_COMPARE.len(),
-                windows::core::s!("card compare"),
-                None,
-                None,
-                windows::core::s!("main"),
-                windows::core::s!("cs_5_1"),
-                0,
-                0,
-                &mut code,
-                None,
-            )?;
-        }
-        let code = code.ok_or_else(windows::core::Error::empty)?;
+        let bytes = compile_hlsl(CARD_COMPARE, "card compare", "main", "cs_5_1")?;
         let list = || self.make_prelude().ok_or_else(windows::core::Error::empty);
         // A megabyte of results: 262,144 pieces, 16 GB of declared ranges
         // in one submission.
         const RESULTS: u64 = 1 << 20;
         let (differs, data) = self.shared_buffer(RESULTS).ok_or_else(windows::core::Error::empty)?;
         name(&differs, || "card compare results".into());
-        // SAFETY: the blob's own bytes; the root signature is inside the
-        // shader.
+        // SAFETY: `bytes` holds compiled shader bytecode with an embedded root signature.
         unsafe {
-            let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
-            let root: ID3D12RootSignature = self.device.CreateRootSignature(0, bytes)?;
+            let root: ID3D12RootSignature = self.device.CreateRootSignature(0, &bytes)?;
             let pso: ID3D12PipelineState = self.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&root),
                 CS: D3D12_SHADER_BYTECODE {
@@ -3320,7 +3696,7 @@ impl Host {
                 self.card_sent();
                 self.queue.Signal(&fence, sent)?;
                 fence.SetEventOnCompletion(sent, event)?;
-                WaitForSingleObject(event, INFINITE);
+                wait_fence_event(&self.device, &fence, sent, event, "relay card back");
                 Ok(after)
             })()
         };
@@ -3536,7 +3912,7 @@ impl Host {
                     self.queue.Signal(&self.fence, *submitted)?;
                     self.fence.SetEventOnCompletion(*submitted, self.event)?;
                     let was_working = working(false);
-                    WaitForSingleObject(self.event, INFINITE);
+                    wait_fence_event(&self.device, &self.fence, *submitted, self.event, "card back");
                     stood(waiting);
                     working(was_working);
                     Ok(())
@@ -3751,7 +4127,7 @@ impl Host {
                     match self.fence.SetEventOnCompletion(*submitted, self.event) {
                         Ok(()) => {
                             working(false);
-                            WaitForSingleObject(self.event, INFINITE);
+                            wait_fence_event(&self.device, &self.fence, *submitted, self.event, "late settle");
                             stood(waiting);
                             working(true);
                         }
@@ -4033,7 +4409,7 @@ impl Host {
                 match waited {
                     Ok(()) => {
                         working(false);
-                        WaitForSingleObject(self.event, INFINITE);
+                        wait_fence_event(&self.device, &self.fence, *submitted, self.event, "host submit");
                         stood(started);
                         working(true);
                     }
@@ -5357,6 +5733,17 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
 /// After a failed bulk read into host memory, skip contiguous holes. Never
 /// cache the query across copies: the title may remap the same address.
 fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
+    if wine_inproc_copy() && !crate::watch::reading_on_this_thread() {
+        for_pieces(0, len, INPROC_CHUNK, |offset, chunk| {
+            let _reading = crate::watch::title_memory_reading();
+            read_sparse_chunk(src.wrapping_add(offset), dst.wrapping_add(offset), chunk);
+        });
+        return;
+    }
+    read_sparse_chunk(src, dst, len);
+}
+
+fn read_sparse_chunk(src: *const u8, dst: *mut u8, len: usize) {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, VirtualQuery,
     };
@@ -5371,7 +5758,7 @@ fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
         let n = (info.BaseAddress as usize).saturating_add(info.RegionSize)
             .saturating_sub(at as usize).min(remaining);
         if size != size_of_val(&info) || n == 0 {
-            read_pieces(at, to, remaining);
+            read_pieces_chunk(at, to, remaining);
             break;
         }
         if info.State != MEM_COMMIT || info.Protect == PAGE_NOACCESS {
@@ -5381,13 +5768,24 @@ fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
             unsafe { to.write_bytes(0, n) };
         } else if !read(at, to, n) {
             // A mapping may change between query and read.
-            read_pieces(at, to, n);
+            read_pieces_chunk(at, to, n);
         }
         offset += n;
     }
 }
 
 fn read_pieces(src: *const u8, dst: *mut u8, len: usize) {
+    if wine_inproc_copy() && !crate::watch::reading_on_this_thread() {
+        for_pieces(0, len, INPROC_CHUNK, |offset, chunk| {
+            let _reading = crate::watch::title_memory_reading();
+            read_pieces_chunk(src.wrapping_add(offset), dst.wrapping_add(offset), chunk);
+        });
+        return;
+    }
+    read_pieces_chunk(src, dst, len);
+}
+
+fn read_pieces_chunk(src: *const u8, dst: *mut u8, len: usize) {
     // Something is unmapped: page by page (64 KiB, then 4 KiB in a piece
     // that fails), zeros for what cannot be read.
     for_pieces(src as usize, len, 64 << 10, |at, n| {
@@ -5406,10 +5804,119 @@ fn read_pieces(src: *const u8, dst: *mut u8, len: usize) {
     });
 }
 
+/// Chunk size for in-process Wine copies so long copies release
+/// `title_memory_reading` between slices and do not starve remaps.
+const INPROC_CHUNK: usize = 4 << 20;
+
 /// Reads title memory at `src` into `dst`; false if a page of it is not
 /// readable.
 pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
     read(src, dst.as_mut_ptr(), dst.len())
+}
+
+/// Non-blocking [`read_into`] for `VICTORY_TEXTURE_NO_WAIT=1`: returns `false`
+/// immediately instead of blocking if `MAPPING` is currently held or waited on
+/// by a writer.
+pub(crate) fn read_into_now(src: *const u8, dst: &mut [u8]) -> bool {
+    if dst.is_empty() {
+        return true;
+    }
+    if wine_inproc_copy() {
+        let mut offset = 0;
+        while offset < dst.len() {
+            let chunk = (dst.len() - offset).min(INPROC_CHUNK);
+            let Some(_reading) = crate::watch::title_memory_reading_now() else {
+                return false;
+            };
+            let s = src.wrapping_add(offset);
+            let d = dst.as_mut_ptr().wrapping_add(offset);
+            if !range_readable_by_query(s as usize, chunk)
+                || !crate::watch::try_copy_bytes(d, s, chunk)
+            {
+                return false;
+            }
+            offset += chunk;
+        }
+        return true;
+    }
+    read_into(src, dst)
+}
+
+/// Whether title memory reads run in-process via `VirtualQuery` + VEH-guarded
+/// `rep movsb` (`VICTORY_WINE_INPROC_COPY`, defaults to `true` under Wine so
+/// copies avoid single-threaded `wineserver` IPC round-trips).
+pub(crate) fn wine_inproc_copy() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let enabled = match std::env::var_os("VICTORY_WINE_INPROC_COPY") {
+            Some(v) => v != "0",
+            None => crate::watch::on_wine(),
+        };
+        tracing::info!(enabled, wine = crate::watch::on_wine(), "in-process title memory copy");
+        enabled
+    })
+}
+
+/// Whether relay writes into title memory use in-process `try_copy_bytes`
+/// under Wine (`VICTORY_WINE_INPROC_WRITE`, defaults to `wine_inproc_copy()`).
+fn wine_inproc_write() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var_os("VICTORY_WINE_INPROC_WRITE") {
+        Some(v) => v != "0",
+        None => wine_inproc_copy(),
+    })
+}
+
+/// Whether `[start, start + len)` consists wholly of committed, readable pages
+/// according to `VirtualQuery` (answered in-process by Wine `ntdll`).
+pub(crate) fn range_readable_by_query(start: usize, len: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    if len == 0 {
+        return true;
+    }
+    let Some(end) = start.checked_add(len) else {
+        return false;
+    };
+    let mut p = start;
+    while p < end {
+        // SAFETY: plain output buffer filled by `VirtualQuery`.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: valid pointer to `MEMORY_BASIC_INFORMATION`.
+        let n = unsafe { VirtualQuery(p as *const _, &mut info, size_of_val(&info)) };
+        let next = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+        let readable = info.Protect & 0xEE != 0 && info.Protect & 0x101 == 0;
+        if n == 0 || info.RegionSize == 0 || next <= p || info.State != MEM_COMMIT || !readable {
+            return false;
+        }
+        p = next;
+    }
+    true
+}
+
+/// Whether `[start, start + len)` consists wholly of committed, writable pages
+/// according to `VirtualQuery`.
+fn range_writable_by_query(start: usize, len: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    if len == 0 {
+        return true;
+    }
+    let Some(end) = start.checked_add(len) else {
+        return false;
+    };
+    let mut p = start;
+    while p < end {
+        // SAFETY: plain output buffer filled by `VirtualQuery`.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: valid pointer to `MEMORY_BASIC_INFORMATION`.
+        let n = unsafe { VirtualQuery(p as *const _, &mut info, size_of_val(&info)) };
+        let next = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+        let writable = info.Protect & 0xCC != 0 && info.Protect & 0x101 == 0;
+        if n == 0 || info.RegionSize == 0 || next <= p || info.State != MEM_COMMIT || !writable {
+            return false;
+        }
+        p = next;
+    }
+    true
 }
 
 /// Copies `len` bytes from `src` to `dst` unless a source page is not
@@ -5417,6 +5924,29 @@ pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
 fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    if len == 0 {
+        return true;
+    }
+    if wine_inproc_copy() {
+        if crate::watch::reading_on_this_thread() {
+            return range_readable_by_query(src as usize, len)
+                && crate::watch::try_copy_bytes(dst, src, len);
+        }
+        let mut offset = 0;
+        while offset < len {
+            let chunk = (len - offset).min(INPROC_CHUNK);
+            let _reading = crate::watch::title_memory_reading();
+            let s = src.wrapping_add(offset);
+            let d = dst.wrapping_add(offset);
+            if !range_readable_by_query(s as usize, chunk)
+                || !crate::watch::try_copy_bytes(d, s, chunk)
+            {
+                return false;
+            }
+            offset += chunk;
+        }
+        return true;
+    }
     let mut done = 0;
     // SAFETY: the destination is mapped writable memory of `len` bytes; the
     // kernel checks the source.
@@ -5453,6 +5983,29 @@ fn direct_writes() -> bool {
 pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) {
     use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    if len == 0 {
+        return;
+    }
+    if wine_inproc_write() {
+        let try_write = |at: usize, n: usize| {
+            let from = src.wrapping_add(at - dst as usize);
+            range_writable_by_query(at, n) && crate::watch::try_copy_bytes(at as *mut u8, from, n)
+        };
+        for_pieces(dst as usize, len, INPROC_CHUNK, |chunk_at, chunk_len| {
+            let _reading = crate::watch::title_memory_reading();
+            if try_write(chunk_at, chunk_len) {
+                return;
+            }
+            for_pieces(chunk_at, chunk_len, 64 << 10, |at, n| {
+                if !try_write(at, n) {
+                    for_pieces(at, n, 4 << 10, |at, n| {
+                        try_write(at, n);
+                    });
+                }
+            });
+        });
+        return;
+    }
     let direct = direct_writes();
     let write = |at: usize, n: usize| {
         let from = src.wrapping_add(at - dst as usize);
@@ -5469,7 +6022,7 @@ pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) {
         // destination.
         unsafe { WriteProcessMemory(GetCurrentProcess(), at as _, from.cast(), n, &mut done) != 0 }
     };
-    if len == 0 || write(dst as usize, len) {
+    if write(dst as usize, len) {
         return;
     }
     for_pieces(dst as usize, len, 64 << 10, |at, n| {
@@ -5733,7 +6286,6 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         let slow = crate::watch::slow_asks();
         // Over the same frames as the counts above.
-        #[cfg(feature = "diagnostics")]
         let drops = crate::pipeline::take_drops();
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
@@ -5818,14 +6370,13 @@ impl Meter {
                 objects = crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed)
             );
             #[cfg(feature = "diagnostics")]
-            {
-                crate::copystat::log(std::mem::take(&mut self.copy_stats_frames) as f64);
-                for (why, n) in drops.iter().take(40) {
-                    tracing::info!(
-                        "dropped {:.1}/frame without a host pipeline: {why}",
-                        *n as f64 / frames
-                    );
-                }
+            crate::copystat::log(std::mem::take(&mut self.copy_stats_frames) as f64);
+            let limit = if cfg!(feature = "diagnostics") { 40 } else { 5 };
+            for (why, n) in drops.iter().take(limit) {
+                tracing::info!(
+                    "dropped {:.1}/frame without a host pipeline: {why}",
+                    *n as f64 / frames
+                );
             }
         }
         if self.caption.is_none() {
@@ -6478,5 +7029,169 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
             SIZE >> 20,
             before.as_secs_f64() / after.as_secs_f64()
         );
+    }
+}
+
+#[cfg(test)]
+mod dxc_and_fence {
+    fn dxbc_chunks(bytes: &[u8]) -> Option<Vec<[u8; 4]>> {
+        let u32_at = |at: usize| -> Option<usize> {
+            let b: [u8; 4] = bytes.get(at..at + 4)?.try_into().ok()?;
+            Some(u32::from_le_bytes(b) as usize)
+        };
+        if bytes.len() < 32 || bytes.get(..4) != Some(b"DXBC") || u32_at(24) != Some(bytes.len()) {
+            return None;
+        }
+        let count = u32_at(28)?;
+        let table_end = 32usize.checked_add(count.checked_mul(4)?)?;
+        if table_end > bytes.len() {
+            return None;
+        }
+        let mut fourccs = Vec::with_capacity(count);
+        for i in 0..count {
+            let off = u32_at(32 + i * 4)?;
+            let fourcc: [u8; 4] = bytes.get(off..off + 4)?.try_into().ok()?;
+            fourccs.push(fourcc);
+        }
+        Some(fourccs)
+    }
+
+    #[test]
+    fn dxc_target_maps_sm5_profiles_to_sm6() {
+        assert_eq!(super::dxc_target("cs_5_1"), "cs_6_0");
+        assert_eq!(super::dxc_target("vs_5_1"), "vs_6_0");
+        assert_eq!(super::dxc_target("ps_5_1"), "ps_6_0");
+        assert_eq!(super::dxc_target("cs_6_0"), "cs_6_0");
+        assert_eq!(super::dxc_target("ps_6_6"), "ps_6_6");
+    }
+
+    #[test]
+    fn dxbc_chunk_parser_reads_rts0_and_dxil_fourccs() {
+        let mut blob = vec![0u8; 56];
+        let total = (blob.len() as u32).to_le_bytes();
+        blob[0..4].copy_from_slice(b"DXBC");
+        blob[24..28].copy_from_slice(&total);
+        blob[28..32].copy_from_slice(&2u32.to_le_bytes());
+        blob[32..36].copy_from_slice(&40u32.to_le_bytes());
+        blob[36..40].copy_from_slice(&48u32.to_le_bytes());
+        blob[40..44].copy_from_slice(b"RTS0");
+        blob[48..52].copy_from_slice(b"DXIL");
+        let chunks = dxbc_chunks(&blob).expect("valid synthetic DXBC header");
+        assert_eq!(chunks, vec![*b"RTS0", *b"DXIL"]);
+    }
+
+    #[test]
+    fn compile_hlsl_produces_rts0_and_dxil_for_rwbyteaddressbuffer() {
+        const SRC: &str = "#define RS \"UAV(u0)\"\nRWByteAddressBuffer b : register(u0);\n[RootSignature(RS)]\n[numthreads(1, 1, 1)]\nvoid main() { b.Store(0, b.Load(0) + 1u); }\n";
+        let Some(toolchain) = super::dxc_toolchain() else {
+            return;
+        };
+        let bytes = super::compile_hlsl(SRC, "dxc test", "main", "cs_5_1")
+            .expect("dxcompiler.dll must compile RWByteAddressBuffer with [RootSignature]");
+        let chunks = dxbc_chunks(&bytes).expect("DXC output must be a valid DXBC container");
+        assert!(chunks.contains(b"RTS0"), "missing RTS0 root signature chunk: {chunks:?}");
+        assert!(chunks.contains(b"DXIL"), "missing DXIL chunk: {chunks:?}");
+        if toolchain._dxil != 0 {
+            assert_ne!(&bytes[4..20], &[0u8; 16], "dxil.dll must sign the DXIL container");
+        }
+    }
+
+    #[test]
+    fn fence_wait_logs_timeout_slices_until_signalled() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use windows::Win32::System::Threading::CreateEventW;
+        // SAFETY: creates an unnamed auto-reset Win32 event owned by this test.
+        let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
+            return;
+        };
+        let done = AtomicU64::new(0);
+        let mut slices = 0usize;
+        // SAFETY: `event` is a valid Win32 event created above.
+        let code = unsafe {
+            super::wait_fence_event_with(
+                event,
+                1,
+                1,
+                || done.load(Ordering::Relaxed),
+                |_, value| {
+                    assert_eq!(value, 0);
+                    slices += 1;
+                    if slices >= 2 {
+                        done.store(1, Ordering::Relaxed);
+                    }
+                },
+            )
+        };
+        assert_eq!(code, 0);
+        assert_eq!(slices, 2);
+        // SAFETY: closes the test event handle.
+        unsafe {
+            let _ = windows_sys::Win32::Foundation::CloseHandle(event.0);
+        }
+    }
+
+    #[test]
+    fn fence_wait_treats_u64_max_as_device_removal_not_completion() {
+        use windows::Win32::System::Threading::CreateEventW;
+        for initially_signalled in [false, true] {
+            // SAFETY: creates an unnamed auto-reset Win32 event owned by this test.
+            let Ok(event) = (unsafe { CreateEventW(None, false, initially_signalled, None) }) else {
+                return;
+            };
+            let mut slices = 0usize;
+            // SAFETY: `event` is a valid Win32 event created above.
+            let code = unsafe {
+                super::wait_fence_event_with(
+                    event,
+                    1,
+                    1,
+                    || u64::MAX,
+                    |_, _| slices += 1,
+                )
+            };
+            assert_ne!(code, 0, "u64::MAX fence sentinel must not report WAIT_OK");
+            assert_eq!(slices, 0);
+            // SAFETY: closes the test event handle.
+            unsafe {
+                let _ = windows_sys::Win32::Foundation::CloseHandle(event.0);
+            }
+        }
+    }
+
+    #[test]
+    fn write_mapped_writes_committed_pages_and_skips_unmapped_holes() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc,
+            VirtualFree,
+        };
+        const PAGE: usize = 4096;
+        // SAFETY: private allocation released at the end of the test.
+        let dst =
+            unsafe { VirtualAlloc(std::ptr::null(), 3 * PAGE, MEM_RESERVE, PAGE_NOACCESS) } as *mut u8;
+        assert!(!dst.is_null());
+        // Commit page 0 and page 2, leaving page 1 unmapped (reserved).
+        // SAFETY: pages inside the reservation just allocated.
+        unsafe {
+            assert_eq!(VirtualAlloc(dst.cast(), PAGE, MEM_COMMIT, PAGE_READWRITE), dst.cast());
+            assert_eq!(
+                VirtualAlloc(dst.add(2 * PAGE).cast(), PAGE, MEM_COMMIT, PAGE_READWRITE),
+                dst.add(2 * PAGE).cast()
+            );
+        }
+        let mut src = vec![0u8; 3 * PAGE];
+        src[..PAGE].fill(0x11);
+        src[PAGE..2 * PAGE].fill(0x22);
+        src[2 * PAGE..].fill(0x33);
+        super::write_mapped(dst, src.as_ptr(), src.len());
+        // SAFETY: pages 0 and 2 are committed read-write.
+        unsafe {
+            assert!(std::slice::from_raw_parts(dst, PAGE).iter().all(|&b| b == 0x11));
+            assert!(
+                std::slice::from_raw_parts(dst.add(2 * PAGE), PAGE)
+                    .iter()
+                    .all(|&b| b == 0x33)
+            );
+            assert_ne!(VirtualFree(dst.cast(), 0, MEM_RELEASE), 0);
+        }
     }
 }

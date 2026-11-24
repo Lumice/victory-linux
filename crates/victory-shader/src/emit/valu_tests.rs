@@ -1264,3 +1264,281 @@ fn v_cmp_class_f16_matches_rdna2() {
         );
     });
 }
+
+#[test]
+fn v_cvt_f32_f64_matches_ieee_and_rdna2() {
+    let vop1_v = build_valu_cs(&[vop1(0x00f, 0, vgpr(1))]);
+    let vop1_s = build_valu_cs(&[vop1(0x00f, 0, sgpr(0))]);
+    let vop1_lit = build_valu_cs(&[vop1(0x00f, 0, 0xFF), 0x4009_21FB]);
+    // v_cvt_f32_f64_e64 v0, -v[1:2] omod:2 clamp
+    let vop3_mod_shader =
+        build_valu_cs(&vop3_mod(0x18f, 0, vgpr(1), 0, 0, 0, 1, 1, true));
+    let vop3_abs_shader =
+        build_valu_cs(&vop3_mod(0x18f, 0, vgpr(1), 0, 0, 1, 0, 0, false));
+
+    let finite_and_inf: &[u64] = &[
+        0x0000_0000_0000_0000, // +0.0
+        0x8000_0000_0000_0000, // -0.0
+        0x0000_0000_0000_0001, // smallest +f64 subnormal -> +0.0
+        0x800F_FFFF_FFFF_FFFF, // largest -f64 subnormal -> -0.0
+        0x368F_FFFF_FFFF_FFFF, // just below 2^-150 -> +0.0
+        0x3690_0000_0000_0000, // 2^-150 (tie to even 0) -> +0.0
+        0xB690_0000_0000_0000, // -2^-150 -> -0.0
+        0x3690_0000_0000_0001, // just above 2^-150 -> smallest f32 subnormal
+        0xB690_0000_0000_0001, // just below -2^-150 -> -smallest f32 subnormal
+        0x36A0_0000_0000_0000, // 2^-149
+        0x36A8_0000_0000_0000, // 1.5 * 2^-149 (odd tie -> 2)
+        0x36B4_0000_0000_0000, // 2.5 * 2^-149 (even tie -> 2)
+        0x37E0_0000_8000_0000, // exp 894 even tie
+        0x37E0_0001_8000_0000, // exp 894 odd tie
+        0x37E0_0000_8000_0001, // exp 894 above tie
+        0x3800_0000_0000_0000, // 2^-127
+        0x380F_FFFF_DFFF_FFFF, // largest value rounding to subnormal
+        0x380F_FFFF_E000_0000, // subnormal-to-normal rounding boundary
+        0x3FF0_0000_1000_0000, // 1.0 + 2^-24 (even tie -> 1.0)
+        0x3FF0_0000_3000_0000, // 1.0 + 3*2^-24 (odd tie)
+        0x3FF0_0000_1000_0001, // just above tie
+        std::f64::consts::PI.to_bits(),
+        (-std::f64::consts::E).to_bits(),
+        0x47EF_FFFF_EFFF_FFFF, // rounds to f32::MAX
+        0x47EF_FFFF_F000_0000, // overflows to +inf
+        0xC7EF_FFFF_F000_0000, // overflows to -inf
+        0x47F0_0000_0000_0000, // 2^128 -> +inf
+        f64::MAX.to_bits(),
+        f64::MIN.to_bits(),
+        f64::INFINITY.to_bits(),
+        f64::NEG_INFINITY.to_bits(),
+    ];
+    let vgpr_in: Vec<[u32; 4]> = finite_and_inf
+        .iter()
+        .map(|&b| [b as u32, (b >> 32) as u32, 0, 0])
+        .collect();
+    run_cases(&vop1_v, &vgpr_in, |backend, i, _, got| {
+        let want = (f64::from_bits(finite_and_inf[i]) as f32).to_bits();
+        assert_eq!(
+            got, want,
+            "{backend}: v_cvt_f32_f64({:#018x}) = {got:#010x}, want {want:#010x}",
+            finite_and_inf[i],
+        );
+    });
+
+    let nans: &[u64] = &[
+        0x7FF8_0000_0000_0001, // +qNaN
+        0xFFF8_0000_0000_0000, // -qNaN
+        0x7FF0_0000_0000_0001, // +sNaN
+        0xFFF0_0000_0000_0001, // -sNaN
+    ];
+    let nan_in: Vec<[u32; 4]> = nans
+        .iter()
+        .map(|&b| [b as u32, (b >> 32) as u32, 0, 0])
+        .collect();
+    run_cases(&vop1_v, &nan_in, |backend, i, _, got| {
+        assert!(
+            f32::from_bits(got).is_nan() && got & 0x0040_0000 != 0,
+            "{backend}: v_cvt_f32_f64({:#018x}) = {got:#010x}, want qNaN",
+            nans[i],
+        );
+    });
+
+    let sgpr_cases: &[u64] = &[
+        1.0_f64.to_bits(),
+        (-2.5_f64).to_bits(),
+        0.0_f64.to_bits(),
+        (-0.0_f64).to_bits(),
+        std::f64::consts::PI.to_bits(),
+        f64::INFINITY.to_bits(),
+    ];
+    let sgpr_in: Vec<[u32; 4]> = sgpr_cases
+        .iter()
+        .map(|&b| [b as u32, (b >> 32) as u32, 0, 0])
+        .collect();
+    run_cases(&vop1_s, &sgpr_in, |backend, i, _, got| {
+        let want = (f64::from_bits(sgpr_cases[i]) as f32).to_bits();
+        assert_eq!(got, want, "{backend}: sgpr v_cvt_f32_f64 case {i}");
+    });
+
+    run_cases(&vop1_lit, &[[0; 4]], |backend, _, _, got| {
+        let want = (f64::from_bits(0x4009_21FB_0000_0000) as f32).to_bits();
+        assert_eq!(got, want, "{backend}: literal v_cvt_f32_f64");
+    });
+
+    for (code, want) in [
+        (128u16, 0.0_f32.to_bits()),
+        (240, 0.5_f32.to_bits()),
+        (241, (-0.5_f32).to_bits()),
+        (242, 1.0_f32.to_bits()),
+        (247, (-4.0_f32).to_bits()),
+        (248, 0x3E22_F983),
+    ] {
+        let shader = build_valu_cs(&[vop1(0x00f, 0, code)]);
+        run_cases(&shader, &[[0; 4]], |backend, _, _, got| {
+            assert_eq!(got, want, "{backend}: inline {code} v_cvt_f32_f64");
+        });
+    }
+
+    let inline_neg1 = build_valu_cs(&[vop1(0x00f, 0, 193)]);
+    run_cases(&inline_neg1, &[[0; 4]], |backend, _, _, got| {
+        assert!(
+            f32::from_bits(got).is_nan() && got & 0x8040_0000 == 0x8040_0000,
+            "{backend}: inline -1 v_cvt_f32_f64 = {got:#010x}, want -qNaN",
+        );
+    });
+
+    let abs_cases: &[(u64, u32)] = &[
+        ((-3.5_f64).to_bits(), 3.5_f32.to_bits()),
+        ((-0.0_f64).to_bits(), 0.0_f32.to_bits()),
+        (f64::NEG_INFINITY.to_bits(), f32::INFINITY.to_bits()),
+    ];
+    let abs_in: Vec<[u32; 4]> = abs_cases
+        .iter()
+        .map(|&(b, _)| [b as u32, (b >> 32) as u32, 0, 0])
+        .collect();
+    run_cases(&vop3_abs_shader, &abs_in, |backend, i, _, got| {
+        assert_eq!(got, abs_cases[i].1, "{backend}: abs v_cvt_f32_f64 case {i}");
+    });
+
+    let mod_cases: &[(u64, u32)] = &[
+        ((-0.25_f64).to_bits(), 0.5_f32.to_bits()),
+        ((-1.5_f64).to_bits(), 1.0_f32.to_bits()),
+        (0.5_f64.to_bits(), 0.0_f32.to_bits()),
+        (0x7FF8_0000_0000_0000, 0.0_f32.to_bits()),
+    ];
+    let mod_in: Vec<[u32; 4]> = mod_cases
+        .iter()
+        .map(|&(b, _)| [b as u32, (b >> 32) as u32, 0, 0])
+        .collect();
+    run_cases(&vop3_mod_shader, &mod_in, |backend, i, _, got| {
+        assert_eq!(got, mod_cases[i].1, "{backend}: neg+omod+clamp case {i}");
+    });
+}
+
+fn run_lanes_on_hardware(
+    shader: &HostShader,
+    cases: &[[u32; 4]],
+    lanes: usize,
+    mut check: impl FnMut(usize, [u32; 4], &[u32]),
+) {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else {
+        eprintln!("no SM 6.6 hardware device; a hardware-only case not run");
+        return;
+    };
+    let Ok((root, pso)) = host.compute_pipeline(shader) else {
+        eprintln!("the hardware device does not take this program; not run");
+        return;
+    };
+    for (i, &inputs) in cases.iter().enumerate() {
+        let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+        for u in &shader.user_data {
+            ud[u.index as usize] = match (u.root, u.slot) {
+                (RootType::Constants, 0) => inputs[u.dword as usize],
+                (RootType::Table, 1) => 0,
+                other => panic!("unexpected user data {other:?}"),
+            };
+        }
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![(0, Root::Constants(ud))],
+                    views: &[View::RawUav((lanes + 1) as u32)],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .unwrap_or_else(|e| panic!("hardware: dispatch failed: {e}"));
+        check(i, inputs, &out[0][1..=lanes]);
+    }
+}
+
+#[test]
+fn v_permlanex16_and_v_permlane16_exchange_within_halves() {
+    let vop3_opsel = |op: u16, vdst: u8, src0: u16, src1: u16, src2: u16, opsel: u8| {
+        let [w0, w1] = vop3(op, vdst, src0, src1, src2);
+        [w0 | (u32::from(opsel) & 0xF) << 11, w1]
+    };
+    let buffer_store_dword_offen = |vdata: u8, vaddr: u8, srsrc: u8, byte_off: u16| -> [u32; 2] {
+        [
+            0x38 << 26 | 0x1C << 18 | 1 << 12 | (u32::from(byte_off) & 0xFFF),
+            0x80 << 24 | ((u32::from(srsrc) >> 2) & 0x1F) << 16 | u32::from(vdata) << 8 | u32::from(vaddr),
+        ]
+    };
+
+    let build_perm = |op: u16| {
+        let mut body = vec![vop2(0x25, 5, 192, 0)]; // v5 = 64 + v0
+        body.extend(vop3_opsel(op, 6, vgpr(5), sgpr(0), sgpr(1), 0));
+        body.push(vop2(0x1a, 7, 130, 0)); // v7 = v0 << 2
+        body.extend(buffer_store_dword_offen(6, 7, 8, 4));
+        build_cs(&body, 32, 0)
+    };
+    let x16 = build_perm(0x378);
+    let same16 = build_perm(0x377);
+
+    run_lanes_on_hardware(
+        &x16,
+        &[
+            [0x7654_3210, 0xFEDC_BA98, 0, 0],
+            [0x89AB_CDEF, 0x0123_4567, 0, 0],
+            [0x3333_3333, 0xAAAA_AAAA, 0, 0],
+        ],
+        32,
+        |i, _, lanes| {
+            for (t, &got) in lanes.iter().enumerate() {
+                let want = match i {
+                    0 => 64 + (t ^ 16),
+                    1 => 64 + (t ^ 31),
+                    _ => 64 + ((t & 16) ^ 16) + if t & 8 == 0 { 3 } else { 10 },
+                };
+                assert_eq!(got, want as u32, "v_permlanex16 case {i} lane {t}");
+            }
+        },
+    );
+    run_lanes_on_hardware(
+        &same16,
+        &[[0x89AB_CDEF, 0x0123_4567, 0, 0]],
+        32,
+        |_, _, lanes| {
+            for (t, &got) in lanes.iter().enumerate() {
+                assert_eq!(got, 64 + (t ^ 15) as u32, "v_permlane16 lane {t}");
+            }
+        },
+    );
+
+    // Inactive source lanes under partial EXEC (`v0 < s2 = 24`): FI=0/BOUND_CTRL=0
+    // preserves old dst (96 + t), FI=0/BOUND_CTRL=1 writes 0, FI=1 fetches inactive.
+    for opsel in [0u8, 1, 2] {
+        let mut body = vec![
+            vop2(0x25, 5, 192, 0), // v5 = 64 + v0
+            vop2(0x25, 6, 160, 5), // v6 = 96 + v0
+            0x7D88_0002,           // v_cmp_gt_u32 vcc_lo, s2, v0
+            0xBE8D_3C6A,           // s_and_saveexec_b32 s13, vcc_lo
+        ];
+        body.extend(vop3_opsel(0x378, 6, vgpr(5), sgpr(0), sgpr(1), opsel));
+        body.push(0xBEFE_030D); // s_mov_b32 exec_lo, s13
+        body.push(vop2(0x1a, 7, 130, 0));
+        body.extend(buffer_store_dword_offen(6, 7, 8, 4));
+        let shader = build_cs(&body, 32, 0);
+        run_lanes_on_hardware(
+            &shader,
+            &[[0x7654_3210, 0xFEDC_BA98, 24, 0]],
+            32,
+            |_, _, lanes| {
+                for (t, &got) in lanes.iter().enumerate() {
+                    let want = if t >= 24 {
+                        96 + t
+                    } else if (8..16).contains(&t) {
+                        match opsel {
+                            0 => 96 + t,
+                            1 => 64 + t + 16,
+                            _ => 0,
+                        }
+                    } else {
+                        64 + (t ^ 16)
+                    };
+                    assert_eq!(got, want as u32, "v_permlanex16 opsel={opsel} lane {t}");
+                }
+            },
+        );
+    }
+}

@@ -610,29 +610,136 @@ pub struct Remapping(#[allow(dead_code)] std::sync::RwLockWriteGuard<'static, ()
 /// place is under way and none begins ([`title_memory_reading`]). Taken
 /// around the whole change, the unmapping and the mapping again.
 pub fn title_memory_remapping() -> Remapping {
+    if reading_on_this_thread() {
+        tracing::error!(
+            "title_memory_remapping called on a thread already holding title_memory_reading"
+        );
+        debug_assert!(
+            !reading_on_this_thread(),
+            "title_memory_remapping would self-deadlock on title_memory_reading"
+        );
+    }
     Remapping(MAPPING.write().unwrap_or_else(|e| e.into_inner()))
 }
 
+/// Returns the byte span starting at `address` across all contiguous non-free
+/// virtual regions sharing the same `AllocationBase` (used when `VirtualFree`
+/// releases a whole partly-committed reservation with `size == 0`).
+pub fn allocation_span(address: usize) -> usize {
+    use windows_sys::Win32::System::Memory::{MEM_FREE, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    if address == 0 {
+        return 0;
+    }
+    // SAFETY: plain output buffer filled by `VirtualQuery`.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: valid pointer to `MEMORY_BASIC_INFORMATION`.
+    if unsafe { VirtualQuery(address as *const _, &mut info, size_of_val(&info)) } == 0
+        || info.State == MEM_FREE
+        || info.RegionSize == 0
+    {
+        return 0;
+    }
+    let alloc_base = info.AllocationBase as usize;
+    let mut p = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+    loop {
+        // SAFETY: plain output buffer filled by `VirtualQuery`.
+        let mut next_info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: valid pointer to `MEMORY_BASIC_INFORMATION`.
+        let n = unsafe { VirtualQuery(p as *const _, &mut next_info, size_of_val(&next_info)) };
+        let next = (next_info.BaseAddress as usize).saturating_add(next_info.RegionSize);
+        if n == 0
+            || next_info.State == MEM_FREE
+            || next_info.AllocationBase as usize != alloc_base
+            || next <= p
+        {
+            break;
+        }
+        p = next;
+    }
+    p.saturating_sub(address)
+}
+
+/// Whether we run under Wine (its ntdll exports `wine_get_version`).
+pub(crate) fn on_wine() -> bool {
+    static WINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WINE.get_or_init(|| {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        // SAFETY: plain lookups in ntdll, always loaded.
+        unsafe {
+            let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+            !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+        }
+    })
+}
+
+thread_local! {
+    static READING_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether this thread currently holds a [`title_memory_reading`] guard.
+pub fn reading_on_this_thread() -> bool {
+    READING_DEPTH.with(|depth| depth.get() > 0)
+}
+
 /// What a read of title memory in place holds ([`title_memory_reading`]).
-pub struct Reading(#[allow(dead_code)] std::sync::RwLockReadGuard<'static, ()>);
+pub struct Reading {
+    _guard: Option<std::sync::RwLockReadGuard<'static, ()>>,
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        READING_DEPTH.with(|depth| {
+            let prev = depth.get();
+            debug_assert_eq!(self._guard.is_some(), prev == 1);
+            depth.set(prev.saturating_sub(1));
+        });
+    }
+}
 
 /// For reading title memory in place: until what it returns is dropped,
 /// the runtime changes no mapping, so memory found mapped stays mapped.
-/// Not to be taken twice by one thread, nor held across anything that
-/// maps title memory.
+/// Reentrant on the same thread so nested readers do not deadlock behind a
+/// waiting writer.
 pub fn title_memory_reading() -> Reading {
-    Reading(MAPPING.read().unwrap_or_else(|e| e.into_inner()))
+    let depth = READING_DEPTH.with(|d| d.get());
+    if depth > 0 {
+        READING_DEPTH.with(|d| d.set(depth + 1));
+        return Reading {
+            _guard: None,
+            _not_send: std::marker::PhantomData,
+        };
+    }
+    let guard = MAPPING.read().unwrap_or_else(|e| e.into_inner());
+    READING_DEPTH.with(|d| d.set(1));
+    Reading {
+        _guard: Some(guard),
+        _not_send: std::marker::PhantomData,
+    }
 }
 
 /// [`title_memory_reading`] if it can be had at once: `None` while the
 /// runtime changes a mapping (or waits to), for a caller that has another
 /// way to read and would rather not wait.
 pub fn title_memory_reading_now() -> Option<Reading> {
-    match MAPPING.try_read() {
-        Ok(guard) => Some(Reading(guard)),
-        Err(std::sync::TryLockError::Poisoned(e)) => Some(Reading(e.into_inner())),
-        Err(std::sync::TryLockError::WouldBlock) => None,
+    let depth = READING_DEPTH.with(|d| d.get());
+    if depth > 0 {
+        READING_DEPTH.with(|d| d.set(depth + 1));
+        return Some(Reading {
+            _guard: None,
+            _not_send: std::marker::PhantomData,
+        });
     }
+    let guard = match MAPPING.try_read() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    READING_DEPTH.with(|d| d.set(1));
+    Some(Reading {
+        _guard: Some(guard),
+        _not_send: std::marker::PhantomData,
+    })
 }
 
 /// The runtime mapped or unmapped title memory `[at, at + len)`: what it
@@ -659,10 +766,81 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     }
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CopyRecovery {
+    lo: usize,
+    hi: usize,
+    recover: usize,
+}
+
+thread_local! {
+    static COPY_RECOVERY: std::cell::Cell<CopyRecovery> =
+        const { std::cell::Cell::new(CopyRecovery { lo: 0, hi: 0, recover: 0 }) };
+}
+
+/// Copies `len` bytes from `src` to `dst` in-process under this thread's
+/// vectored recovery handler, returning `false` cleanly if any read or write
+/// faults on unmapped/protected memory.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn try_copy_bytes(dst: *mut u8, src: *const u8, len: usize) -> bool {
+    if len == 0 {
+        return true;
+    }
+    install();
+    struct RecoveryReset;
+    impl Drop for RecoveryReset {
+        fn drop(&mut self) {
+            COPY_RECOVERY.with(|slot| slot.set(CopyRecovery::default()));
+        }
+    }
+    COPY_RECOVERY.with(|slot| {
+        let _reset = RecoveryReset;
+        let slot_ptr = slot.as_ptr().cast::<usize>();
+        let ok: u32;
+        // SAFETY: `slot_ptr` points to this thread's `[lo, hi, recover]` table.
+        // Recording `[lo, hi)` strictly before `rep movsb` ensures any access
+        // violation inside the copy instruction redirects RIP to `recover` via
+        // `on_write` and clears the slot cleanly.
+        unsafe {
+            std::arch::asm!(
+                "lea {tmp}, [rip + 20f]",
+                "mov qword ptr [{slot}], {tmp}",
+                "lea {tmp}, [rip + 21f]",
+                "mov qword ptr [{slot} + 8], {tmp}",
+                "lea {tmp}, [rip + 22f]",
+                "mov qword ptr [{slot} + 16], {tmp}",
+                "20:",
+                "rep movsb",
+                "21:",
+                "mov eax, 1",
+                "jmp 23f",
+                "22:",
+                "xor eax, eax",
+                "23:",
+                slot = in(reg) slot_ptr,
+                tmp = out(reg) _,
+                inout("rdi") dst => _,
+                inout("rsi") src => _,
+                inout("rcx") len => _,
+                out("eax") ok,
+            );
+        }
+        ok != 0
+    })
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub(crate) fn try_copy_bytes(_dst: *mut u8, _src: *const u8, len: usize) -> bool {
+    len == 0
+}
+
 /// Registers the handler that takes writes to guarded blocks, once, ahead
 /// of the crash reporter's.
 fn install() {
-    use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
+    use windows_sys::Win32::Foundation::{
+        EXCEPTION_ACCESS_VIOLATION, EXCEPTION_IN_PAGE_ERROR, NTSTATUS,
+    };
     use windows_sys::Win32::System::Diagnostics::Debug::{
         AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH,
         EXCEPTION_POINTERS,
@@ -671,27 +849,41 @@ fn install() {
         // SAFETY: the system passes the exception being dispatched.
         let r = unsafe { &*(*info).ExceptionRecord };
         const WRITE: usize = 1;
-        if r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS
-            || r.NumberParameters < 2
-            || r.ExceptionInformation[0] != WRITE
-        {
+        let is_av = r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS;
+        let is_in_page = r.ExceptionCode == EXCEPTION_IN_PAGE_ERROR as NTSTATUS;
+        if !is_av && !is_in_page {
             return EXCEPTION_CONTINUE_SEARCH;
         }
-        let at = r.ExceptionInformation[1];
-        // Held across both checks: another thread may have opened the block
-        // since this one faulted, and a copy may have guarded it again since
-        // (then it is ours again, not read-only for some other reason).
-        let mut g = guards();
-        if open(&mut g, at, at + 1) {
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::GuardFaults, 1);
-            return EXCEPTION_CONTINUE_EXECUTION;
+        if is_av && r.NumberParameters >= 2 && r.ExceptionInformation[0] == WRITE {
+            let at = r.ExceptionInformation[1];
+            // Held across both checks: another thread may have opened the block
+            // since this one faulted, and a copy may have guarded it again since
+            // (then it is ours again, not read-only for some other reason).
+            let mut g = guards();
+            if open(&mut g, at, at + 1) {
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::GuardFaults, 1);
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+            if writable(at) {
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
         }
-        if writable(at) {
-            EXCEPTION_CONTINUE_EXECUTION
-        } else {
-            EXCEPTION_CONTINUE_SEARCH
+        let recovery = COPY_RECOVERY.with(|slot| slot.get());
+        if recovery.lo != 0 {
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: `ContextRecord` is valid for active exception dispatch on x86_64.
+            unsafe {
+                let ctx = &mut *(*info).ContextRecord;
+                let rip = ctx.Rip as usize;
+                if rip >= recovery.lo && rip < recovery.hi {
+                    COPY_RECOVERY.with(|slot| slot.set(CopyRecovery::default()));
+                    ctx.Rip = recovery.recover as u64;
+                    return EXCEPTION_CONTINUE_EXECUTION;
+                }
+            }
         }
+        EXCEPTION_CONTINUE_SEARCH
     }
     static ONCE: std::sync::Once = std::sync::Once::new();
     // SAFETY: the handler only touches our guard state and protections.
@@ -1104,5 +1296,86 @@ mod mapping_tests {
         drop(changing);
         reader.join().unwrap();
         assert!(read.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn reentrant_reading_does_not_deadlock_behind_waiting_writer() {
+        let changed = Arc::new(AtomicBool::new(false));
+        let outer = title_memory_reading();
+        let (began, wait) = mpsc::channel();
+        let writer = {
+            let changed = changed.clone();
+            std::thread::spawn(move || {
+                began.send(()).unwrap();
+                let _changing = title_memory_remapping();
+                changed.store(true, Ordering::SeqCst);
+            })
+        };
+        wait.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!changed.load(Ordering::SeqCst));
+        let inner = title_memory_reading();
+        let inner_now = super::title_memory_reading_now().expect("reentrant try_read");
+        assert!(super::reading_on_this_thread());
+        drop(inner_now);
+        drop(inner);
+        assert!(super::reading_on_this_thread());
+        drop(outer);
+        assert!(!super::reading_on_this_thread());
+        writer.join().unwrap();
+        assert!(changed.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn try_copy_bytes_handles_committed_and_unmapped_faults_cleanly() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc,
+            VirtualFree,
+        };
+        const PAGE_SIZE: usize = 4096;
+        // SAFETY: private allocation freed at the end of the test.
+        let base = unsafe {
+            VirtualAlloc(std::ptr::null(), 2 * PAGE_SIZE, MEM_RESERVE, PAGE_NOACCESS)
+        } as *mut u8;
+        assert!(!base.is_null());
+        // SAFETY: commit only the first page; leave the second reserved.
+        let committed = unsafe { VirtualAlloc(base.cast(), PAGE_SIZE, MEM_COMMIT, PAGE_READWRITE) };
+        assert_eq!(committed, base.cast());
+        // SAFETY: first page is committed RW.
+        unsafe { std::slice::from_raw_parts_mut(base, PAGE_SIZE) }.fill(0xAB);
+
+        let mut dst = vec![0u8; 2 * PAGE_SIZE];
+        assert!(super::try_copy_bytes(dst.as_mut_ptr(), base, PAGE_SIZE));
+        assert!(dst[..PAGE_SIZE].iter().all(|&b| b == 0xAB));
+
+        // Reading across the uncommitted second page must recover via VEH and return false.
+        assert!(!super::try_copy_bytes(dst.as_mut_ptr(), base, 2 * PAGE_SIZE));
+        // Writing into an uncommitted destination page must also recover and return false.
+        let src = vec![0xCDu8; 2 * PAGE_SIZE];
+        assert!(!super::try_copy_bytes(base, src.as_ptr(), 2 * PAGE_SIZE));
+
+        // SAFETY: release our allocation.
+        assert_ne!(unsafe { VirtualFree(base.cast(), 0, MEM_RELEASE) }, 0);
+    }
+
+    #[test]
+    fn allocation_span_sums_partly_committed_reservation() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc,
+            VirtualFree,
+        };
+        const MIB: usize = 1 << 20;
+        const K64: usize = 64 << 10;
+        // SAFETY: private allocation freed at the end of the test.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), MIB, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+        assert_ne!(base, 0);
+        // SAFETY: commit only the first 64 KiB, splitting the reservation into two VirtualQuery regions.
+        assert_eq!(
+            unsafe { VirtualAlloc(base as *const _, K64, MEM_COMMIT, PAGE_READWRITE) } as usize,
+            base
+        );
+        assert_eq!(super::allocation_span(base), MIB);
+        // SAFETY: release the reservation.
+        assert_ne!(unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) }, 0);
     }
 }

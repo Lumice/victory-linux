@@ -68,9 +68,8 @@ impl Pending {
     }
 }
 
-/// Why a pipeline has no host pipeline (diagnostics): its shaders that do
-/// not translate, else "refused" or "being made"; `None` if it has one.
-#[cfg(feature = "diagnostics")]
+/// Why a pipeline has no host pipeline: its shaders that do not
+/// translate, else "refused" or "being made"; `None` if it has one.
 pub(crate) fn missing(p: &Pending) -> Option<String> {
     match p.made.get() {
         Some(Some(_)) => None,
@@ -133,7 +132,20 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
 /// Makes `p` on this thread if it is not made yet (waiting for a worker
 /// that is making it); whether it has a host pipeline.
 pub(crate) fn now(p: &Arc<Pending>) -> bool {
-    p.make();
+    if p.made.get().is_none() {
+        std::thread::scope(|scope| {
+            let spawned = std::thread::Builder::new()
+                .name("victory-pipeline-now".into())
+                .stack_size(64 << 20)
+                .spawn_scoped(scope, || p.make());
+            match spawned {
+                Ok(handle) => {
+                    let _ = handle.join();
+                }
+                Err(_) => p.make(),
+            }
+        });
+    }
     p.made.get().is_some_and(|made| made.is_some())
 }
 
@@ -301,6 +313,7 @@ fn workers() -> bool {
         for i in 0..workers {
             let spawned = std::thread::Builder::new()
                 .name(format!("victory-pipelines-{i}"))
+                .stack_size(64 << 20)
                 .spawn(|| {
                     // Below the title's own threads (loading, recording).
                     // SAFETY: a plain call on our own thread.

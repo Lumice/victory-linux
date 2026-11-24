@@ -89,6 +89,34 @@ impl Default for GraphicsState {
     }
 }
 
+/// True for integer RTV formats, where D3D12 forbids blending and logic ops.
+fn is_integer_rt_format(fmt: DXGI_FORMAT) -> bool {
+    matches!(
+        fmt,
+        DXGI_FORMAT_R32G32B32A32_UINT
+            | DXGI_FORMAT_R32G32B32A32_SINT
+            | DXGI_FORMAT_R32G32B32_UINT
+            | DXGI_FORMAT_R32G32B32_SINT
+            | DXGI_FORMAT_R16G16B16A16_UINT
+            | DXGI_FORMAT_R16G16B16A16_SINT
+            | DXGI_FORMAT_R32G32_UINT
+            | DXGI_FORMAT_R32G32_SINT
+            | DXGI_FORMAT_R10G10B10A2_UINT
+            | DXGI_FORMAT_R8G8B8A8_UINT
+            | DXGI_FORMAT_R8G8B8A8_SINT
+            | DXGI_FORMAT_R16G16_UINT
+            | DXGI_FORMAT_R16G16_SINT
+            | DXGI_FORMAT_R32_UINT
+            | DXGI_FORMAT_R32_SINT
+            | DXGI_FORMAT_R8G8_UINT
+            | DXGI_FORMAT_R8G8_SINT
+            | DXGI_FORMAT_R16_UINT
+            | DXGI_FORMAT_R16_SINT
+            | DXGI_FORMAT_R8_UINT
+            | DXGI_FORMAT_R8_SINT
+    )
+}
+
 impl GraphicsState {
     /// Takes in one subobject of a stream: its type, then its data at +4
     /// (+8 for those holding pointers).
@@ -180,6 +208,29 @@ impl GraphicsState {
         }
     }
 
+    /// Returns `self.blend` with blending disabled on any active integer
+    /// render target so D3D12 `CreateGraphicsPipelineState` accepts it.
+    pub(crate) fn host_blend(&self) -> D3D12_BLEND_DESC {
+        let mut blend = self.blend;
+        let active = self.targets.NumRenderTargets.min(8) as usize;
+        let formats = &self.targets.RTFormats[..active];
+        if !formats.iter().any(|&fmt| is_integer_rt_format(fmt)) {
+            return blend;
+        }
+        if !blend.IndependentBlendEnable.as_bool() && blend.RenderTarget[0].BlendEnable.as_bool() {
+            blend.IndependentBlendEnable = true.into();
+            let shared = blend.RenderTarget[0];
+            blend.RenderTarget[1..].fill(shared);
+        }
+        for (rt, &fmt) in blend.RenderTarget[..active].iter_mut().zip(formats) {
+            if is_integer_rt_format(fmt) {
+                rt.BlendEnable = false.into();
+                rt.LogicOpEnable = false.into();
+            }
+        }
+        blend
+    }
+
     /// Everything the state holds, as text: part of a pipeline's name in
     /// the library and of the key a title pipeline is started early by.
     pub(crate) fn describe(&self) -> String {
@@ -196,7 +247,7 @@ impl GraphicsState {
             .collect();
         format!(
             "{:?} {} {:?} {:?} {inputs:?} {} {} {:?} {} {:?}",
-            self.blend,
+            self.host_blend(),
             self.sample_mask,
             self.rasterizer,
             self.depth,
@@ -356,13 +407,13 @@ impl HostPipeline {
             stages.extend(find("pixel").map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL)));
             stages
         };
-        if mesh.is_some() && !host()?.mesh_shaders() {
+        let host = host()?;
+        if mesh.is_some() && !host.mesh_shaders() {
             return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
         }
         for (s, _) in &stages {
             s.translated()?;
         }
-        let host = host()?;
 
         // The root signature the translated shaders' bindings define.
         let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
@@ -594,6 +645,7 @@ impl HostPipeline {
                 Err(e) => tracing::warn!(error = %e, ?shaders, "no rectangle geometry stage"),
             }
         }
+        let blend = g.host_blend();
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             // SAFETY: a borrowed pointer the description never releases.
             pRootSignature: unsafe { std::mem::transmute_copy(&root) },
@@ -605,7 +657,7 @@ impl HostPipeline {
                     BytecodeLength: gs.len(),
                 }
             }),
-            BlendState: g.blend,
+            BlendState: blend,
             SampleMask: g.sample_mask,
             RasterizerState: g.rasterizer,
             DepthStencilState: g.depth,
@@ -675,7 +727,7 @@ impl HostPipeline {
             depth = ?g.depth,
             dsv = g.depth_format.0,
             targets = ?&g.targets.RTFormats[..g.targets.NumRenderTargets.min(8) as usize],
-            blend = ?g.blend.RenderTarget[0],
+            blend = ?blend.RenderTarget[0],
             cull = g.rasterizer.CullMode.0,
             "host graphics state"
         );
@@ -690,7 +742,7 @@ impl HostPipeline {
             inputs: g.elements(),
             rects: rect_gs.is_some(),
             state: {
-                let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
+                let (d, r, b) = (&g.depth, &g.rasterizer, &blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
                     format!(
                         "fail {} depth-fail {} pass {} func {}",
@@ -761,7 +813,7 @@ fn mesh_pipeline(
         root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
         ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms),
         ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
-        blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, g.blend),
+        blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, g.host_blend()),
         mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, g.sample_mask),
         raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
         depth: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth),
@@ -927,5 +979,80 @@ mod tests {
             super::super::library::LOADED.load(Ordering::Relaxed) > loaded,
             "the mesh pipeline was compiled again instead of loaded from the library"
         );
+    }
+
+    #[test]
+    fn integer_rt_sanitizes_shared_blend_and_cache_key() {
+        let mut g = GraphicsState::default();
+        g.targets.NumRenderTargets = 2;
+        g.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        g.targets.RTFormats[1] = DXGI_FORMAT_R32_UINT;
+        g.blend.IndependentBlendEnable = false.into();
+        g.blend.RenderTarget[0].BlendEnable = true.into();
+        g.blend.RenderTarget[0].RenderTargetWriteMask = 0x0f;
+
+        let sanitized = g.host_blend();
+        assert!(sanitized.IndependentBlendEnable.as_bool());
+        assert!(sanitized.RenderTarget[0].BlendEnable.as_bool());
+        assert_eq!(sanitized.RenderTarget[0].RenderTargetWriteMask, 0x0f);
+        assert!(!sanitized.RenderTarget[1].BlendEnable.as_bool());
+        assert!(!sanitized.RenderTarget[1].LogicOpEnable.as_bool());
+        assert_eq!(sanitized.RenderTarget[1].RenderTargetWriteMask, 0x0f);
+
+        let mut expected = GraphicsState::default();
+        expected.targets = g.targets;
+        expected.blend = sanitized;
+        assert_eq!(g.describe(), expected.describe());
+
+        let mut cleared_flag = GraphicsState::default();
+        cleared_flag.targets = g.targets;
+        cleared_flag.blend = sanitized;
+        cleared_flag.blend.RenderTarget[1].BlendEnable = true.into();
+        assert_eq!(g.describe(), cleared_flag.describe());
+
+        cleared_flag.targets.RTFormats[1] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        assert_ne!(g.describe(), cleared_flag.describe());
+    }
+
+    #[test]
+    fn integer_rt_respects_active_count_and_clears_independent_blend_flags() {
+        let mut g = GraphicsState::default();
+        g.targets.NumRenderTargets = 2;
+        g.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        g.targets.RTFormats[1] = DXGI_FORMAT_R16G16B16A16_SINT;
+        g.targets.RTFormats[3] = DXGI_FORMAT_R32G32B32A32_UINT;
+        g.blend.IndependentBlendEnable = false.into();
+        g.blend.RenderTarget[0].BlendEnable = true.into();
+
+        let sanitized = g.host_blend();
+        assert!(sanitized.IndependentBlendEnable.as_bool());
+        assert!(sanitized.RenderTarget[0].BlendEnable.as_bool());
+        assert!(!sanitized.RenderTarget[1].BlendEnable.as_bool());
+        assert!(sanitized.RenderTarget[3].BlendEnable.as_bool());
+
+        let mut indep = GraphicsState::default();
+        indep.targets.NumRenderTargets = 2;
+        indep.targets.RTFormats[0] = DXGI_FORMAT_R32_SINT;
+        indep.targets.RTFormats[1] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        indep.blend.IndependentBlendEnable = true.into();
+        indep.blend.RenderTarget[0].BlendEnable = true.into();
+        indep.blend.RenderTarget[0].LogicOpEnable = true.into();
+        indep.blend.RenderTarget[1].BlendEnable = true.into();
+
+        let sanitized_indep = indep.host_blend();
+        assert!(!sanitized_indep.RenderTarget[0].BlendEnable.as_bool());
+        assert!(!sanitized_indep.RenderTarget[0].LogicOpEnable.as_bool());
+        assert!(sanitized_indep.RenderTarget[1].BlendEnable.as_bool());
+
+        let mut none_active = GraphicsState::default();
+        none_active.targets.NumRenderTargets = 1;
+        none_active.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        none_active.targets.RTFormats[1] = DXGI_FORMAT_R32_UINT;
+        none_active.blend.IndependentBlendEnable = false.into();
+        none_active.blend.RenderTarget[0].BlendEnable = true.into();
+
+        let untouched = none_active.host_blend();
+        assert!(!untouched.IndependentBlendEnable.as_bool());
+        assert!(untouched.RenderTarget[0].BlendEnable.as_bool());
     }
 }

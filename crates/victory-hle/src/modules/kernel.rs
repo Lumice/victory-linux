@@ -8,6 +8,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::{CStr, c_void};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::{HleModule, HostPolicy, hle_export, registry, runtime};
 
@@ -229,44 +230,191 @@ pub extern "system" fn OutputDebugStringW(text: *const u16) {
     }
 }
 
+/// Set once the first process-ending HLE entry point starts recording, so
+/// nested calls from `detach_all`, `atexit`, or a title exception filter never
+/// re-enter logging or crash-file writes.
+static EXIT_RECORDED: AtomicBool = AtomicBool::new(false);
+
+/// Active depth of `report_unhandled` on any thread, so a title exception
+/// filter that ends the process skips recursive exit recording.
+static UNHANDLED_DEPTH: AtomicUsize = AtomicUsize::new(0);
+
+struct UnhandledGuard;
+
+impl UnhandledGuard {
+    fn enter() -> Option<Self> {
+        let prev = UNHANDLED_DEPTH.fetch_add(1, Ordering::AcqRel);
+        if prev == 0 {
+            Some(Self)
+        } else {
+            UNHANDLED_DEPTH.fetch_sub(1, Ordering::AcqRel);
+            None
+        }
+    }
+}
+
+impl Drop for UnhandledGuard {
+    fn drop(&mut self) {
+        UNHANDLED_DEPTH.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Claims the single process-ending exit record unless `detach_all` or
+/// `report_unhandled` is already tearing down the process.
+fn begin_process_exit() -> bool {
+    if UNHANDLED_DEPTH.load(Ordering::Acquire) != 0 || host::is_exiting() {
+        return false;
+    }
+    !EXIT_RECORDED.swap(true, Ordering::AcqRel)
+}
+
+#[inline(never)]
+fn record_process_exit(api: &str, code: Option<i64>, fatal: bool, from: &str) {
+    let summary = match code {
+        Some(code) => format!(
+            "VIctory: title called {api}(code={code} / {:#x}) from {from}",
+            code as u32
+        ),
+        None => format!("VIctory: title called {api}() (abort / exit code 3) from {from}"),
+    };
+    match (fatal, code) {
+        (true, Some(code)) => tracing::error!(api, code, from, "title terminates via fatal exit"),
+        (true, None) => tracing::error!(api, code = 3i32, from, "title aborts"),
+        (false, Some(code)) => tracing::warn!(api, code, from, "title exits"),
+        (false, None) => tracing::warn!(api, from, "title exits"),
+    }
+    if fatal || code != Some(0) {
+        host::log_fatal_crash(&summary);
+    } else {
+        host::log_crash(&summary);
+    }
+}
+
+/// Win32's `ExitProcess`: logs the exit code, caller backtrace and recent
+/// title debug output, then ends the process on the host.
+pub extern "system" fn ExitProcess(code: u32) -> ! {
+    if begin_process_exit() {
+        let from = host::callers();
+        record_process_exit("ExitProcess", Some(i64::from(code)), false, &from);
+    }
+    host::exit_process(code)
+}
+
 /// The CRT's `exit`, through which the title's entry point returns: logs
-/// the code and the caller, then exits on the host.
+/// the code and the caller, appends to the crash log, then exits on the host.
 pub extern "C" fn exit(code: i32) -> ! {
-    tracing::warn!(code, from = %host::callers(), "title exits");
+    if begin_process_exit() {
+        let from = host::callers();
+        record_process_exit("exit", Some(i64::from(code)), false, &from);
+    }
     host::exit(code)
 }
 
-/// The CRT's `abort` (also reached from `terminate`): logged like [`exit`].
+/// The CRT's `_exit` fast exit: logged and appended to the crash log like [`exit`].
+pub extern "C" fn _exit(code: i32) -> ! {
+    if begin_process_exit() {
+        let from = host::callers();
+        record_process_exit("_exit", Some(i64::from(code)), false, &from);
+    }
+    host::fast_exit(code)
+}
+
+/// The CRT's `_cexit` cleanup (returns without ending the process): logs the
+/// caller without tripping the process-ending guard, then forwards to host.
+pub extern "C" fn _cexit() {
+    if UNHANDLED_DEPTH.load(Ordering::Acquire) == 0
+        && !host::is_exiting()
+        && !EXIT_RECORDED.load(Ordering::Acquire)
+    {
+        tracing::warn!(from = %host::callers(), "title calls _cexit");
+    }
+    host::cexit();
+}
+
+/// The CRT's `quick_exit`: logged and appended to the crash log like [`exit`].
+pub extern "C" fn quick_exit(code: i32) -> ! {
+    if begin_process_exit() {
+        let from = host::callers();
+        record_process_exit("quick_exit", Some(i64::from(code)), false, &from);
+    }
+    host::quick_exit(code)
+}
+
+/// The CRT's `abort` (also reached from `terminate`): logged and recorded like [`exit`].
 pub extern "C" fn abort() -> ! {
-    tracing::error!(from = %host::callers(), "title aborts");
+    if begin_process_exit() {
+        let from = host::callers();
+        record_process_exit("abort", None, true, &from);
+    }
     host::abort()
 }
 
-/// The CRT's `terminate` and the STL's invalid-argument exit: logged, then
-/// the host's `abort`.
+/// The CRT's `terminate` and the STL's invalid-argument exit: logged and
+/// recorded, then the host's `abort`.
 pub extern "C" fn terminate() -> ! {
-    tracing::error!(from = %host::callers(), "title calls terminate");
+    if begin_process_exit() {
+        let from = host::callers();
+        record_process_exit("terminate", None, true, &from);
+    }
     host::abort()
 }
 
 /// See [`terminate`].
 pub extern "C" fn _invalid_parameter_noinfo_noreturn() -> ! {
-    tracing::error!(from = %host::callers(), "title passed an invalid parameter");
+    if begin_process_exit() {
+        let from = host::callers();
+        record_process_exit("_invalid_parameter_noinfo_noreturn", None, true, &from);
+    }
     host::abort()
+}
+
+/// Windows CRT `SIGABRT` signal number (`<signal.h>`).
+const SIGABRT: i32 = 22;
+
+/// The title's registered `SIGABRT` handler, kept behind our crash logger so
+/// CRT aborts always write `crashes.log` and flush `stderr`.
+static TITLE_SIGABRT_HANDLER: AtomicUsize = AtomicUsize::new(0);
+
+/// CRT `signal`: prevents title code from overwriting VIctory's `SIGABRT`
+/// crash handler while preserving the expected previous-handler return value.
+/// Non-`SIGABRT` signals forward to the host CRT.
+#[inline(never)]
+pub extern "C" fn signal(sig: i32, handler: usize) -> usize {
+    if sig == SIGABRT {
+        let prev = TITLE_SIGABRT_HANDLER.swap(handler, Ordering::AcqRel);
+        tracing::info!(
+            handler = format_args!("{handler:#x}"),
+            from = %host::callers(),
+            "title set SIGABRT handler (kept behind VIctory crash logger)"
+        );
+        host::reinstall_crt_abort_handlers();
+        return prev;
+    }
+    host::signal(sig, handler)
+}
+
+/// CRT `_set_abort_behavior`: keeps interactive abort dialogs and Watson fault
+/// reporting disabled so title CRT startup cannot re-enable them.
+#[inline(never)]
+pub extern "C" fn _set_abort_behavior(_flags: u32, _mask: u32) -> u32 {
+    0
 }
 
 /// The title's unhandled-exception filter. Ours stands in front of it and
 /// reports the crash first; the title still gets its own back.
-static TITLE_FILTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static TITLE_FILTER: AtomicUsize = AtomicUsize::new(0);
 
 pub extern "system" fn SetUnhandledExceptionFilter(filter: usize) -> usize {
     host::set_unhandled_exception_filter(report_unhandled);
-    TITLE_FILTER.swap(filter, std::sync::atomic::Ordering::AcqRel)
+    TITLE_FILTER.swap(filter, Ordering::AcqRel)
 }
 
 extern "system" fn report_unhandled(info: *const c_void) -> i32 {
+    let Some(_guard) = UnhandledGuard::enter() else {
+        return 0; // EXCEPTION_CONTINUE_SEARCH: avoid recursive reentry
+    };
     host::report_unhandled(info);
-    match TITLE_FILTER.load(std::sync::atomic::Ordering::Acquire) {
+    match TITLE_FILTER.load(Ordering::Acquire) {
         0 => 0, // EXCEPTION_CONTINUE_SEARCH
         filter => {
             type Filter = extern "system" fn(*const c_void) -> i32;
@@ -277,10 +425,84 @@ extern "system" fn report_unhandled(info: *const c_void) -> i32 {
     }
 }
 
-/// See [`exit`]; only the current process is logged.
+/// Title `VirtualFree`: synchronizes with GPU title-memory readers before releasing/decommitting.
+pub extern "system" fn VirtualFree(address: *mut c_void, size: usize, free_type: u32) -> i32 {
+    virtual_free_impl(None, address, size, free_type)
+}
+
+/// Title `VirtualFreeEx`: synchronizes with GPU title-memory readers when targeting self.
+pub extern "system" fn VirtualFreeEx(
+    process: *mut c_void,
+    address: *mut c_void,
+    size: usize,
+    free_type: u32,
+) -> i32 {
+    virtual_free_impl(Some(process), address, size, free_type)
+}
+
+fn virtual_free_impl(
+    process: Option<*mut c_void>,
+    address: *mut c_void,
+    size: usize,
+    free_type: u32,
+) -> i32 {
+    const MEM_DECOMMIT: u32 = 0x4000;
+    const MEM_RELEASE: u32 = 0x8000;
+    const MEM_PRESERVE_PLACEHOLDER: u32 = 0x0000_0002;
+    let is_self = process.is_none_or(host::is_current_process);
+    let forward = |p| match p {
+        Some(proc_handle) => host::virtual_free_ex(proc_handle, address, size, free_type),
+        None => host::virtual_free(address, size, free_type),
+    };
+    if !is_self
+        || address.is_null()
+        || (free_type & (MEM_DECOMMIT | MEM_RELEASE)) == 0
+        || (free_type & MEM_PRESERVE_PLACEHOLDER) != 0
+    {
+        return forward(process);
+    }
+    #[cfg(windows)]
+    {
+        let span = if size != 0 {
+            size
+        } else {
+            victory_gpu::allocation_span(address as usize)
+        };
+        if span != 0 && !victory_gpu::reading_on_this_thread() {
+            let _changing = victory_gpu::title_memory_remapping();
+            victory_gpu::title_memory_freeing(address as usize, span);
+            let ok = forward(process);
+            if ok != 0 {
+                victory_gpu::title_memory_remapped(address as usize, span);
+            }
+            return ok;
+        }
+        if span != 0 && victory_gpu::reading_on_this_thread() {
+            tracing::warn!(
+                address = format_args!("{:#x}", address as usize),
+                span,
+                "VirtualFree called while thread holds title_memory_reading"
+            );
+        }
+        if span != 0 {
+            victory_gpu::title_memory_freeing(address as usize, span);
+        }
+        let ok = forward(process);
+        if ok != 0 && span != 0 {
+            victory_gpu::title_memory_remapped(address as usize, span);
+        }
+        return ok;
+    }
+    #[cfg(not(windows))]
+    forward(process)
+}
+
+/// See [`exit`]; only self-targeted termination (`-1` or a handle to our PID)
+/// is logged and recorded in the crash log.
 pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 {
-    if process as isize == -1 {
-        tracing::warn!(code, from = %host::callers(), "title terminates the process");
+    if host::is_current_process(process) && begin_process_exit() {
+        let from = host::callers();
+        record_process_exit("TerminateProcess", Some(i64::from(code)), false, &from);
     }
     host::terminate_process(process, code)
 }
@@ -360,7 +582,9 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-core-processthreads-*",
             "api-ms-win-core-debug-*",
             "api-ms-win-core-errorhandling-*",
+            "api-ms-win-core-memory-*",
             "api-ms-win-crt-runtime-*",
+            "ucrtbase.dll",
         ],
         exports: vec![
             hle_export!(GetModuleHandleW),
@@ -374,12 +598,20 @@ pub(crate) fn module() -> HleModule {
             hle_export!(GetProcAddress),
             hle_export!(FreeLibrary),
             hle_export!(DisableThreadLibraryCalls),
+            hle_export!(VirtualFree),
+            hle_export!(VirtualFreeEx),
             hle_export!(OutputDebugStringA),
             hle_export!(OutputDebugStringW),
+            hle_export!(ExitProcess),
             hle_export!(exit),
+            hle_export!(_exit),
+            hle_export!(_cexit),
+            hle_export!(quick_exit),
             hle_export!(abort),
             hle_export!(terminate),
             hle_export!(_invalid_parameter_noinfo_noreturn),
+            hle_export!(signal),
+            hle_export!(_set_abort_behavior),
             hle_export!(TerminateProcess),
             hle_export!(SetUnhandledExceptionFilter),
         ],
@@ -402,11 +634,18 @@ mod host {
         DisableThreadLibraryCalls, GetModuleFileNameA, GetModuleFileNameW, GetModuleHandleA,
         GetModuleHandleW, GetProcAddress, LoadLibraryExA, LoadLibraryExW,
     };
-    use windows_sys::Win32::System::Threading::TerminateProcess;
+    use windows_sys::Win32::System::Memory::{VirtualFree, VirtualFreeEx};
+    use windows_sys::Win32::System::Threading::{
+        ExitProcess, GetCurrentProcessId, GetProcessId, TerminateProcess,
+    };
 
     unsafe extern "C" {
         #[link_name = "exit"]
         fn crt_exit(code: i32) -> !;
+        #[link_name = "_exit"]
+        fn crt_fast_exit(code: i32) -> !;
+        #[link_name = "_cexit"]
+        fn crt_cexit();
         #[link_name = "abort"]
         fn crt_abort() -> !;
     }
@@ -471,9 +710,66 @@ mod host {
         }
     }
 
+    pub(super) fn virtual_free(address: *mut c_void, size: usize, free_type: u32) -> i32 {
+        // SAFETY: forwarding the title's own arguments.
+        unsafe { VirtualFree(address, size, free_type) }
+    }
+
+    pub(super) fn virtual_free_ex(
+        process: *mut c_void,
+        address: *mut c_void,
+        size: usize,
+        free_type: u32,
+    ) -> i32 {
+        // SAFETY: forwarding the title's own arguments.
+        unsafe { VirtualFreeEx(process, address, size, free_type) }
+    }
+
+    pub(super) fn exit_process(code: u32) -> ! {
+        // SAFETY: see above.
+        unsafe { ExitProcess(code) }
+    }
+
     pub(super) fn exit(code: i32) -> ! {
         // SAFETY: see above.
         unsafe { crt_exit(code) }
+    }
+
+    pub(super) fn fast_exit(code: i32) -> ! {
+        if let Some(f) = crate::host::function("ucrtbase.dll", "_exit") {
+            type FastExit = unsafe extern "C" fn(i32) -> !;
+            // SAFETY: resolved `_exit` from host `ucrtbase.dll`.
+            let f: FastExit = unsafe { std::mem::transmute(f) };
+            // SAFETY: forwarding the title's exit code to host `_exit`.
+            unsafe { f(code) }
+        }
+        // SAFETY: see above.
+        unsafe { crt_fast_exit(code) }
+    }
+
+    pub(super) fn cexit() {
+        if let Some(f) = crate::host::function("ucrtbase.dll", "_cexit") {
+            type CExit = unsafe extern "C" fn();
+            // SAFETY: resolved `_cexit` from host `ucrtbase.dll`.
+            let f: CExit = unsafe { std::mem::transmute(f) };
+            // SAFETY: forwarding `_cexit` to host UCRT cleanup.
+            unsafe { f() };
+            return;
+        }
+        // SAFETY: see above.
+        unsafe { crt_cexit() };
+    }
+
+    pub(super) fn quick_exit(code: i32) -> ! {
+        if let Some(f) = crate::host::function("ucrtbase.dll", "quick_exit") {
+            type QuickExit = unsafe extern "C" fn(i32) -> !;
+            // SAFETY: resolved `quick_exit` from host `ucrtbase.dll`.
+            let f: QuickExit = unsafe { std::mem::transmute(f) };
+            // SAFETY: forwarding the title's exit code to host `quick_exit`.
+            unsafe { f(code) }
+        }
+        // SAFETY: host UCRT lacks `quick_exit`; fall back to `_exit`.
+        unsafe { crt_fast_exit(code) }
     }
 
     pub(super) fn abort() -> ! {
@@ -481,9 +777,53 @@ mod host {
         unsafe { crt_abort() }
     }
 
+    pub(super) fn signal(sig: i32, handler: usize) -> usize {
+        if let Some(f) = crate::host::function("ucrtbase.dll", "signal") {
+            type SignalFn = unsafe extern "C" fn(i32, usize) -> usize;
+            // SAFETY: resolved `signal` from host `ucrtbase.dll`.
+            let f: SignalFn = unsafe { std::mem::transmute(f) };
+            // SAFETY: forwarding non-SIGABRT signal registration to host UCRT.
+            return unsafe { f(sig, handler) };
+        }
+        unsafe extern "C" {
+            #[link_name = "signal"]
+            fn crt_signal(sig: i32, handler: usize) -> usize;
+        }
+        // SAFETY: forwarding non-SIGABRT signal registration to linked CRT.
+        unsafe { crt_signal(sig, handler) }
+    }
+
+    pub(super) fn reinstall_crt_abort_handlers() {
+        victory_loader::reinstall_crt_abort_handlers();
+    }
+
+    pub(super) fn is_current_process(process: *mut c_void) -> bool {
+        if process as isize == -1 {
+            return true;
+        }
+        if process.is_null() {
+            return false;
+        }
+        // SAFETY: `GetProcessId` returns 0 for invalid handles; comparing with
+        // our own non-zero PID catches real or duplicated handles to self.
+        unsafe { GetProcessId(process) == GetCurrentProcessId() }
+    }
+
     pub(super) fn terminate_process(process: *mut c_void, code: u32) -> i32 {
         // SAFETY: see above.
         unsafe { TerminateProcess(process, code) }
+    }
+
+    pub(super) fn is_exiting() -> bool {
+        victory_loader::is_exiting()
+    }
+
+    pub(super) fn log_crash(text: &str) {
+        victory_loader::log_crash(text);
+    }
+
+    pub(super) fn log_fatal_crash(text: &str) {
+        victory_loader::log_fatal_crash(text);
     }
 
     pub(super) fn set_unhandled_exception_filter(filter: extern "system" fn(*const c_void) -> i32) {
@@ -508,6 +848,7 @@ mod host {
     }
 
     /// Our caller's callers, as `module+rva`.
+    #[inline(never)]
     pub(super) fn callers() -> String {
         let mut frames = [std::ptr::null_mut(); 12];
         // SAFETY: fills at most `frames.len()` return addresses.
@@ -569,7 +910,34 @@ mod host {
         0
     }
 
+    pub(super) fn virtual_free(_: *mut c_void, _: usize, _: u32) -> i32 {
+        0
+    }
+
+    pub(super) fn virtual_free_ex(
+        _: *mut c_void,
+        _: *mut c_void,
+        _: usize,
+        _: u32,
+    ) -> i32 {
+        0
+    }
+
+    pub(super) fn exit_process(code: u32) -> ! {
+        std::process::exit(code as i32)
+    }
+
     pub(super) fn exit(code: i32) -> ! {
+        std::process::exit(code)
+    }
+
+    pub(super) fn fast_exit(code: i32) -> ! {
+        std::process::exit(code)
+    }
+
+    pub(super) fn cexit() {}
+
+    pub(super) fn quick_exit(code: i32) -> ! {
         std::process::exit(code)
     }
 
@@ -577,9 +945,27 @@ mod host {
         std::process::abort()
     }
 
+    pub(super) fn signal(_: i32, _: usize) -> usize {
+        0
+    }
+
+    pub(super) fn reinstall_crt_abort_handlers() {}
+
+    pub(super) fn is_current_process(process: *mut c_void) -> bool {
+        process as isize == -1
+    }
+
     pub(super) fn terminate_process(_: *mut c_void, code: u32) -> i32 {
         std::process::exit(code as i32)
     }
+
+    pub(super) fn is_exiting() -> bool {
+        false
+    }
+
+    pub(super) fn log_crash(_: &str) {}
+
+    pub(super) fn log_fatal_crash(_: &str) {}
 
     pub(super) fn set_unhandled_exception_filter(_: extern "system" fn(*const c_void) -> i32) {}
 
@@ -683,5 +1069,336 @@ mod tests {
         let runtime = LoadLibraryA(c"xgameruntime.dll".as_ptr().cast());
         assert!(!runtime.is_null());
         assert_eq!(GetModuleHandleW(w("XGameRuntime.dll").as_ptr()), runtime);
+    }
+
+    #[test]
+    fn exit_and_termination_hooks_are_exported_across_kernel_and_crt_dlls() {
+        for (dll, sym, expected) in [
+            ("kernel32.dll", "ExitProcess", ExitProcess as *const () as usize),
+            ("kernelbase.dll", "ExitProcess", ExitProcess as *const () as usize),
+            (
+                "api-ms-win-core-processthreads-l1-1-0.dll",
+                "ExitProcess",
+                ExitProcess as *const () as usize,
+            ),
+            (
+                "api-ms-win-core-processthreads-l1-1-0.dll",
+                "TerminateProcess",
+                TerminateProcess as *const () as usize,
+            ),
+            ("api-ms-win-crt-runtime-l1-1-0.dll", "exit", exit as *const () as usize),
+            ("api-ms-win-crt-runtime-l1-1-0.dll", "_exit", _exit as *const () as usize),
+            ("api-ms-win-crt-runtime-l1-1-0.dll", "_cexit", _cexit as *const () as usize),
+            (
+                "api-ms-win-crt-runtime-l1-1-0.dll",
+                "quick_exit",
+                quick_exit as *const () as usize,
+            ),
+            ("api-ms-win-crt-runtime-l1-1-0.dll", "abort", abort as *const () as usize),
+            (
+                "api-ms-win-crt-runtime-l1-1-0.dll",
+                "terminate",
+                terminate as *const () as usize,
+            ),
+            (
+                "api-ms-win-crt-runtime-l1-1-0.dll",
+                "_invalid_parameter_noinfo_noreturn",
+                _invalid_parameter_noinfo_noreturn as *const () as usize,
+            ),
+            (
+                "api-ms-win-crt-runtime-l1-1-0.dll",
+                "signal",
+                signal as *const () as usize,
+            ),
+            (
+                "api-ms-win-crt-runtime-l1-1-0.dll",
+                "_set_abort_behavior",
+                _set_abort_behavior as *const () as usize,
+            ),
+            ("ucrtbase.dll", "exit", exit as *const () as usize),
+            ("ucrtbase.dll", "_exit", _exit as *const () as usize),
+            ("ucrtbase.dll", "_cexit", _cexit as *const () as usize),
+            ("ucrtbase.dll", "quick_exit", quick_exit as *const () as usize),
+            ("ucrtbase.dll", "abort", abort as *const () as usize),
+            ("ucrtbase.dll", "terminate", terminate as *const () as usize),
+            (
+                "ucrtbase.dll",
+                "_invalid_parameter_noinfo_noreturn",
+                _invalid_parameter_noinfo_noreturn as *const () as usize,
+            ),
+            ("ucrtbase.dll", "signal", signal as *const () as usize),
+            (
+                "ucrtbase.dll",
+                "_set_abort_behavior",
+                _set_abort_behavior as *const () as usize,
+            ),
+        ] {
+            assert_eq!(
+                crate::registry::lookup(dll, sym),
+                Some(expected),
+                "{dll}!{sym}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn exit_observability_child() {
+        let Some(case) = std::env::var("VICTORY_EXIT_TEST_CASE").ok() else {
+            return;
+        };
+        let log = std::env::var_os("VICTORY_EXIT_TEST_LOG").expect("log path");
+        victory_loader::log_crashes_to(log.into());
+        OutputDebugStringA(c"sentinel debug output before exit\n".as_ptr().cast());
+        match case.as_str() {
+            "ExitProcess" => ExitProcess(3),
+            "exit" => exit(3),
+            "_exit" => _exit(3),
+            "quick_exit" => quick_exit(3),
+            "abort" => abort(),
+            "terminate" => terminate(),
+            "_invalid_parameter_noinfo_noreturn" => _invalid_parameter_noinfo_noreturn(),
+            "TerminateProcess_pseudo" => {
+                TerminateProcess((-1isize) as *mut c_void, 3);
+                unreachable!("TerminateProcess(-1, 3) returned");
+            }
+            "TerminateProcess_dup" => {
+                use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle};
+                use windows_sys::Win32::System::Threading::GetCurrentProcess;
+                let mut dup = std::ptr::null_mut();
+                // SAFETY: duplicates our own process pseudo-handle into a real handle.
+                let ok = unsafe {
+                    DuplicateHandle(
+                        GetCurrentProcess(),
+                        GetCurrentProcess(),
+                        GetCurrentProcess(),
+                        &mut dup,
+                        0,
+                        0,
+                        DUPLICATE_SAME_ACCESS,
+                    )
+                };
+                assert_ne!(ok, 0);
+                assert_ne!(dup as isize, -1);
+                TerminateProcess(dup, 3);
+                unreachable!("TerminateProcess(dup, 3) returned");
+            }
+            "cexit_then_ExitProcess" => {
+                // `_cexit` returns normally and must NOT block subsequent `ExitProcess` logging.
+                _cexit();
+                ExitProcess(3);
+            }
+            "reentrant_atexit" => {
+                unsafe extern "C" {
+                    fn atexit(f: extern "C" fn()) -> i32;
+                }
+                extern "C" fn nested_exit() {
+                    ExitProcess(3);
+                }
+                // SAFETY: registers a plain `extern "C"` callback for this child exit.
+                unsafe { atexit(nested_exit) };
+                exit(3);
+            }
+            "under_unhandled_guard" => {
+                let _guard = UnhandledGuard::enter().expect("outer guard");
+                // Nested entry must be rejected.
+                assert!(UnhandledGuard::enter().is_none());
+                // Process termination while unhandled exception is being reported must skip
+                // recursive crash-log recording and still end with code 3.
+                ExitProcess(3);
+            }
+            other => panic!("unknown case {other}"),
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn process_ending_hooks_write_flushed_crash_log_and_prevent_reentry() {
+        let run_case = |case: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            let log = dir.path().join("crashes.log");
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "modules::kernel::tests::exit_observability_child",
+                    "--nocapture",
+                ])
+                .env("VICTORY_EXIT_TEST_CASE", case)
+                .env("VICTORY_EXIT_TEST_LOG", &log)
+                .output()
+                .unwrap();
+            let log_text = std::fs::read_to_string(&log).unwrap_or_default();
+            let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+            (out.status.code(), log_text, stderr)
+        };
+
+        for (case, expected_code, expected_needle) in [
+            ("ExitProcess", Some(3), "title called ExitProcess(code=3 / 0x3) from "),
+            ("exit", Some(3), "title called exit(code=3 / 0x3) from "),
+            ("_exit", Some(3), "title called _exit(code=3 / 0x3) from "),
+            ("quick_exit", Some(3), "title called quick_exit(code=3 / 0x3) from "),
+            ("abort", None, "title called abort() (abort / exit code 3) from "),
+            ("terminate", None, "title called terminate() (abort / exit code 3) from "),
+            (
+                "_invalid_parameter_noinfo_noreturn",
+                None,
+                "title called _invalid_parameter_noinfo_noreturn() (abort / exit code 3) from ",
+            ),
+            (
+                "TerminateProcess_pseudo",
+                Some(3),
+                "title called TerminateProcess(code=3 / 0x3) from ",
+            ),
+            (
+                "TerminateProcess_dup",
+                Some(3),
+                "title called TerminateProcess(code=3 / 0x3) from ",
+            ),
+            (
+                "cexit_then_ExitProcess",
+                Some(3),
+                "title called ExitProcess(code=3 / 0x3) from ",
+            ),
+        ] {
+            let (code, log_text, stderr) = run_case(case);
+            if let Some(want) = expected_code {
+                assert_eq!(code, Some(want), "{case}: stderr={stderr:?} log={log_text:?}");
+            } else {
+                assert_ne!(code, Some(0), "{case}: expected non-zero exit");
+            }
+            assert!(
+                log_text.contains(expected_needle),
+                "{case}: missing {expected_needle:?} in log: {log_text:?}"
+            );
+            assert!(
+                log_text.contains("+0x"),
+                "{case}: missing caller module+rva backtrace in log: {log_text:?}"
+            );
+            assert!(
+                log_text.contains("title said: sentinel debug output before exit"),
+                "{case}: missing recent title debug output in log: {log_text:?}"
+            );
+            assert!(
+                stderr.contains(expected_needle),
+                "{case}: stderr was not flushed with exit record: {stderr:?}"
+            );
+            assert_eq!(
+                log_text.matches("VIctory: title called ").count(),
+                1,
+                "{case}: expected single crash-log entry: {log_text:?}"
+            );
+        }
+
+        // Reentrant `atexit` calling `ExitProcess(3)` inside `exit(3)` must record only once.
+        let (code, log_text, stderr) = run_case("reentrant_atexit");
+        assert_eq!(code, Some(3), "reentrant_atexit: stderr={stderr:?}");
+        assert_eq!(
+            log_text.matches("VIctory: title called ").count(),
+            1,
+            "reentrant_atexit should not double-record: {log_text:?}"
+        );
+        assert!(
+            log_text.contains("title called exit(code=3 / 0x3) from "),
+            "reentrant_atexit: {log_text:?}"
+        );
+
+        // Termination triggered while `report_unhandled` is active must not recursively log.
+        let (code, log_text, stderr) = run_case("under_unhandled_guard");
+        assert_eq!(code, Some(3), "under_unhandled_guard: stderr={stderr:?}");
+        assert!(
+            log_text.is_empty(),
+            "under_unhandled_guard should suppress recursive exit crash log: {log_text:?}"
+        );
+
+        // Non-self TerminateProcess(NULL, 3) must not mark EXIT_RECORDED.
+        assert!(!host::is_current_process(std::ptr::null_mut()));
+        let _ = TerminateProcess(std::ptr::null_mut(), 3);
+        assert!(!EXIT_RECORDED.load(Ordering::Acquire));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[inline(never)]
+    fn hle_signal_guard_child() {
+        if std::env::var_os("VICTORY_SIGNAL_GUARD_TEST").is_none() {
+            return;
+        }
+        extern "C" fn dummy_sigabrt_handler(_sig: i32) {
+            eprintln!("DUMMY_SIGABRT_HANDLER_CALLED");
+        }
+        extern "C" fn dummy_sigabrt_handler_2(_sig: i32) {
+            eprintln!("DUMMY_SIGABRT_HANDLER_2_CALLED");
+        }
+
+        let log = std::env::var_os("VICTORY_SIGNAL_GUARD_LOG").expect("log path");
+        victory_loader::log_crashes_to(log.into());
+        victory_loader::report_crashes();
+        OutputDebugStringA(c"sentinel before signal guard abort\n".as_ptr().cast());
+
+        assert_eq!(_set_abort_behavior(0x3, 0x3), 0);
+        let first = dummy_sigabrt_handler as *const () as usize;
+        let second = dummy_sigabrt_handler_2 as *const () as usize;
+        assert_eq!(signal(SIGABRT, first), 0);
+        assert_eq!(signal(SIGABRT, second), first);
+
+        // SAFETY: `report_crashes()` loaded `ucrtbase.dll`; call host `abort()`
+        // directly to prove HLE `signal(SIGABRT, ...)` kept `on_sigabrt` active.
+        unsafe {
+            let ucrt = windows_sys::Win32::System::LibraryLoader::GetModuleHandleA(
+                c"ucrtbase.dll".as_ptr().cast(),
+            );
+            assert!(!ucrt.is_null(), "ucrtbase.dll not loaded");
+            let proc = windows_sys::Win32::System::LibraryLoader::GetProcAddress(
+                ucrt,
+                c"abort".as_ptr().cast(),
+            )
+            .expect("ucrtbase.dll!abort");
+            let host_abort: unsafe extern "C" fn() -> ! = std::mem::transmute(proc);
+            host_abort();
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn hle_signal_keeps_sigabrt_crash_logger_active() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("crashes.log");
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "modules::kernel::tests::hle_signal_guard_child",
+                "--nocapture",
+            ])
+            .env("VICTORY_SIGNAL_GUARD_TEST", "1")
+            .env("VICTORY_SIGNAL_GUARD_LOG", &log)
+            .output()
+            .unwrap();
+        let log_text = std::fs::read_to_string(&log).unwrap_or_default();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(
+            out.status.code(),
+            Some(3),
+            "expected exit code 3; stderr={stderr:?} log={log_text:?}"
+        );
+        assert!(
+            !stderr.contains("DUMMY_SIGABRT_HANDLER"),
+            "title SIGABRT handler should not have replaced VIctory handler: {stderr:?}"
+        );
+        assert!(
+            log_text.contains("VIctory: process received SIGABRT (signal 22) on thread "),
+            "missing SIGABRT entry in crashes.log: {log_text:?}"
+        );
+        assert!(
+            log_text.contains("VIctory: ntdll process exit via "),
+            "missing ntdll exit trace in crashes.log: {log_text:?}"
+        );
+        assert!(
+            log_text.contains("ucrtbase.dll+0x"),
+            "missing ucrtbase.dll frame in crashes.log: {log_text:?}"
+        );
+        assert!(
+            log_text.contains("title said: sentinel before signal guard abort"),
+            "missing title debug output in crashes.log: {log_text:?}"
+        );
     }
 }

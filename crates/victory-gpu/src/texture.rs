@@ -354,6 +354,18 @@ fn with_read<R>(size: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
     })
 }
 
+/// Whether `_mapped` (`MAPPING.read()`) is dropped right after copying texture
+/// memory into this thread's read buffer so `blake3::hash` and detiling do not
+/// block waiting runtime remaps (`VICTORY_TEXTURE_SHORT_LOCK`, on by default).
+fn short_lock() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SHORT_LOCK").is_none_or(|v| v != "0"))
+}
+
+fn is_readable_protect(protect: u32) -> bool {
+    protect & 0xEE != 0 && protect & 0x101 == 0
+}
+
 /// Whether a texture all of whose memory is mapped is read through the
 /// kernel's copy instead of in place (`VICTORY_TEXTURE_COPY=1`; off by
 /// default). Round 3 of the memory work read every such texture that way
@@ -675,6 +687,68 @@ impl Staging {
         } else {
             waited(2, crate::watch::title_memory_reading)
         };
+        if short_lock() && !through_copy() {
+            if !committed(self.memory, size) {
+                // Partly mapped: a streamed texture with only some mips' pages
+                // there, the usual state while it streams in. Read through the
+                // copy, which stands unmapped pages (zeros), and upload what
+                // is there; nothing at all mapped changes nothing.
+                // shortcut: read again at most every 30 frames (reading around
+                // unmapped pages is slow, and nothing tells us when pages
+                // arrive): a mip that streams in shows up to 30 frames late.
+                let frame = crate::frame::current();
+                if last.partial.is_some_and(|at| frame < at + 30) {
+                    return 0;
+                }
+                last.partial = Some(frame);
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
+                let changed = with_read(size, |read| {
+                    crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
+                    drop(_mapped);
+                    let hash = blake3::hash(read);
+                    if last.hash == Some(hash) {
+                        return false;
+                    }
+                    last.hash = Some(hash);
+                    if read.iter().all(|&b| b == 0) {
+                        return false;
+                    }
+                    self.detile(read);
+                    true
+                });
+                #[cfg(feature = "diagnostics")]
+                if changed {
+                    crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
+                }
+                let _ = changed;
+                return size;
+            }
+            return with_read(size, |read| {
+                let copied = if crate::host::wine_inproc_copy() {
+                    crate::watch::try_copy_bytes(read.as_mut_ptr(), self.memory, size)
+                } else {
+                    // SAFETY: `committed(self.memory, size)` succeeded while `_mapped` is held.
+                    unsafe { std::ptr::copy_nonoverlapping(self.memory, read.as_mut_ptr(), size) };
+                    true
+                };
+                drop(_mapped);
+                if !copied {
+                    return 0;
+                }
+                let hash = blake3::hash(read);
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
+                if last.hash == Some(hash) {
+                    return size;
+                }
+                last.hash = Some(hash);
+                self.detile(read);
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
+                size
+            });
+        }
         if !committed(self.memory, size) {
             // Partly mapped: a streamed texture with only some mips' pages
             // there, the usual state while it streams in. Read through the
@@ -750,7 +824,7 @@ impl Staging {
     fn refresh_unlocked(&self, last: &mut Last, size: usize) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
         let read = with_read(size, |read| {
-            if !crate::host::read_into(self.memory, read) {
+            if !crate::host::read_into_now(self.memory, read) {
                 return false;
             }
             let hash = blake3::hash(read);
@@ -853,7 +927,44 @@ pub(crate) fn committed(at: *const u8, len: usize) -> bool {
 /// the walks (run 76: 8-22 askings a frame of 6-21 ms each, 46-172 ms).
 fn by_query() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_COMMITTED_QUERY").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| match std::env::var_os("VICTORY_COMMITTED_QUERY") {
+        Some(v) => v == "1",
+        None => crate::host::wine_inproc_copy(),
+    })
+}
+
+fn readable_by_query(at: usize, len: usize, all: bool) -> (usize, usize) {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    const KERNEL_PAGE: usize = 4096;
+    let (first, last) = (at / KERNEL_PAGE, at.saturating_add(len - 1) / KERNEL_PAGE);
+    let of = last - first + 1;
+    let mut there = 0;
+    let mut page = first;
+    while page <= last {
+        // SAFETY: plain output buffer filled by `VirtualQuery`.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: valid pointer to `MEMORY_BASIC_INFORMATION`.
+        let n = unsafe { VirtualQuery((page * KERNEL_PAGE) as *const _, &mut info, size_of_val(&info)) };
+        if n == 0 || info.RegionSize == 0 {
+            return (there, of);
+        }
+        let end_addr = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+        if end_addr <= page * KERNEL_PAGE {
+            return (there, of);
+        }
+        let end_page = ((end_addr - 1) / KERNEL_PAGE).min(last);
+        let span = end_page - page + 1;
+        if info.State == MEM_COMMIT && is_readable_protect(info.Protect) {
+            there += span;
+        } else if all {
+            return (there, of);
+        }
+        let Some(next) = end_page.checked_add(1) else {
+            break;
+        };
+        page = next;
+    }
+    (there, of)
 }
 
 /// Of the kernel's pages that hold `[at, at + len)` (`len > 0`): how many
@@ -865,6 +976,9 @@ fn by_query() -> bool {
 /// A page that is committed and may not be read counts as not there, which
 /// is what the callers ask for: they read or write the memory next.
 fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
+    if crate::host::wine_inproc_copy() {
+        return readable_by_query(at, len, all);
+    }
     use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     const KERNEL_PAGE: usize = 4096;
@@ -904,20 +1018,7 @@ fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
 }
 
 fn committed_by_query(at: *const u8, len: usize) -> bool {
-    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
-    let mut p = at as usize;
-    let end = p + len;
-    while p < end {
-        // SAFETY: plain data filled in by the query.
-        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        // SAFETY: a valid out pointer of the right size.
-        let n = unsafe { VirtualQuery(p as *const _, &mut info, size_of_val(&info)) };
-        if n == 0 || info.State != MEM_COMMIT {
-            return false;
-        }
-        p = info.BaseAddress as usize + info.RegionSize;
-    }
-    true
+    crate::host::range_readable_by_query(at as usize, len)
 }
 
 /// How many bytes of `[at, at + len)` are committed memory: all of a
@@ -973,7 +1074,7 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
         if n == 0 || next <= p {
             break;
         }
-        if info.State == MEM_COMMIT {
+        if info.State == MEM_COMMIT && is_readable_protect(info.Protect) {
             there += (next - p) as u64;
         }
         p = next;

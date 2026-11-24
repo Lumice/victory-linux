@@ -3,6 +3,7 @@
 //! [`dump_stacks_on_schedule`], to find what a title waits on.
 
 use std::ffi::c_void;
+use std::fmt::Write as _;
 
 use windows_sys::Wdk::System::Threading::{
     NtQueryInformationThread, ThreadBasicInformation, ThreadQuerySetWin32StartAddress,
@@ -57,10 +58,10 @@ struct BasicInfo {
 #[repr(C, align(16))]
 struct Aligned(CONTEXT);
 
-/// Prints every other thread's stack to stderr. Each thread is suspended
-/// only while its context is read and unwound into a buffer allocated
-/// beforehand (it may hold the heap lock).
-pub fn dump_stacks() {
+/// Formats every other thread's stack for stderr or `crashes.log`. Each thread
+/// is suspended only while its context is read and unwound into a buffer
+/// allocated beforehand (it may hold the heap lock).
+pub(crate) fn format_stacks(max_threads: usize) -> String {
     // SAFETY: plain queries and a snapshot of this process's threads.
     let (me, process, snapshot) = unsafe {
         (
@@ -70,7 +71,7 @@ pub fn dump_stacks() {
         )
     };
     if snapshot == INVALID_HANDLE_VALUE {
-        return;
+        return String::new();
     }
     let mut ids = Vec::new();
     // SAFETY: zeroed is a valid THREADENTRY32; its size is set before use.
@@ -87,8 +88,16 @@ pub fn dump_stacks() {
     }
     // SAFETY: we opened it.
     unsafe { CloseHandle(snapshot) };
-    eprintln!("VIctory: stacks of {} threads", ids.len());
-    for id in ids {
+    ids.sort_unstable();
+    let total = ids.len();
+    let shown = total.min(max_threads);
+    let mut out = String::new();
+    if shown < total {
+        let _ = writeln!(out, "VIctory: stacks of {total} threads (showing first {shown})");
+    } else {
+        let _ = writeln!(out, "VIctory: stacks of {total} threads");
+    }
+    for id in ids.into_iter().take(shown) {
         // SAFETY: opens a thread of our own process.
         let thread = unsafe {
             OpenThread(
@@ -98,20 +107,42 @@ pub fn dump_stacks() {
             )
         };
         if thread.is_null() {
+            let _ = writeln!(out, "  thread {id} <unavailable>");
             continue;
         }
         let (frames, (priority, base)) = frames_of(thread);
-        eprintln!(
+        let _ = writeln!(
+            out,
             "  thread {id} \"{}\" start {} priority {priority} (base {base})",
             name_of(thread),
             locate(start_of(thread))
         );
-        for (i, pc) in frames.into_iter().enumerate() {
-            eprintln!("    #{i:<2} {}", locate(pc as usize));
+        if frames.is_empty() {
+            let _ = writeln!(out, "    <no frames>");
+        } else {
+            for (i, pc) in frames.into_iter().enumerate() {
+                let _ = writeln!(out, "    #{i:<2} {}", locate(pc as usize));
+            }
         }
         // SAFETY: we opened it.
         unsafe { CloseHandle(thread) };
     }
+    if shown < total {
+        let _ = writeln!(out, "  ... ({} more threads omitted)", total - shown);
+    }
+    out
+}
+
+/// Prints every other thread's stack to flushed stderr.
+pub fn dump_stacks() {
+    use std::io::Write;
+    let text = format_stacks(usize::MAX);
+    if text.is_empty() {
+        return;
+    }
+    let mut stderr = std::io::stderr();
+    let _ = stderr.write_all(text.as_bytes());
+    let _ = stderr.flush();
 }
 
 /// The thread's frames and its current and base scheduling priority (0-31).
@@ -220,5 +251,46 @@ mod tests {
         dump_stacks();
         stop_tx.send(()).unwrap();
         parked.join().unwrap();
+    }
+
+    #[test]
+    fn format_stacks_captures_parked_threads_and_caps_count() {
+        let mut threads = Vec::new();
+        let mut stop_txs = Vec::new();
+        let mut ids = Vec::new();
+        for i in 0..2 {
+            let (id_tx, id_rx) = std::sync::mpsc::channel();
+            let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+            let t = std::thread::Builder::new()
+                .name(format!("stack-test-{i}"))
+                .spawn(move || {
+                    // SAFETY: plain Win32 thread-ID query.
+                    id_tx.send(unsafe { GetCurrentThreadId() }).unwrap();
+                    let _ = stop_rx.recv();
+                })
+                .unwrap();
+            ids.push(id_rx.recv().unwrap());
+            stop_txs.push(stop_tx);
+            threads.push(t);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let full = format_stacks(64);
+        assert!(full.contains("VIctory: stacks of "), "{full:?}");
+        for id in &ids {
+            assert!(
+                full.contains(&format!("  thread {id} ")),
+                "missing parked thread {id}: {full:?}"
+            );
+        }
+        assert!(full.contains("    #0 "), "{full:?}");
+        let capped = format_stacks(1);
+        assert!(capped.contains("(showing first 1)"), "{capped:?}");
+        assert!(capped.contains("more threads omitted)"), "{capped:?}");
+        for tx in stop_txs {
+            let _ = tx.send(());
+        }
+        for t in threads {
+            t.join().unwrap();
+        }
     }
 }

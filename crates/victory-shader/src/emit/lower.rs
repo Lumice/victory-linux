@@ -1262,6 +1262,7 @@ impl<'a> Lower<'a> {
                 let n = i.name();
                 n.starts_with("ds_swizzle")
                     || n.contains("permute")
+                    || n.starts_with("v_permlane")
                     || n.starts_with("v_mbcnt")
                     || matches!(n, "v_readlane_b32" | "v_writelane_b32")
                     || matches!(&i.fields, Fields::Valu(v) if v.dpp.is_some())
@@ -4167,6 +4168,75 @@ impl<'a> Lower<'a> {
             117,
             &[x, lane],
         )
+    }
+
+    /// `v_permlane16_b32` / `v_permlanex16_b32`: gather from the same or
+    /// opposite 16-lane row of each 32-lane half, with `op_sel[0]` = `FI`
+    /// and `op_sel[1]` = `BOUND_CTRL`.
+    fn permlane16(&mut self, inst: &Inst, cross_row: bool, guard: Option<V>) -> Result<(), Why> {
+        let Fields::Valu(v) = &inst.fields else {
+            unreachable!()
+        };
+        if v.sdwa.is_some() || v.dpp.is_some() || v.opsel >> 2 != 0 {
+            return Err("modifiers on v_permlane16");
+        }
+        let (a, s1, s2) = (self.src(inst, 0)?, self.src(inst, 1)?, self.src(inst, 2)?);
+        self.cross_lane(false)?;
+        let c = self.cur;
+        let k = |l: &mut Self, x: u32| l.s.m.i32(x);
+        let lane = self.lane_index();
+        let (k0, k2, k7, k8, k15, k16, k_row) = (
+            k(self, 0),
+            k(self, 2),
+            k(self, 7),
+            k(self, 8),
+            k(self, 15),
+            k(self, 16),
+            k(self, !15),
+        );
+        let upper8 = self.s.m.bin(c, Bin::And, lane, k8);
+        let is_upper = self.s.m.cmp(c, pred::NE, upper8, k0);
+        let word = self.s.m.select(c, is_upper, s2, s1);
+        let idx_in_8 = self.s.m.bin(c, Bin::And, lane, k7);
+        let sh = self.s.m.bin(c, Bin::Shl, idx_in_8, k2);
+        let shifted = self.s.m.bin(c, Bin::LShr, word, sh);
+        let pick = self.s.m.bin(c, Bin::And, shifted, k15);
+        let base = self.s.m.bin(c, Bin::And, lane, k_row);
+        let base = if cross_row {
+            self.s.m.bin(c, Bin::Xor, base, k16)
+        } else {
+            base
+        };
+        let src_lane = self.s.m.bin(c, Bin::Or, base, pick);
+        let r = self.read_lane(a, src_lane);
+        if v.opsel & 1 != 0 {
+            return self.write_i(inst, r, guard);
+        }
+        let bound_ctrl = v.opsel & 2 != 0;
+        let g = guard.unwrap_or_else(|| self.s.m.bool(true));
+        let four = self.s.m.named_struct("dx.types.fouri32", vec![self.s.t.i32; 4]);
+        let ballot = self
+            .s
+            .op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[g]);
+        let lo = self.s.m.extract(c, ballot, 0);
+        let hi = self.s.m.extract(c, ballot, 1);
+        let (k1, k31, k32) = (k(self, 1), k(self, 31), k(self, 32));
+        let in_lo = self.s.m.cmp(c, pred::IULT, src_lane, k32);
+        let bword = self.s.m.select(c, in_lo, lo, hi);
+        let bit = self.s.m.bin(c, Bin::And, src_lane, k31);
+        let tested = self.s.m.bin(c, Bin::LShr, bword, bit);
+        let tested = self.s.m.bin(c, Bin::And, tested, k1);
+        let active = self.s.m.cmp(c, pred::NE, tested, k0);
+        if bound_ctrl {
+            let r = self.s.m.select(c, active, r, k0);
+            self.write_i(inst, r, guard)
+        } else {
+            let enable = match guard {
+                Some(g) => Some(self.s.m.bin(c, Bin::And, g, active)),
+                None => Some(active),
+            };
+            self.write_i(inst, r, enable)
+        }
     }
 
     /// The float value of a register value.
@@ -7110,6 +7180,11 @@ impl<'a> Lower<'a> {
                     .op(c, "legacyF16ToF32", Attr::ReadNone, self.s.t.f32, 131, &[a]);
                 float(self, r)
             }
+            "v_cvt_f32_f64" => {
+                let (lo, hi) = self.fsrc64(inst, 0)?;
+                let r = self.cvt_f32_f64(lo, hi);
+                float(self, r)
+            }
             "v_cndmask_b32" => {
                 let mask = match v.src.get(2) {
                     Some(&Operand::Scalar { code, .. }) => inst.read(Reg::S(code)),
@@ -7255,6 +7330,9 @@ impl<'a> Lower<'a> {
                 let r = self.s.m.select(c, is, a, old);
                 int(self, r)
             }
+            "v_permlane16_b32" | "v_permlanex16_b32" => {
+                self.permlane16(inst, name == "v_permlanex16_b32", guard)
+            }
             "v_readfirstlane_b32"
                 if inst
                     .writes
@@ -7356,6 +7434,187 @@ impl<'a> Lower<'a> {
                 Ok(self.s.m.cast(c, Cast::ZExt, x, i64t))
             }
         }
+    }
+
+    /// A 64-bit floating-point source as `(lo, hi)` dwords, with its abs/neg
+    /// modifiers on the sign bit.
+    fn fsrc64(&mut self, inst: &Inst, k: usize) -> Result<(V, V), Why> {
+        let Fields::Valu(v) = &inst.fields else {
+            unreachable!()
+        };
+        if v.sdwa.is_some() || v.dpp.is_some() {
+            return Err("64-bit operand modifiers");
+        }
+        let c = self.cur;
+        let op = *v.src.get(k).ok_or("a missing operand")?;
+        let pair = |l: &mut Self, r: Reg, r1: Reg| -> Result<(V, V), Why> {
+            let lo = l.i32_of(inst.read(r).ok_or("an unread operand")?)?;
+            let hi = l.i32_of(inst.read(r1).ok_or("an unread operand")?)?;
+            Ok((lo, hi))
+        };
+        let (lo, mut hi) = match op {
+            Operand::Vector { reg, .. } => pair(self, Reg::V(reg), Reg::V(reg + 1))?,
+            Operand::Scalar { code, .. } if code != NULL => {
+                pair(self, Reg::S(code), Reg::S(code + 1))?
+            }
+            Operand::Scalar { code: NULL, .. } => (self.s.m.i32(0), self.s.m.i32(0)),
+            Operand::Const(code @ 240..=248) => {
+                let bits = match code {
+                    240 => 0.5_f64,
+                    241 => -0.5,
+                    242 => 1.0,
+                    243 => -1.0,
+                    244 => 2.0,
+                    245 => -2.0,
+                    246 => 4.0,
+                    247 => -4.0,
+                    _ => 1.0 / std::f64::consts::TAU,
+                }
+                .to_bits();
+                (
+                    self.s.m.i32(bits as u32),
+                    self.s.m.i32((bits >> 32) as u32),
+                )
+            }
+            Operand::Const(code @ 128..=208) => {
+                let x = crate::resource::inline(code).ok_or("a special operand")?;
+                let hi = if (x as i32) < 0 { u32::MAX } else { 0 };
+                (self.s.m.i32(x), self.s.m.i32(hi))
+            }
+            Operand::Literal(x) => (self.s.m.i32(0), self.s.m.i32(x)),
+            _ => return Err("a special operand (vccz, execz, scc, lds_direct)"),
+        };
+        if v.abs >> k & 1 != 0 {
+            let mag = self.s.m.i32(0x7FFF_FFFF);
+            hi = self.s.m.bin(c, Bin::And, hi, mag);
+        }
+        if v.neg >> k & 1 != 0 {
+            let sign = self.s.m.i32(0x8000_0000);
+            hi = self.s.m.bin(c, Bin::Xor, hi, sign);
+        }
+        Ok((lo, hi))
+    }
+
+    /// Converts IEEE-754 binary64 `(lo, hi)` to binary32 (`f32`) using 32-bit
+    /// integer operations (round to nearest, ties to even), avoiding DXIL `f64`
+    /// shader capability flags.
+    fn cvt_f32_f64(&mut self, lo: V, hi: V) -> V {
+        let c = self.cur;
+        let k = |l: &mut Self, x: u32| l.s.m.i32(x);
+        let (k0, k1, k3, k20, k23, k29) = (
+            k(self, 0),
+            k(self, 1),
+            k(self, 3),
+            k(self, 20),
+            k(self, 23),
+            k(self, 29),
+        );
+        let k_sign = k(self, 0x8000_0000);
+        let sign = self.s.m.bin(c, Bin::And, hi, k_sign);
+        let k_frac_mask = k(self, 0x000F_FFFF);
+        let frac_hi = self.s.m.bin(c, Bin::And, hi, k_frac_mask);
+        let exp_sh = self.s.m.bin(c, Bin::LShr, hi, k20);
+        let k_exp_mask = k(self, 0x7FF);
+        let exp = self.s.m.bin(c, Bin::And, exp_sh, k_exp_mask);
+
+        // Normal range: f64 biased exponent in 897..=1150 (unbiased -126..=127).
+        // Rounding mant23 = 0x7F_FFFF at exp == 1150 carries into exp32 = 255 (+inf).
+        let k896 = k(self, 896);
+        let exp32 = self.s.m.bin(c, Bin::Sub, exp, k896);
+        let frac_hi_sh = self.s.m.bin(c, Bin::Shl, frac_hi, k3);
+        let top_lo = self.s.m.bin(c, Bin::LShr, lo, k29);
+        let mant23 = self.s.m.bin(c, Bin::Or, frac_hi_sh, top_lo);
+        let k_rem_mask = k(self, 0x1FFF_FFFF);
+        let k_half29 = k(self, 0x1000_0000);
+        let rem29 = self.s.m.bin(c, Bin::And, lo, k_rem_mask);
+        let norm_above = self.s.m.cmp(c, pred::IUGT, rem29, k_half29);
+        let norm_tie = self.s.m.cmp(c, pred::EQ, rem29, k_half29);
+        let norm_odd = self.s.m.bin(c, Bin::And, mant23, k1);
+        let norm_odd = self.s.m.cmp(c, pred::NE, norm_odd, k0);
+        let norm_tie_up = self.s.m.bin(c, Bin::And, norm_tie, norm_odd);
+        let norm_up = self.s.m.bin(c, Bin::Or, norm_above, norm_tie_up);
+        let norm_round = self.s.m.select(c, norm_up, k1, k0);
+        let exp32_sh = self.s.m.bin(c, Bin::Shl, exp32, k23);
+        let norm_raw = self.s.m.bin(c, Bin::Or, exp32_sh, mant23);
+        let norm = self.s.m.bin(c, Bin::Add, norm_raw, norm_round);
+
+        // Subnormal range: exp in 873..=896 (right shift S = 926 - exp in 30..=53).
+        let k_impl = k(self, 0x0010_0000);
+        let sig_hi = self.s.m.bin(c, Bin::Or, frac_hi, k_impl);
+        let k926 = k(self, 926);
+        let sh = self.s.m.bin(c, Bin::Sub, k926, exp);
+        let k32 = k(self, 32);
+        let sh_lt32 = self.s.m.cmp(c, pred::IULT, sh, k32);
+        // Clamp shift amount to {30, 31} so speculative shifts never hit 32.
+        let k30 = k(self, 30);
+        let k31 = k(self, 31);
+        let is_31 = self.s.m.cmp(c, pred::EQ, sh, k31);
+        let sh_a = self.s.m.select(c, is_31, k31, k30);
+        let left = self.s.m.bin(c, Bin::Sub, k32, sh_a);
+        let q_hi_part = self.s.m.bin(c, Bin::Shl, sig_hi, left);
+        let q_lo_part = self.s.m.bin(c, Bin::LShr, lo, sh_a);
+        let q_lt32 = self.s.m.bin(c, Bin::Or, q_hi_part, q_lo_part);
+        let s1 = self.s.m.bin(c, Bin::Shl, k1, sh_a);
+        let mask_lt32 = self.s.m.bin(c, Bin::Sub, s1, k1);
+        let rem_lt32 = self.s.m.bin(c, Bin::And, lo, mask_lt32);
+        let half_lt32 = self.s.m.bin(c, Bin::LShr, s1, k1);
+        let above_lt32 = self.s.m.cmp(c, pred::IUGT, rem_lt32, half_lt32);
+        let tie_lt32 = self.s.m.cmp(c, pred::EQ, rem_lt32, half_lt32);
+
+        // S in 32..=53: r = S - 32 in 0..=21; q = sig_hi >> r.
+        let r_raw = self.s.m.bin(c, Bin::Sub, sh, k32);
+        let k21 = k(self, 21);
+        let r_big = self.s.m.cmp(c, pred::IUGT, r_raw, k21);
+        let r_safe = self.s.m.select(c, r_big, k21, r_raw);
+        let q_ge32 = self.s.m.bin(c, Bin::LShr, sig_hi, r_safe);
+        let r_is0 = self.s.m.cmp(c, pred::EQ, r_safe, k0);
+        let above_r0 = self.s.m.cmp(c, pred::IUGT, lo, k_sign);
+        let tie_r0 = self.s.m.cmp(c, pred::EQ, lo, k_sign);
+        let r_ge1 = self.s.m.select(c, r_is0, k1, r_safe);
+        let r_bit = self.s.m.bin(c, Bin::Shl, k1, r_ge1);
+        let mask_hi = self.s.m.bin(c, Bin::Sub, r_bit, k1);
+        let rem_hi = self.s.m.bin(c, Bin::And, sig_hi, mask_hi);
+        let half_hi = self.s.m.bin(c, Bin::LShr, r_bit, k1);
+        let lo_nz = self.s.m.cmp(c, pred::NE, lo, k0);
+        let lo_z = self.s.m.cmp(c, pred::EQ, lo, k0);
+        let hi_gt = self.s.m.cmp(c, pred::IUGT, rem_hi, half_hi);
+        let hi_eq = self.s.m.cmp(c, pred::EQ, rem_hi, half_hi);
+        let hi_tie_gt = self.s.m.bin(c, Bin::And, hi_eq, lo_nz);
+        let above_r_ge1 = self.s.m.bin(c, Bin::Or, hi_gt, hi_tie_gt);
+        let tie_r_ge1 = self.s.m.bin(c, Bin::And, hi_eq, lo_z);
+
+        let above_ge32 = self.s.m.select(c, r_is0, above_r0, above_r_ge1);
+        let tie_ge32 = self.s.m.select(c, r_is0, tie_r0, tie_r_ge1);
+        let q_sub = self.s.m.select(c, sh_lt32, q_lt32, q_ge32);
+        let sub_above = self.s.m.select(c, sh_lt32, above_lt32, above_ge32);
+        let sub_tie = self.s.m.select(c, sh_lt32, tie_lt32, tie_ge32);
+        let sub_odd = self.s.m.bin(c, Bin::And, q_sub, k1);
+        let sub_odd = self.s.m.cmp(c, pred::NE, sub_odd, k0);
+        let sub_tie_up = self.s.m.bin(c, Bin::And, sub_tie, sub_odd);
+        let sub_up = self.s.m.bin(c, Bin::Or, sub_above, sub_tie_up);
+        let sub_round = self.s.m.select(c, sub_up, k1, k0);
+        let sub = self.s.m.bin(c, Bin::Add, q_sub, sub_round);
+
+        let k873 = k(self, 873);
+        let k897 = k(self, 897);
+        let k1151 = k(self, 1151);
+        let is_under = self.s.m.cmp(c, pred::IULT, exp, k873);
+        let is_norm = self.s.m.cmp(c, pred::IUGE, exp, k897);
+        let is_over = self.s.m.cmp(c, pred::IUGE, exp, k1151);
+        let is_inf_nan = self.s.m.cmp(c, pred::EQ, exp, k_exp_mask);
+        let any_frac = self.s.m.bin(c, Bin::Or, frac_hi, lo);
+        let frac_nz = self.s.m.cmp(c, pred::NE, any_frac, k0);
+        let k_inf = k(self, 0x7F80_0000);
+        let k_qnan = k(self, 0x7FC0_0000);
+        let nan_bits = self.s.m.bin(c, Bin::Or, k_qnan, mant23);
+        let inf_nan = self.s.m.select(c, frac_nz, nan_bits, k_inf);
+
+        let mag = self.s.m.select(c, is_norm, norm, sub);
+        let mag = self.s.m.select(c, is_under, k0, mag);
+        let mag = self.s.m.select(c, is_over, k_inf, mag);
+        let mag = self.s.m.select(c, is_inf_nan, inf_nan, mag);
+        let bits = self.s.m.bin(c, Bin::Or, sign, mag);
+        self.as_float(bits)
     }
 
     fn join64(&mut self, lo: V, hi: V) -> V {
