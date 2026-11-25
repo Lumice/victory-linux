@@ -792,19 +792,21 @@ void look() {
 
     impl Rig {
         /// The software adapter, or the default one with
-        /// `VICTORY_TILES_TEST_CARD=1`; `None` without one, without tiled
+        /// `VICTORY_TILES_TEST_CARD=1` (or `VICTORY_TEST_ON_CARD=1` without
+        /// requiring `ID3D12Debug`); `None` without one, without tiled
         /// resources of tier 2, or on the card without the debug layer.
         fn new() -> Option<Rig> {
             // SAFETY: plain object creation on a device of our own.
             unsafe {
-                let card = std::env::var_os("VICTORY_TILES_TEST_CARD").is_some_and(|v| v == "1");
+                let no_debug_card = std::env::var_os("VICTORY_TEST_ON_CARD").is_some_and(|v| v == "1");
+                let card = no_debug_card || std::env::var_os("VICTORY_TILES_TEST_CARD").is_some_and(|v| v == "1");
                 // The debug layer, before the device is made: a call that
                 // is not well formed is then refused and named by the
                 // runtime, not handed to the driver.
                 let mut layer: Option<ID3D12Debug> = None;
                 let layered = D3D12GetDebugInterface(&mut layer).is_ok() && layer.is_some();
                 layer.iter().for_each(|l| l.EnableDebugLayer());
-                if card && !layered {
+                if card && !layered && !no_debug_card {
                     eprintln!("no D3D12 debug layer (Windows optional feature \"Graphics Tools\"): not run on the card without it");
                     return None;
                 }
