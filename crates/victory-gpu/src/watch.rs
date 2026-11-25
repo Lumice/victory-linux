@@ -99,6 +99,15 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     let mut pieces: Vec<(usize, usize)> = ranges
         .iter()
         .filter(|r| r.0 < r.1)
+        .filter(|&&(start, end)| {
+            if known_view_range(start, end) {
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::WatchKnownView, 1);
+                false
+            } else {
+                true
+            }
+        })
         .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
         .collect();
     if pieces.len() < 2 {
@@ -212,6 +221,9 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     // here, once; what is not write-watched stays with `writes`.
     for &(start, end) in ranges {
         if start >= end {
+            continue;
+        }
+        if known_view_range(start, end) {
             continue;
         }
         let (first, last) = (start / PAGE, end.div_ceil(PAGE));
@@ -351,17 +363,31 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     let mut granularity = 0;
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
+    // View memory (guarded blocks or mapped physical-page views) cannot be
+    // write-watched: asking the kernel would only fail and pay a wineserver
+    // IPC on Wine (for both guarded and non-guarded calls).
+    let known_view = known_view_range(first * PAGE, last * PAGE);
     // SAFETY: the answer buffer holds `count` entries.
-    let failed = unsafe {
-        GetWriteWatch(
-            WRITE_WATCH_FLAG_RESET,
-            (first * PAGE) as *const _,
-            (last - first) * PAGE,
-            j.found.as_mut_ptr().cast(),
-            &mut count,
-            &mut granularity,
-        )
-    } != 0;
+    let failed = known_view
+        || unsafe {
+            GetWriteWatch(
+                WRITE_WATCH_FLAG_RESET,
+                (first * PAGE) as *const _,
+                (last - first) * PAGE,
+                j.found.as_mut_ptr().cast(),
+                &mut count,
+                &mut granularity,
+            )
+        } != 0;
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::add(
+        if known_view {
+            crate::copystat::C::WatchKnownView
+        } else {
+            crate::copystat::C::WatchFailed
+        },
+        failed as u64,
+    );
     let guarded = if failed {
         count = 0;
         if !guarded {
@@ -436,6 +462,44 @@ impl Tracked {
 
 /// Guarded blocks of view memory.
 const BLOCK: usize = PAGE;
+
+/// Whether `VICTORY_VIEW_ASK=1` (or `VICTORY_GUARD_ASK=1`) asks the kernel
+/// anyway instead of skipping known view memory.
+fn view_ask() -> bool {
+    static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASK.get_or_init(|| {
+        ["VICTORY_VIEW_ASK", "VICTORY_GUARD_ASK"]
+            .iter()
+            .any(|n| std::env::var_os(n).is_some_and(|v| v == "1"))
+    })
+}
+
+/// Whether the block holding `start` is view memory the guards already
+/// hold (read-only by our hand, or noted absent): asking the kernel's write
+/// watch about it can only fail. `VICTORY_VIEW_ASK=1` (or
+/// `VICTORY_GUARD_ASK=1`) asks the kernel anyway, as before.
+fn known_view(start: usize) -> bool {
+    if view_ask() {
+        return false;
+    }
+    let g = guards();
+    let first = start / BLOCK;
+    g.protected.contains(&first) || g.absent.contains(&first)
+}
+
+/// Whether `[start, end)` is already known to be view memory (guarded on its
+/// first block, or on Wine overlapping a mapped view in
+/// `crate::inplace::views_between`). Lock order: `GUARDS` is dropped inside
+/// `known_view` before `views_between` locks `VIEWS`.
+fn known_view_range(start: usize, end: usize) -> bool {
+    if view_ask() || start >= end {
+        return false;
+    }
+    if known_view(start) {
+        return true;
+    }
+    on_wine() && !crate::inplace::views_between(start, end).is_empty()
+}
 
 struct Guards {
     /// Blocks we made read-only.
@@ -1183,9 +1247,11 @@ fn install() {
         // SAFETY: the system passes the exception being dispatched.
         let r = unsafe { &*(*info).ExceptionRecord };
         const WRITE: usize = 1;
+        const STATUS_GUARD_PAGE_VIOLATION: NTSTATUS = 0x8000_0001u32 as i32;
         let is_av = r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS;
         let is_in_page = r.ExceptionCode == EXCEPTION_IN_PAGE_ERROR as NTSTATUS;
-        if !is_av && !is_in_page {
+        let is_guard = r.ExceptionCode == STATUS_GUARD_PAGE_VIOLATION;
+        if !is_av && !is_in_page && !is_guard {
             return EXCEPTION_CONTINUE_SEARCH;
         }
         if is_av && r.NumberParameters >= 2 && r.ExceptionInformation[0] == WRITE {
@@ -2012,6 +2078,53 @@ mod mapping_tests {
             VirtualFree(p as *mut _, 0, MEM_RELEASE);
             VirtualFree((p + BLOCK) as *mut _, 0, MEM_RELEASE);
             windows_sys::Win32::Foundation::CloseHandle(section);
+        }
+    }
+
+    /// `known_view_range` detects both guarded blocks and overlapping mapped
+    /// views, so `writes(..., false)` and `ask_once` avoid doomed
+    /// `GetWriteWatch` calls without touching `JOURNAL` when known view memory
+    /// is queried.
+    #[test]
+    fn known_view_skips_write_watch_and_filters_ask_once() {
+        use super::{BLOCK, ask_once, ask_once_end, guards, known_view, known_view_range, writes};
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_ALL_ACCESS, MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile,
+        };
+        // SAFETY: Win32 virtual memory API calls for a 64 KiB aligned section view.
+        let (section, view, base) = unsafe {
+            let section = CreateFileMappingW(
+                -1isize as _,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                BLOCK as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            let view = MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, BLOCK);
+            assert!(!view.Value.is_null());
+            (section, view, view.Value as usize)
+        };
+        let b0 = base / BLOCK;
+        {
+            let mut g = guards();
+            g.absent.insert(b0);
+        }
+        assert!(known_view(base));
+        assert!(known_view_range(base, base + BLOCK));
+        assert!(writes(base, base + BLOCK, false).is_none());
+        ask_once(&[(base, base + BLOCK)]);
+        ask_once_end();
+        {
+            let mut g = guards();
+            g.absent.remove(&b0);
+        }
+        // SAFETY: clean up the test section view.
+        unsafe {
+            UnmapViewOfFile(view);
+            CloseHandle(section);
         }
     }
 }
