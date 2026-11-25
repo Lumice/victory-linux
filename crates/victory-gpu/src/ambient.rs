@@ -27,8 +27,8 @@
 //!
 //! shortcut: the same light everywhere, from everywhere; gone once rays run.
 
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
@@ -259,20 +259,41 @@ void main(uint3 at : SV_DispatchThreadID) {
 }
 "#;
 
-/// Views, used in turn: more than the passes of every list in flight.
-const SLOTS: u32 = 1024;
+/// Descriptor pairs (UAV light + SRV depth) allocated per shader-visible
+/// heap chunk. Retired chunks stay alive through [`HostList::keep`] and are
+/// reused only once no list still holds a reference (`references == 1`).
+const CHUNK_PAIRS: u32 = 256;
+
+struct HeapPool {
+    active: ID3D12DescriptorHeap,
+    used_pairs: u32,
+    retired: Vec<ID3D12DescriptorHeap>,
+    chunks_made: u32,
+}
 
 struct Pass {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
-    views: ID3D12DescriptorHeap,
+    heaps: Mutex<HeapPool>,
     step: u32,
-    next: AtomicU32,
+    passes: AtomicU64,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Pass {}
 // SAFETY: as above.
 unsafe impl Sync for Pass {}
+
+fn make_heap(device: &ID3D12Device) -> windows::core::Result<ID3D12DescriptorHeap> {
+    // SAFETY: plain shader-visible descriptor heap creation.
+    unsafe {
+        device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: CHUNK_PAIRS * 2,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            NodeMask: 0,
+        })
+    }
+}
 
 fn make(device: &ID3D12Device) -> windows::core::Result<Pass> {
     let code = crate::host::compile_hlsl(SOURCE, "ambient", "main", "cs_5_1")?;
@@ -288,19 +309,53 @@ fn make(device: &ID3D12Device) -> windows::core::Result<Pass> {
             ..Default::default()
         })?;
         let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-        let views = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-            Type: kind,
-            NumDescriptors: SLOTS * 2,
-            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-            NodeMask: 0,
-        })?;
+        let active = make_heap(device)?;
         Ok(Pass {
             root,
             pso,
-            views,
+            heaps: Mutex::new(HeapPool {
+                active,
+                used_pairs: 0,
+                retired: Vec::new(),
+                chunks_made: 1,
+            }),
             step: device.GetDescriptorHandleIncrementSize(kind),
-            next: AtomicU32::new(0),
+            passes: AtomicU64::new(0),
         })
+    }
+}
+
+impl Pass {
+    /// Reserves one `(light UAV, depth SRV)` descriptor pair from the active
+    /// chunk or recycles a retired chunk whose COM refcount dropped back to 1.
+    fn alloc_pair(&self, device: &ID3D12Device) -> windows::core::Result<(ID3D12DescriptorHeap, u32)> {
+        let mut pool = self.heaps.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.used_pairs >= CHUNK_PAIRS {
+            let recycled = pool
+                .retired
+                .iter()
+                .position(|h| crate::host::references(h) == 1)
+                .map(|i| pool.retired.swap_remove(i));
+            let next = match recycled {
+                Some(heap) => heap,
+                None => {
+                    let heap = make_heap(device)?;
+                    pool.chunks_made += 1;
+                    heap
+                }
+            };
+            let old = std::mem::replace(&mut pool.active, next);
+            pool.retired.push(old);
+            pool.used_pairs = 0;
+        }
+        let pair = pool.used_pairs;
+        pool.used_pairs += 1;
+        Ok((pool.active.clone(), pair * 2))
+    }
+
+    #[cfg(test)]
+    fn chunks_made(&self) -> u32 {
+        self.heaps.lock().unwrap_or_else(|e| e.into_inner()).chunks_made
     }
 }
 
@@ -333,6 +388,69 @@ pub(crate) fn hold(list: &HostList, image: This) -> bool {
     true
 }
 
+fn record_resources(
+    pass: &Pass,
+    device: &ID3D12Device,
+    list: &HostList,
+    light: &ID3D12Resource,
+    depth: Option<&ID3D12Resource>,
+    constants: [f32; 10],
+    width: u32,
+    height: u32,
+) -> bool {
+    let Ok((heap, slot)) = pass.alloc_pair(device).inspect_err(|e| {
+        static HEAP_WARN: std::sync::Once = std::sync::Once::new();
+        HEAP_WARN.call_once(|| tracing::warn!(error = %e, "no ambient descriptor heap chunk"));
+    }) else {
+        return false;
+    };
+    list.keep(light);
+    if let Some(depth) = depth {
+        list.keep(depth);
+    }
+    list.keep(&heap);
+    let l = &list.list;
+    uav_barrier(l);
+    // SAFETY: an open list; live textures and a live shader-visible heap
+    // retained by `list.keep` until the list resets after GPU completion.
+    unsafe {
+        let cpu = heap.GetCPUDescriptorHandleForHeapStart();
+        let gpu = heap.GetGPUDescriptorHandleForHeapStart();
+        let at = D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: cpu.ptr + (slot * pass.step) as usize,
+        };
+        let view = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_UINT,
+            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+            ..Default::default()
+        };
+        device.CreateUnorderedAccessView(light, None::<&ID3D12Resource>, Some(&view), at);
+        let seen = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
+            },
+        };
+        let beside = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: at.ptr + pass.step as usize };
+        device.CreateShaderResourceView(depth, Some(&seen), beside);
+        l.SetDescriptorHeaps(&[Some(heap)]);
+        l.SetComputeRootSignature(&pass.root);
+        l.SetPipelineState(&pass.pso);
+        l.SetComputeRoot32BitConstants(0, 10, constants.as_ptr().cast(), 0);
+        l.SetComputeRootDescriptorTable(
+            1,
+            D3D12_GPU_DESCRIPTOR_HANDLE {
+                ptr: gpu.ptr + u64::from(slot * pass.step),
+            },
+        );
+        l.Dispatch(width.div_ceil(8), height.div_ceil(8), 1);
+    }
+    uav_barrier(l);
+    true
+}
+
 fn record(list: &HostList, light: This, depth: Option<This>, held: f32) -> bool {
     let (Some(level), Some(host)) = (level(), host()) else {
         return false;
@@ -361,12 +479,10 @@ fn record(list: &HostList, light: This, depth: Option<This>, held: f32) -> bool 
     ONCE.call_once(|| {
         tracing::info!(level, width = d.Width, height = d.Height, "ambient light");
     });
-    let n = pass.next.fetch_add(1, Ordering::Relaxed);
-    let slot = n % SLOTS * 2;
+    let n = pass.passes.fetch_add(1, Ordering::Relaxed);
     if n % 512 == 511 {
         tracing::info!(passes = n + 1, held, width = d.Width, height = d.Height, "ambient passes so far");
     }
-    list.keep(light);
     // The depth the resolve just read, in the state it read it in; of the
     // light's size, or the shading is left out.
     let depth = depth.and_then(crate::resource::host_resource).filter(|t| {
@@ -374,57 +490,13 @@ fn record(list: &HostList, light: This, depth: Option<This>, held: f32) -> bool 
         let t = unsafe { t.GetDesc() };
         t.Format == DXGI_FORMAT_R32G8X24_TYPELESS && (t.Width, t.Height) == (d.Width, d.Height)
     });
-    if let Some(depth) = depth {
-        list.keep(depth);
-    }
-    let l = &list.list;
-    uav_barrier(l);
-    // SAFETY: an open list; a live texture the list keeps, in the
-    // unordered-access state as the program before left it; views in slots
-    // no list in flight reads.
-    unsafe {
-        let cpu = pass.views.GetCPUDescriptorHandleForHeapStart();
-        let gpu = pass.views.GetGPUDescriptorHandleForHeapStart();
-        let at = D3D12_CPU_DESCRIPTOR_HANDLE {
-            ptr: cpu.ptr + (slot * pass.step) as usize,
-        };
-        let view = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-            Format: DXGI_FORMAT_R32_UINT,
-            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
-            ..Default::default()
-        };
-        host.device
-            .CreateUnorderedAccessView(light, None::<&ID3D12Resource>, Some(&view), at);
-        let seen = D3D12_SHADER_RESOURCE_VIEW_DESC {
-            Format: DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,
-            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
-            },
-        };
-        let beside = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: at.ptr + pass.step as usize };
-        host.device.CreateShaderResourceView(depth, Some(&seen), beside);
-        l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
-        l.SetComputeRootSignature(&pass.root);
-        l.SetPipelineState(&pass.pso);
-        let [r, g, b] = tint();
-        let level = live_level().unwrap_or(level);
-        let [strength, radius, near, tan_y] = shade();
-        let strength = if depth.is_some() { strength } else { 0.0 };
-        let floor = *LEAST.lock().unwrap_or_else(|e| e.into_inner());
-        let constants = [level, r, g, b, strength, radius, near, tan_y, held, floor];
-        l.SetComputeRoot32BitConstants(0, 10, constants.as_ptr().cast(), 0);
-        l.SetComputeRootDescriptorTable(
-            1,
-            D3D12_GPU_DESCRIPTOR_HANDLE {
-                ptr: gpu.ptr + u64::from(slot * pass.step),
-            },
-        );
-        l.Dispatch((d.Width as u32).div_ceil(8), d.Height.div_ceil(8), 1);
-    }
-    uav_barrier(l);
-    true
+    let [r, g, b] = tint();
+    let level = live_level().unwrap_or(level);
+    let [strength, radius, near, tan_y] = shade();
+    let strength = if depth.is_some() { strength } else { 0.0 };
+    let floor = *LEAST.lock().unwrap_or_else(|e| e.into_inner());
+    let constants = [level, r, g, b, strength, radius, near, tan_y, held, floor];
+    record_resources(pass, &host.device, list, light, depth, constants, d.Width as u32, d.Height)
 }
 
 #[cfg(test)]
@@ -454,5 +526,147 @@ mod tests {
             return;
         };
         super::make(&host.device).expect("the ambient pass");
+    }
+
+    /// Recording past a chunk boundary within one live list forces a new
+    /// shader-visible heap chunk rather than overwriting in-flight pairs,
+    /// and dropping the completed list allows retired chunks to be recycled.
+    #[test]
+    fn ambient_executes_and_isolates_descriptors_across_chunk_wrap() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let pass = super::make(&host.device).expect("the ambient pass");
+        let n = super::CHUNK_PAIRS as usize + 16;
+        let tex_heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let tex_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 1,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R32_UINT,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut textures = Vec::with_capacity(n);
+        for _ in 0..n {
+            let mut tex: Option<ID3D12Resource> = None;
+            // SAFETY: plain device-local 1x1 R32_UINT UAV texture creation.
+            unsafe {
+                host.device
+                    .CreateCommittedResource(
+                        &tex_heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &tex_desc,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        None,
+                        &mut tex,
+                    )
+                    .expect("ambient test texture");
+            }
+            textures.push(tex.expect("created texture"));
+        }
+        let pitch = 512u64;
+        let (readback, data) = host
+            .shared_buffer(n as u64 * pitch)
+            .expect("ambient readback buffer");
+        let transition_tex = |resource: &ID3D12Resource, before, after| D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                    pResource: std::mem::ManuallyDrop::new(unsafe {
+                        std::mem::transmute_copy(resource)
+                    }),
+                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    StateBefore: before,
+                    StateAfter: after,
+                }),
+            },
+        };
+        let decode_r = |packed: u32| -> f32 {
+            let mant = (packed & 511) as f32;
+            let exp = (packed >> 27) as i32;
+            mant * 2f32.powi(exp - 24)
+        };
+        let run_batch = |list: &crate::host::HostList, base: usize, expect_chunks: u32| {
+            for (i, tex) in textures.iter().enumerate() {
+                let level = (base + i + 1) as f32;
+                let constants = [level, 1.0, 1.0, 1.0, 0.0, 0.6, 0.1, 0.45, 0.0, 0.0];
+                assert!(super::record_resources(&pass, &host.device, list, tex, None, constants, 1, 1));
+            }
+            assert_eq!(pass.chunks_made(), expect_chunks);
+            let barriers: Vec<_> = textures
+                .iter()
+                .map(|t| transition_tex(t, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE))
+                .collect();
+            // SAFETY: open list, all test textures are in UNORDERED_ACCESS state.
+            unsafe {
+                list.list.ResourceBarrier(&barriers);
+                for (i, tex) in textures.iter().enumerate() {
+                    let dst = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::ManuallyDrop::new(Some(readback.clone())),
+                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                            PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                                Offset: i as u64 * pitch,
+                                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                    Format: DXGI_FORMAT_R32_UINT,
+                                    Width: 1,
+                                    Height: 1,
+                                    Depth: 1,
+                                    RowPitch: 256,
+                                },
+                            },
+                        },
+                    };
+                    let src = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::ManuallyDrop::new(Some(tex.clone())),
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                    };
+                    list.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                }
+            }
+            list.close();
+            host.execute(&[list]);
+            // SAFETY: `host.execute` waited for fence completion before returning.
+            assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+            for i in 0..n {
+                // SAFETY: `data` covers `n * pitch` bytes of `readback`.
+                let packed = unsafe { data.add(i * pitch as usize).cast::<u32>().read_volatile() };
+                let got = decode_r(packed);
+                let want = (base + i + 1) as f32;
+                assert!(
+                    (got - want).abs() < 1e-3,
+                    "dispatch {i} expected ambient level {want}, got {got} (raw {packed:#x})"
+                );
+            }
+        };
+
+        let list1 = host.new_list().expect("first host list");
+        run_batch(&list1, 0, 2);
+        drop(list1);
+
+        // Transition textures back to UAV and cross another chunk boundary:
+        // retired chunk 0 must be recycled rather than allocating chunk 2.
+        let list2 = host.new_list().expect("second host list");
+        let to_uav: Vec<_> = textures
+            .iter()
+            .map(|t| transition_tex(t, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
+            .collect();
+        // SAFETY: open list, all test textures are in COPY_SOURCE state.
+        unsafe { list2.list.ResourceBarrier(&to_uav) };
+        run_batch(&list2, 200, 2);
+        drop(list2);
+        drop(readback);
     }
 }

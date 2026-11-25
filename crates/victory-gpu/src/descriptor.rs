@@ -1291,6 +1291,179 @@ mod tests {
         unsafe { VirtualFree(memory, 0, MEM_RELEASE) };
     }
 
+    /// Raw descriptor records copied into a shader-visible placed heap for
+    /// deferred views (buffers, 3D UAVs, CBVs) must retype the heap's initial
+    /// 2D null SRVs to matching null descriptors on `sync_heaps()` so shaders
+    /// reading them before deferred make do not hit a descriptor-type mismatch.
+    #[cfg(windows)]
+    #[test]
+    fn copied_deferred_records_retype_null_descriptors_and_survive_gpu_reads() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        let Some(host_dev) = crate::host::host() else {
+            return;
+        };
+        // SAFETY: private write-watched page released at the end of the test.
+        let memory = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                crate::watch::PAGE,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        };
+        assert!(!memory.is_null());
+        let desc = HeapDesc {
+            kind: VIEWS_KIND,
+            count: 64,
+            flags: SHADER_VISIBLE,
+            nodes: 1,
+        };
+        let placement = Placement {
+            address: memory as u64,
+            size: 64 * 32,
+        };
+        let mut h: This = std::ptr::null();
+        assert_eq!(create(desc, placement, &mut h), S_OK);
+        let Some(host_heap) = heap(h).host() else {
+            slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
+            unsafe { VirtualFree(memory, 0, MEM_RELEASE) };
+            return;
+        };
+        for s in 0..5u32 {
+            assert_eq!(host_heap.null_kind(s), host::NULL_SRV_2D);
+        }
+
+        let mut tmp = [0u64; 4];
+        let tmp_ptr = tmp.as_mut_ptr() as u64;
+        let copy_slot = |idx: usize, src: *const u8| {
+            // SAFETY: destination is inside the 64-slot placed heap page.
+            unsafe {
+                std::ptr::copy_nonoverlapping(src, memory.cast::<u8>().add(idx * 32), 32);
+            }
+        };
+
+        let mut buf_res = [0u32; 14];
+        buf_res[0] = 1;
+        buf_res[4] = 256;
+        let mut buf_desc = [0u32; 16];
+        buf_desc[0] = 61; // DXGI_FORMAT_R32_TYPELESS
+        buf_desc[1] = 1; // DIMENSION_BUFFER
+        buf_desc[2] = 5768;
+        buf_desc[5] = 4;
+        buf_desc[7] = 1; // RAW
+        (buf_desc[10], buf_desc[11]) = (0x0000_0000, 0x7fec);
+
+        let tex3d_res = [4u32, 0, 0, 0, 4, 0, 4, 0x1_0004, 42, 1, 0, 0x105, 0, 0];
+        let mut tex3d_desc = [0u32; 16];
+        tex3d_desc[0] = 42; // DXGI_FORMAT_R32_UINT
+        tex3d_desc[1] = 8; // DIMENSION_TEXTURE3D
+        (tex3d_desc[10], tex3d_desc[11]) = (0x0010_0000, 0x7fec);
+
+        // Slot 0: Placed Buffer SRV, Slot 1: Placed Buffer UAV,
+        // Slot 2: Placed 3D UAV, Slot 3: Constant Buffer View.
+        create_placed_srv(std::ptr::null(), &buf_res, &buf_desc, tmp_ptr);
+        copy_slot(0, tmp_ptr as *const u8);
+        create_placed_uav(std::ptr::null(), &buf_res, &buf_desc, tmp_ptr);
+        copy_slot(1, tmp_ptr as *const u8);
+        create_placed_uav(std::ptr::null(), &tex3d_res, &tex3d_desc, tmp_ptr);
+        copy_slot(2, tmp_ptr as *const u8);
+        create_cbv(std::ptr::null(), &[0x1000, 7, 256, 0], tmp_ptr);
+        copy_slot(3, tmp_ptr as *const u8);
+
+        sync_heaps();
+        assert!(!host_heap.made(0) && !host_heap.made(1) && !host_heap.made(2) && !host_heap.made(3));
+        assert_eq!(host_heap.null_kind(0), host::NULL_SRV_BUFFER);
+        assert_eq!(host_heap.null_kind(1), host::NULL_UAV_BUFFER);
+        assert_eq!(host_heap.null_kind(2), host::NULL_UAV_3D);
+        assert_eq!(host_heap.null_kind(3), host::NULL_CBV);
+
+        // Transition between two distinct non-2D null kinds (while made == 0)
+        // and from a non-2D null kind back to empty zeros (NULL_SRV_2D).
+        create_placed_uav(std::ptr::null(), &buf_res, &buf_desc, tmp_ptr);
+        copy_slot(0, tmp_ptr as *const u8);
+        copy_slot(3, [0u8; 32].as_ptr());
+        sync_heaps();
+        assert_eq!(host_heap.null_kind(0), host::NULL_UAV_BUFFER);
+        assert_eq!(host_heap.null_kind(3), host::NULL_SRV_2D);
+
+        // Restore Slot 0 to Placed Buffer SRV so slots 0..3 hold (Buffer SRV, Buffer UAV, 3D UAV).
+        create_placed_srv(std::ptr::null(), &buf_res, &buf_desc, tmp_ptr);
+        copy_slot(0, tmp_ptr as *const u8);
+        sync_heaps();
+        assert_eq!(host_heap.null_kind(0), host::NULL_SRV_BUFFER);
+
+        // Execute a compute shader on the GPU reading directly from those three
+        // null-retyped deferred slots to verify hardware survival and null semantics.
+        const SHADER: &str = r#"
+#define RS "UAV(u2), DescriptorTable(SRV(t0), UAV(u0), UAV(u1))"
+RWByteAddressBuffer out_buf : register(u2);
+ByteAddressBuffer null_srv : register(t0);
+RWByteAddressBuffer null_uav : register(u0);
+RWTexture3D<uint> null_uav3d : register(u1);
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void main() {
+    uint v0 = null_srv.Load(0);
+    null_uav.Store(0, 0x12345678u);
+    uint v1 = null_uav.Load(0);
+    null_uav3d[uint3(0, 0, 0)] = 0x87654321u;
+    uint v2 = null_uav3d[uint3(0, 0, 0)];
+    out_buf.Store4(0, uint4(v0, v1, v2, 0xA5A5A5A5u));
+}
+"#;
+        let code = crate::host::compile_hlsl(SHADER, "null descriptor check", "main", "cs_5_1")
+            .expect("compile null descriptor test shader");
+        // SAFETY: plain D3D12 root signature and compute PSO creation.
+        let (root, pso): (ID3D12RootSignature, ID3D12PipelineState) = unsafe {
+            let root: ID3D12RootSignature = host_dev
+                .device
+                .CreateRootSignature(0, &code)
+                .expect("root signature");
+            let pso = host_dev
+                .device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: code.as_ptr().cast(),
+                        BytecodeLength: code.len(),
+                    },
+                    ..Default::default()
+                })
+                .expect("pso");
+            (root, pso)
+        };
+        let (out_buf, out_data) = host_dev.shared_buffer(256).expect("readback buffer");
+        // SAFETY: `out_data` points to 256 writable bytes before GPU use.
+        unsafe { std::ptr::write_bytes(out_data, 0x55, 16) };
+        let list = host_dev.new_list().expect("host list");
+        // SAFETY: open list, live heap, root signature, PSO, and shared buffer.
+        unsafe {
+            list.list.SetDescriptorHeaps(&[Some(host_heap.heap.clone())]);
+            list.list.SetComputeRootSignature(&root);
+            list.list.SetPipelineState(&pso);
+            list.list.SetComputeRootUnorderedAccessView(0, out_buf.GetGPUVirtualAddress());
+            list.list.SetComputeRootDescriptorTable(1, host_heap.gpu_handle(0));
+            list.list.Dispatch(1, 1, 1);
+        }
+        list.close();
+        host_dev.execute(&[&list]);
+        // SAFETY: `host_dev.execute` waited on the fence; device query is safe.
+        assert!(unsafe { host_dev.device.GetDeviceRemovedReason() }.is_ok());
+        // SAFETY: `out_data` holds the four u32 values stored by the shader.
+        let result = unsafe { std::slice::from_raw_parts(out_data.cast::<u32>(), 4) };
+        assert_eq!(result, &[0, 0, 0, 0xA5A5_A5A5]);
+
+        drop(list);
+        drop(out_buf);
+        slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
+        // SAFETY: allocation belongs to this test and the placed heap was released above.
+        unsafe { VirtualFree(memory, 0, MEM_RELEASE) };
+    }
+
     #[test]
     fn views_survive_copies() {
         let null = std::ptr::null();
