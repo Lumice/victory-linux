@@ -69,6 +69,12 @@ pub(crate) fn start() {
         if std::env::var_os("VICTORY_DRIVER_WATCH").is_some_and(|v| v == "0") {
             return;
         }
+        // Wine has no display drivers' entries in an event log to watch,
+        // and its `wevtapi` subscription is a stub that only fails.
+        if crate::watch::on_wine() {
+            tracing::info!("driver watch: not started on Wine");
+            return;
+        }
         let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
         let channel = wide("System");
         // The kernel drivers of the three vendors, and the system's own
@@ -175,6 +181,12 @@ mod tests {
     /// query (a query it cannot read is refused at once).
     #[test]
     fn the_system_takes_the_subscription() {
+        // Wine's `EvtSubscribe` is a stub that refuses every subscription,
+        // which is why [`start`] does not subscribe there.
+        if crate::watch::on_wine() {
+            eprintln!("on Wine: EvtSubscribe is a stub and `start` does not subscribe; skipped");
+            return;
+        }
         let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
         let (channel, query) = (wide("System"), wide("*[System[Provider[@Name='nvlddmkm' or @Name='Display']]]"));
         // SAFETY: as in `start`.

@@ -552,10 +552,17 @@ pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File
         return read(buffer, size, count, stream);
     }
     const CHUNK: usize = 1 << 20;
-    let mut beside = vec![0u8; total.min(CHUNK)];
+    let mut stack = [0u8; 4096];
+    let mut heap = Vec::new();
+    let beside: &mut [u8] = if total <= stack.len() {
+        &mut stack[..total]
+    } else {
+        heap.resize(total.min(CHUNK), 0);
+        &mut heap
+    };
     let mut done = 0;
     while done < total {
-        let want = (total - done).min(CHUNK);
+        let want = (total - done).min(beside.len());
         let n = read(beside.as_mut_ptr(), 1, want, stream);
         if n > 0 {
             victory_gpu::kernel_will_write(buffer as usize + done, n);

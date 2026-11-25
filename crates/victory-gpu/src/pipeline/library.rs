@@ -511,7 +511,13 @@ fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
             tracing::warn!(error = %e, "the rejected host pipeline library could not be kept under its other name");
         }
     }
-    let library = make(&[]).ok()?;
+    let library = match make(&[]) {
+        Ok(library) => library,
+        Err(error) => {
+            tracing::warn!(%error, "host pipeline library could not be created; pipeline disk cache disabled");
+            return None;
+        }
+    };
     Some(Library {
         library,
         _blob: Blob::None,
@@ -592,49 +598,84 @@ pub(crate) fn pipeline(
 /// last save and `SAVE_EVERY` has passed (or `now`).
 pub(crate) fn save(now: bool) {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let Some(dir) = DIR.get() else { return };
+    save_in(dir, library(), now, &LAST);
+}
+
+fn save_in(
+    dir: &std::path::Path,
+    library: Option<&Library>,
+    now: bool,
+    last: &Mutex<Option<std::time::Instant>>,
+) {
+    static DISK: Mutex<()> = Mutex::new(());
     const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
-    let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
     {
-        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        if !now && last.is_some_and(|t| t.elapsed() < SAVE_EVERY) {
+        let mut guard = last.lock().unwrap_or_else(|e| e.into_inner());
+        if !now && guard.is_some_and(|t| t.elapsed() < SAVE_EVERY) {
             return;
         }
-        *last = Some(std::time::Instant::now());
+        *guard = Some(std::time::Instant::now());
     }
-    if let Err(e) = std::fs::create_dir_all(dir) {
+    let _disk = DISK.lock().unwrap_or_else(|e| e.into_inner());
+    let used_changed = USED_CHANGED.swap(false, Ordering::Relaxed);
+    let tmp = dir.join(LIBRARY_FILE).with_extension("tmp");
+    // The bytes of the library written to `tmp`; 0 when no pipeline was
+    // added (or no pipeline library is open), so only the early list is
+    // written.
+    let bytes = match library {
+        Some(library) => {
+            let _all = one_call();
+            // No store between asking the size and writing; loads go on.
+            let _alone = library.saving.write().unwrap_or_else(|e| e.into_inner());
+            let added = library.added.load(Ordering::Relaxed);
+            if !used_changed && added == 0 {
+                return;
+            }
+            if added == 0 {
+                0
+            } else if let Err(e) = std::fs::create_dir_all(dir) {
+                if used_changed {
+                    USED_CHANGED.store(true, Ordering::Relaxed);
+                }
+                tracing::warn!(error = %e, "host pipeline library not saved");
+                return;
+            } else {
+                // SAFETY: a plain query.
+                let size = unsafe { library.library.GetSerializedSize() };
+                let _call = call("serialise", "the whole library");
+                if let Err(e) = serialise(&library.library, &tmp, size) {
+                    if used_changed {
+                        USED_CHANGED.store(true, Ordering::Relaxed);
+                    }
+                    tracing::warn!(error = %e, "host pipeline library not serialised");
+                    let _ = std::fs::remove_file(&tmp);
+                    return;
+                }
+                library.added.store(0, Ordering::Relaxed);
+                SAVED.store(size as u64, Ordering::Relaxed);
+                size
+            }
+        }
+        None if !used_changed => return,
+        None => 0,
+    };
+    if bytes == 0
+        && let Err(e) = std::fs::create_dir_all(dir)
+    {
+        if used_changed {
+            USED_CHANGED.store(true, Ordering::Relaxed);
+        }
         tracing::warn!(error = %e, "host pipeline library not saved");
         return;
     }
-    let tmp = dir.join(LIBRARY_FILE).with_extension("tmp");
-    // The bytes of the library written to `tmp`; 0 when no pipeline was
-    // added: the library on disk is then what it was, and only the early
-    // list is written (a title pipeline first drawn with wrote all 1,352 MB
-    // of the library again: run 60's second save).
-    let bytes = {
-        let _all = one_call();
-        // No store between asking the size and writing; loads go on.
-        let _alone = library.saving.write().unwrap_or_else(|e| e.into_inner());
-        let added = library.added.load(Ordering::Relaxed);
-        if !USED_CHANGED.swap(false, Ordering::Relaxed) && added == 0 {
-            return;
-        }
-        if added == 0 {
-            0
-        } else {
-            // SAFETY: a plain query.
-            let size = unsafe { library.library.GetSerializedSize() };
-            let _call = call("serialise", "the whole library");
-            if let Err(e) = serialise(&library.library, &tmp, size) {
-                tracing::warn!(error = %e, "host pipeline library not serialised");
-                let _ = std::fs::remove_file(&tmp);
-                return;
-            }
-            library.added.store(0, Ordering::Relaxed);
-            SAVED.store(size as u64, Ordering::Relaxed);
-            size
-        }
-    };
-    let used: Vec<String> = USED.lock().unwrap_or_else(|e| e.into_inner()).iter().flatten().cloned().collect();
+    let early: Vec<String> = USED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .flatten()
+        .cloned()
+        .collect();
     let library_written = if bytes > 0 { replace_library(dir, &tmp) } else { Ok(()) };
     if bytes > 0 && library_written.is_ok() {
         // In place unless the system refused and the new one waits beside it.
@@ -650,18 +691,27 @@ pub(crate) fn save(now: bool) {
             )
         });
     }
-    let written = library_written
-        .and_then(|()| write_atomically(&dir.join(EARLY_FILE), used.join("\n").as_bytes()));
+    let written = if used_changed || !dir.join(EARLY_FILE).exists() {
+        library_written
+            .and_then(|()| write_atomically(&dir.join(EARLY_FILE), early.join("\n").as_bytes()))
+    } else {
+        library_written
+    };
     match written {
         Ok(()) => tracing::info!(
             bytes,
-            early = used.len(),
+            early = early.len(),
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
             started_early = EARLY.load(Ordering::Relaxed),
             "host pipeline library saved"
         ),
-        Err(e) => tracing::warn!(error = %e, "host pipeline library not saved"),
+        Err(e) => {
+            if used_changed {
+                USED_CHANGED.store(true, Ordering::Relaxed);
+            }
+            tracing::warn!(error = %e, "host pipeline library not saved");
+        }
     }
 }
 
@@ -706,14 +756,19 @@ fn write_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()>
 static USED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 static USED_CHANGED: AtomicBool = AtomicBool::new(false);
 
+fn read_early_list(dir: &std::path::Path) -> HashSet<String> {
+    let listed = std::fs::read_to_string(dir.join(EARLY_FILE)).unwrap_or_default();
+    listed
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
 fn used() -> std::sync::MutexGuard<'static, Option<HashSet<String>>> {
     let mut used = USED.lock().unwrap_or_else(|e| e.into_inner());
     if used.is_none() {
-        let listed = DIR
-            .get()
-            .and_then(|d| std::fs::read_to_string(d.join(EARLY_FILE)).ok())
-            .unwrap_or_default();
-        let set: HashSet<String> = listed.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect();
+        let set = DIR.get().map(PathBuf::as_path).map_or_else(HashSet::new, read_early_list);
         tracing::info!(pipelines = set.len(), "title pipelines to start early");
         *used = Some(set);
     }
@@ -861,5 +916,28 @@ mod tests {
             pattern(page * 4096, &mut expected);
             assert!(bytes == &expected[..], "page {page} of the replaced library no longer reads as the old file");
         }
+    }
+
+    #[test]
+    fn early_list_saves_without_pipeline_library() {
+        let dir = tempfile::tempdir().unwrap();
+        let last = Mutex::new(None);
+        let key = "early_list_without_library_key";
+        note_used(key);
+        save_in(dir.path(), None, true, &last);
+
+        let early_path = dir.path().join(EARLY_FILE);
+        assert!(early_path.is_file());
+        assert!(!dir.path().join(LIBRARY_FILE).exists());
+        let loaded = read_early_list(dir.path());
+        assert!(loaded.contains(key));
+
+        let key2 = "early_list_throttled_key";
+        note_used(key2);
+        save_in(dir.path(), None, false, &last);
+        assert!(!read_early_list(dir.path()).contains(key2));
+
+        save_in(dir.path(), None, true, &last);
+        assert!(read_early_list(dir.path()).contains(key2));
     }
 }

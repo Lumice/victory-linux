@@ -1020,6 +1020,10 @@ fn own_bits_on() -> bool {
 /// as data ([`Lower::interp`]).
 pub(super) const FIRST_HALF: &str = "the first half of an interpolation";
 
+fn first_half_on() -> bool {
+    std::env::var_os("VICTORY_FIRST_HALF").is_none_or(|v| v != "0")
+}
+
 thread_local! {
     /// Whether first halves of interpolations are evaluated as the pair
     /// they start ([`with_first_half_pairs`]).
@@ -1030,10 +1034,14 @@ thread_local! {
 /// pair they start: the translation of a program refused with
 /// [`FIRST_HALF`] (`VICTORY_FIRST_HALF=0`: refused again, as before).
 pub(super) fn with_first_half_pairs<R>(translate: impl FnOnce() -> R) -> R {
-    let before = FIRST_HALF_PAIRS.replace(true);
-    let result = translate();
-    FIRST_HALF_PAIRS.set(before);
-    result
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            FIRST_HALF_PAIRS.set(self.0);
+        }
+    }
+    let _reset = Reset(FIRST_HALF_PAIRS.replace(true));
+    translate()
 }
 
 pub(super) fn host_max_wave() -> u32 {
@@ -1519,7 +1527,7 @@ impl<'a> Lower<'a> {
                 // first half only the second half reads is gone before lowering.
                 // Only in the second translation of a program the first
                 // one refused for it ([`with_first_half_pairs`]).
-                if FIRST_HALF_PAIRS.get() && std::env::var_os("VICTORY_FIRST_HALF").is_none_or(|v| v != "0") {
+                if FIRST_HALF_PAIRS.get() && first_half_on() {
                     for (_, i) in &x.io.interps {
                         if let Interp::Interpolated { first, .. } = i {
                             for s in first {
@@ -2176,6 +2184,7 @@ impl<'a> Lower<'a> {
             let any = self.s.m.cmp(c, pred::NE, bits, zero);
             let first = self.s.m.select(c, any, first, zero);
             let from = self.s.m.bin(c, Bin::Add, base, first);
+            let from = self.s.m.select(c, any, from, lane);
             let theirs = self.read_lane(sum, from);
             let theirs = self.s.m.select(c, any, theirs, zero);
             sum = self.add_halves(sum, theirs);
@@ -2183,7 +2192,8 @@ impl<'a> Lower<'a> {
         let (high, low, one) = (self.s.m.i32(0xFFFF_0000), self.s.m.i32(0xFFFF), self.s.m.i32(1));
         let lane0 = self.s.m.bin(c, Bin::And, blo, one);
         let lane0 = self.s.m.cmp(c, pred::NE, lane0, zero);
-        let first = self.read_lane(x, zero);
+        let lane0_src = self.s.m.select(c, lane0, zero, lane);
+        let first = self.read_lane(x, lane0_src);
         let first = self.s.m.select(c, lane0, first, zero);
         let first = self.s.m.bin(c, Bin::And, first, high);
         let sum = self.s.m.bin(c, Bin::And, sum, low);
@@ -9058,23 +9068,23 @@ impl<'a> Lower<'a> {
 
     fn interp(&mut self, inst: &Inst, site: Site) -> Result<(), Why> {
         let Some(&interp) = self.interps.get(&site) else {
-            // The first half of a pair: its second half interpolates the
-            // attribute itself, so nothing needs this half's partial sum.
-            // But an f16 second half that writes the high half of the
-            // register this one wrote keeps the low half as it was (the
-            // console compiler reuses the register; the low half is not
-            // read), so the register needs a value: 0.
-            let name = inst.name();
-            if name == "v_interp_p1_f32" || name == "v_interp_p1ll_f16" {
-                let dst = match &inst.fields {
-                    Fields::Vintrp { dst, .. } => Some(*dst),
-                    Fields::Valu(v) => v.dst,
-                    _ => None,
-                };
-                if let Some(Operand::Vector { reg, .. }) = dst {
-                    let zero = self.s.m.i32(0);
-                    self.write(inst, Reg::V(reg), zero, None);
-                    return Ok(());
+            // Wait for the `FIRST_HALF` retry (`with_first_half_pairs`) before
+            // zeroing orphaned register-reused `p1_f32`/`p1ll_f16` halves, so a
+            // program reading a first half as data triggers Pass 2 instead of
+            // silently reading 0 on Pass 1.
+            if FIRST_HALF_PAIRS.get() && first_half_on() {
+                let name = inst.name();
+                if name == "v_interp_p1_f32" || name == "v_interp_p1ll_f16" {
+                    let dst = match &inst.fields {
+                        Fields::Vintrp { dst, .. } => Some(*dst),
+                        Fields::Valu(v) => v.dst,
+                        _ => None,
+                    };
+                    if let Some(Operand::Vector { reg, .. }) = dst {
+                        let zero = self.s.m.i32(0);
+                        self.write(inst, Reg::V(reg), zero, None);
+                        return Ok(());
+                    }
                 }
             }
             return Err(FIRST_HALF);

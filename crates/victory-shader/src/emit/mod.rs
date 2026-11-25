@@ -1783,4 +1783,49 @@ mod barycentric_tests {
         let words = [0xC812_0000, e0, e1, S_ENDPGM];
         assert!(pixel(&words, PERSP_CENTER).is_err());
     }
+
+    #[test]
+    fn first_half_read_as_data_retries_with_pairs() {
+        // v_interp_p1_f32 v2, v0, attr0.x; read v2 before p2 overwrites it;
+        // v_interp_p2_f32 v2, v1, attr0.x; add v4, v2, v3; exp mrt0, v4.
+        let [e0, e1] = exp_mrt0(4);
+        let words = [
+            0xC808_0000,        // v_interp_p1_f32 v2, v0, attr0.x
+            v_add_f32(3, 2, 2), // reads first-half partial sum v2 as data
+            0xC809_0001,        // v_interp_p2_f32 v2, v1, attr0.x
+            v_add_f32(4, 2, 3),
+            e0,
+            e1,
+            S_ENDPGM,
+        ];
+        assert!(matches!(
+            pixel(&words, PERSP_CENTER),
+            Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF
+        ));
+        let shader = lower::with_first_half_pairs(|| pixel(&words, PERSP_CENTER))
+            .expect("retry with first_half_pairs evaluates paired first half");
+        validate(&shader);
+    }
+
+    #[test]
+    fn first_half_retry_guard_restores_flag_on_panic() {
+        let [e0, e1] = exp_mrt0(4);
+        let words = [
+            0xC808_0000,
+            v_add_f32(3, 2, 2),
+            0xC809_0001,
+            v_add_f32(4, 2, 3),
+            e0,
+            e1,
+            S_ENDPGM,
+        ];
+        let panicked = std::panic::catch_unwind(|| {
+            lower::with_first_half_pairs::<()>(|| panic!("simulated translation panic"));
+        });
+        assert!(panicked.is_err());
+        assert!(matches!(
+            pixel(&words, PERSP_CENTER),
+            Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF
+        ));
+    }
 }

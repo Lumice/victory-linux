@@ -130,8 +130,9 @@ pub(crate) enum C {
     /// `watch::writes` kernel askings that failed (the range is not
     /// write-watched: view memory or not watchable).
     WatchFailed,
-    /// `watch::writes` askings not made because the range's first block is
-    /// already known to be guarded view memory (no kernel call).
+    /// `watch::writes` / `watch::ask_once` askings not made because the
+    /// range's first block is already known to be guarded view memory, or
+    /// on Wine the range overlaps a mapped view (no kernel call).
     WatchKnownView,
 }
 const COUNTERS: usize = 80;

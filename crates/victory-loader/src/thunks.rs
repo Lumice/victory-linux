@@ -65,7 +65,12 @@ extern "system" fn unimplemented_import(site: &'static ImportSite) -> u64 {
             // Into the crash log too: `abort` ends the process without
             // running the handlers that write it.
             let (dll, symbol) = (&site.dll, &site.symbol);
-            let text = format!("VIctory: unimplemented import {dll}!{symbol} called");
+            let stack = crate::capture_stack(0);
+            let text = if stack.is_empty() {
+                format!("VIctory: unimplemented import {dll}!{symbol} called")
+            } else {
+                format!("VIctory: unimplemented import {dll}!{symbol} called\n{stack}")
+            };
             crate::log_crash(&text);
             // SAFETY: plain Win32 calls without preconditions.
             unsafe {
@@ -183,5 +188,6 @@ mod tests {
         let text = std::fs::read_to_string(&log).unwrap_or_default();
         let named = text.contains("VIctory: unimplemented import probe.dll!Missing called");
         assert!(named, "crash log: {text:?}");
+        assert!(text.contains("+0x"), "missing caller stack in crash log: {text:?}");
     }
 }
