@@ -2355,6 +2355,8 @@ struct Deferred {
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
     kept: Vec<windows::core::IUnknown>,
+    /// Shared Rust leases kept alive until the list is reset.
+    leases: Vec<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
     refreshed: std::collections::HashSet<(usize, usize, usize)>,
@@ -6971,6 +6973,7 @@ impl HostList {
             if !(deferred.copies.is_empty()
                 && deferred.uploads.is_empty()
                 && deferred.kept.is_empty()
+                && deferred.leases.is_empty()
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
                 && deferred.backs.is_empty())
@@ -7330,6 +7333,11 @@ impl HostList {
         if let Ok(object) = object.cast::<windows::core::IUnknown>() {
             self.deferred().kept.push(object);
         }
+    }
+
+    /// Keeps a shared Rust lease alive until the list is reset or dropped.
+    pub(crate) fn keep_lease(&self, lease: std::sync::Arc<dyn std::any::Any + Send + Sync>) {
+        self.deferred().leases.push(lease);
     }
 
     /// Whether this is the first time since the reset that the list asks

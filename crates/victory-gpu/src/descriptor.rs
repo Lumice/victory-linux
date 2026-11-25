@@ -1333,29 +1333,101 @@ mod tests {
             unsafe { VirtualFree(memory, 0, MEM_RELEASE) };
             return;
         };
-        for s in 0..5u32 {
-            assert_eq!(host_heap.null_kind(s), host::NULL_SRV_2D);
+        for s in 0..9u32 {
+            assert_eq!(host_heap.null_spec(s), host::NULL_SRV_2D);
         }
 
         let mut tmp = [0u64; 4];
         let tmp_ptr = tmp.as_mut_ptr() as u64;
+        use windows::Win32::Graphics::Dxgi::Common::*;
         let copy_slot = |idx: usize, src: *const u8| {
             // SAFETY: destination is inside the 64-slot placed heap page.
             unsafe {
                 std::ptr::copy_nonoverlapping(src, memory.cast::<u8>().add(idx * 32), 32);
             }
         };
+        let srv_words = |desc: D3D12_SHADER_RESOURCE_VIEW_DESC| -> [u32; 16] {
+            let mut out = [0u32; 16];
+            // SAFETY: 40-byte POD view description.
+            let w: [u32; 10] = unsafe { std::mem::transmute(desc) };
+            out[..10].copy_from_slice(&w);
+            (out[10], out[11]) = (0x0000_0000, 0x7fec);
+            out
+        };
+        let uav_words = |desc: D3D12_UNORDERED_ACCESS_VIEW_DESC| -> [u32; 16] {
+            let mut out = [0u32; 16];
+            // SAFETY: 40-byte POD view description.
+            let w: [u32; 10] = unsafe { std::mem::transmute(desc) };
+            out[..10].copy_from_slice(&w);
+            (out[10], out[11]) = (0x0000_0000, 0x7fec);
+            out
+        };
 
         let mut buf_res = [0u32; 14];
         buf_res[0] = 1;
         buf_res[4] = 256;
-        let mut buf_desc = [0u32; 16];
-        buf_desc[0] = 61; // DXGI_FORMAT_R32_TYPELESS
-        buf_desc[1] = 1; // DIMENSION_BUFFER
-        buf_desc[2] = 5768;
-        buf_desc[5] = 4;
-        buf_desc[7] = 1; // RAW
-        (buf_desc[10], buf_desc[11]) = (0x0000_0000, 0x7fec);
+
+        let buf_struct_srv = srv_words(D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_UNKNOWN,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    NumElements: 4,
+                    StructureByteStride: 16,
+                    ..Default::default()
+                },
+            },
+        });
+        let buf_typed_srv = srv_words(D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV { NumElements: 4, ..Default::default() },
+            },
+        });
+        let buf_raw_srv = srv_words(D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    NumElements: 4,
+                    Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                    ..Default::default()
+                },
+            },
+        });
+        let buf_struct_uav = uav_words(D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_UNKNOWN,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_UAV {
+                    NumElements: 4,
+                    StructureByteStride: 24,
+                    ..Default::default()
+                },
+            },
+        });
+        let buf_typed_uav = uav_words(D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_UINT,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_UAV { NumElements: 4, ..Default::default() },
+            },
+        });
+        let buf_raw_uav = uav_words(D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_UAV {
+                    NumElements: 4,
+                    Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                    ..Default::default()
+                },
+            },
+        });
 
         let tex3d_res = [4u32, 0, 0, 0, 4, 0, 4, 0x1_0004, 42, 1, 0, 0x105, 0, 0];
         let mut tex3d_desc = [0u32; 16];
@@ -1363,55 +1435,88 @@ mod tests {
         tex3d_desc[1] = 8; // DIMENSION_TEXTURE3D
         (tex3d_desc[10], tex3d_desc[11]) = (0x0010_0000, 0x7fec);
 
-        // Slot 0: Placed Buffer SRV, Slot 1: Placed Buffer UAV,
-        // Slot 2: Placed 3D UAV, Slot 3: Constant Buffer View.
-        create_placed_srv(std::ptr::null(), &buf_res, &buf_desc, tmp_ptr);
+        // Slots 0..=8: Structured SRV, Typed SRV, Raw SRV, Structured UAV, Typed UAV,
+        // Raw UAV, 3D UAV, CBV, and an extra deferred Raw SRV to test P2-B clearing.
+        create_placed_srv(std::ptr::null(), &buf_res, &buf_struct_srv, tmp_ptr);
         copy_slot(0, tmp_ptr as *const u8);
-        create_placed_uav(std::ptr::null(), &buf_res, &buf_desc, tmp_ptr);
+        create_placed_srv(std::ptr::null(), &buf_res, &buf_typed_srv, tmp_ptr);
         copy_slot(1, tmp_ptr as *const u8);
-        create_placed_uav(std::ptr::null(), &tex3d_res, &tex3d_desc, tmp_ptr);
+        create_placed_srv(std::ptr::null(), &buf_res, &buf_raw_srv, tmp_ptr);
         copy_slot(2, tmp_ptr as *const u8);
-        create_cbv(std::ptr::null(), &[0x1000, 7, 256, 0], tmp_ptr);
+        create_placed_uav(std::ptr::null(), &buf_res, &buf_struct_uav, tmp_ptr);
         copy_slot(3, tmp_ptr as *const u8);
+        create_placed_uav(std::ptr::null(), &buf_res, &buf_typed_uav, tmp_ptr);
+        copy_slot(4, tmp_ptr as *const u8);
+        create_placed_uav(std::ptr::null(), &buf_res, &buf_raw_uav, tmp_ptr);
+        copy_slot(5, tmp_ptr as *const u8);
+        create_placed_uav(std::ptr::null(), &tex3d_res, &tex3d_desc, tmp_ptr);
+        copy_slot(6, tmp_ptr as *const u8);
+        create_cbv(std::ptr::null(), &[0x1000, 7, 256, 0], tmp_ptr);
+        copy_slot(7, tmp_ptr as *const u8);
+        create_placed_srv(std::ptr::null(), &buf_res, &buf_raw_srv, tmp_ptr);
+        copy_slot(8, tmp_ptr as *const u8);
 
         sync_heaps();
-        assert!(!host_heap.made(0) && !host_heap.made(1) && !host_heap.made(2) && !host_heap.made(3));
-        assert_eq!(host_heap.null_kind(0), host::NULL_SRV_BUFFER);
-        assert_eq!(host_heap.null_kind(1), host::NULL_UAV_BUFFER);
-        assert_eq!(host_heap.null_kind(2), host::NULL_UAV_3D);
-        assert_eq!(host_heap.null_kind(3), host::NULL_CBV);
+        for s in 0..=8 {
+            assert!(!host_heap.made(s));
+        }
+        assert_eq!(host_heap.null_spec(0), host::null_srv_structured(16));
+        assert_eq!(host_heap.null_spec(1), host::null_srv_typed(2));
+        assert_eq!(host_heap.null_spec(2), host::NULL_SRV_BUFFER);
+        assert_eq!(host_heap.null_spec(3), host::null_uav_structured(24));
+        assert_eq!(host_heap.null_spec(4), host::null_uav_typed(42));
+        assert_eq!(host_heap.null_spec(5), host::NULL_UAV_BUFFER);
+        assert_eq!(host_heap.null_spec(6), host::NULL_UAV_3D);
+        assert_eq!(host_heap.null_spec(7), host::NULL_CBV);
+        assert_eq!(host_heap.null_spec(8), host::NULL_SRV_BUFFER);
+        assert!(host_heap.buffer_slots().contains(&8));
 
-        // Transition between two distinct non-2D null kinds (while made == 0)
-        // and from a non-2D null kind back to empty zeros (NULL_SRV_2D).
-        create_placed_uav(std::ptr::null(), &buf_res, &buf_desc, tmp_ptr);
+        // Transition between distinct non-2D null specs (while made == 0), and
+        // confirm zeroing a deferred record clears both `null_spec` and `buffer_slots`.
+        create_placed_uav(std::ptr::null(), &buf_res, &buf_raw_uav, tmp_ptr);
         copy_slot(0, tmp_ptr as *const u8);
-        copy_slot(3, [0u8; 32].as_ptr());
+        copy_slot(7, [0u8; 32].as_ptr());
+        copy_slot(8, [0u8; 32].as_ptr());
         sync_heaps();
-        assert_eq!(host_heap.null_kind(0), host::NULL_UAV_BUFFER);
-        assert_eq!(host_heap.null_kind(3), host::NULL_SRV_2D);
+        assert_eq!(host_heap.null_spec(0), host::NULL_UAV_BUFFER);
+        assert_eq!(host_heap.null_spec(7), host::NULL_SRV_2D);
+        assert_eq!(host_heap.null_spec(8), host::NULL_SRV_2D);
+        assert!(!host_heap.buffer_slots().contains(&8));
 
-        // Restore Slot 0 to Placed Buffer SRV so slots 0..3 hold (Buffer SRV, Buffer UAV, 3D UAV).
-        create_placed_srv(std::ptr::null(), &buf_res, &buf_desc, tmp_ptr);
+        // Restore Slot 0 (Structured SRV) and Slot 7 (CBV) so slots 0..=7 match `RS`.
+        create_placed_srv(std::ptr::null(), &buf_res, &buf_struct_srv, tmp_ptr);
         copy_slot(0, tmp_ptr as *const u8);
+        create_cbv(std::ptr::null(), &[0x1000, 7, 256, 0], tmp_ptr);
+        copy_slot(7, tmp_ptr as *const u8);
         sync_heaps();
-        assert_eq!(host_heap.null_kind(0), host::NULL_SRV_BUFFER);
+        assert_eq!(host_heap.null_spec(0), host::null_srv_structured(16));
+        assert_eq!(host_heap.null_spec(7), host::NULL_CBV);
 
-        // Execute a compute shader on the GPU reading directly from those three
-        // null-retyped deferred slots to verify hardware survival and null semantics.
+        // Execute a compute shader on the GPU reading directly from all eight
+        // null-retyped deferred slots (0..=7) to verify hardware survival and semantics.
         const SHADER: &str = r#"
-#define RS "UAV(u2), DescriptorTable(SRV(t0), UAV(u0), UAV(u1))"
-RWByteAddressBuffer out_buf : register(u2);
-ByteAddressBuffer null_srv : register(t0);
-RWByteAddressBuffer null_uav : register(u0);
-RWTexture3D<uint> null_uav3d : register(u1);
+#define RS "UAV(u4), DescriptorTable(SRV(t0, numDescriptors=3), UAV(u0, numDescriptors=4), CBV(b0))"
+RWByteAddressBuffer out_buf : register(u4);
+struct TestElem { uint4 v; };
+StructuredBuffer<TestElem> null_struct_srv : register(t0);
+Buffer<float4> null_typed_srv : register(t1);
+ByteAddressBuffer null_raw_srv : register(t2);
+struct TestUav { uint a[6]; };
+RWStructuredBuffer<TestUav> null_struct_uav : register(u0);
+RWBuffer<uint> null_typed_uav : register(u1);
+RWByteAddressBuffer null_raw_uav : register(u2);
+RWTexture3D<uint> null_uav3d : register(u3);
+cbuffer NullCbv : register(b0) { uint4 cval; };
 [RootSignature(RS)]
 [numthreads(1, 1, 1)]
 void main() {
-    uint v0 = null_srv.Load(0);
-    null_uav.Store(0, 0x12345678u);
-    uint v1 = null_uav.Load(0);
+    uint v0 = null_struct_srv[0].v.x + asuint(null_typed_srv[0].x) + null_raw_srv.Load(0);
+    null_struct_uav[0].a[0] = 0x11111111u;
+    null_typed_uav[0] = 0x22222222u;
+    uint v1 = null_struct_uav[0].a[0] + null_typed_uav[0];
+    null_raw_uav.Store(0, 0x12345678u);
     null_uav3d[uint3(0, 0, 0)] = 0x87654321u;
-    uint v2 = null_uav3d[uint3(0, 0, 0)];
+    uint v2 = null_raw_uav.Load(0) + null_uav3d[uint3(0, 0, 0)] + cval.x;
     out_buf.Store4(0, uint4(v0, v1, v2, 0xA5A5A5A5u));
 }
 "#;

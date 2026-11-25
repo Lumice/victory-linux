@@ -2875,7 +2875,7 @@ impl State {
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
                         let Some((gpu, to)) = list.scratch(u64::from(size)) else {
-                            host.make_null(index);
+                            host.null_constant_at(index);
                             continue;
                         };
                         list.defer_fill(to, address as *const u8, size as usize);
@@ -2904,7 +2904,11 @@ impl State {
                         }
                     }
                     None => {
-                        host.make_null(index);
+                        if used.is_some_and(|u| u.kind == ResourceType::Cbv) {
+                            host.null_constant_at(index);
+                        } else {
+                            host.make_null(index);
+                        }
                         if used.is_some() {
                             once!(slot, "a table entry without a view");
                         }

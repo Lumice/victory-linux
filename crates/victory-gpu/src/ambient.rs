@@ -260,14 +260,15 @@ void main(uint3 at : SV_DispatchThreadID) {
 "#;
 
 /// Descriptor pairs (UAV light + SRV depth) allocated per shader-visible
-/// heap chunk. Retired chunks stay alive through [`HostList::keep`] and are
-/// reused only once no list still holds a reference (`references == 1`).
+/// heap chunk. Retired chunks stay alive through [`HostList::keep_lease`]
+/// and are reused only once no list still holds a lease
+/// (`Arc::strong_count == 1`).
 const CHUNK_PAIRS: u32 = 256;
 
 struct HeapPool {
-    active: ID3D12DescriptorHeap,
+    active: std::sync::Arc<ID3D12DescriptorHeap>,
     used_pairs: u32,
-    retired: Vec<ID3D12DescriptorHeap>,
+    retired: Vec<std::sync::Arc<ID3D12DescriptorHeap>>,
     chunks_made: u32,
 }
 
@@ -309,7 +310,7 @@ fn make(device: &ID3D12Device) -> windows::core::Result<Pass> {
             ..Default::default()
         })?;
         let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-        let active = make_heap(device)?;
+        let active = std::sync::Arc::new(make_heap(device)?);
         Ok(Pass {
             root,
             pso,
@@ -327,19 +328,22 @@ fn make(device: &ID3D12Device) -> windows::core::Result<Pass> {
 
 impl Pass {
     /// Reserves one `(light UAV, depth SRV)` descriptor pair from the active
-    /// chunk or recycles a retired chunk whose COM refcount dropped back to 1.
-    fn alloc_pair(&self, device: &ID3D12Device) -> windows::core::Result<(ID3D12DescriptorHeap, u32)> {
+    /// chunk or recycles a retired chunk whose leases have all been dropped.
+    fn alloc_pair(
+        &self,
+        device: &ID3D12Device,
+    ) -> windows::core::Result<(std::sync::Arc<ID3D12DescriptorHeap>, u32)> {
         let mut pool = self.heaps.lock().unwrap_or_else(|e| e.into_inner());
         if pool.used_pairs >= CHUNK_PAIRS {
             let recycled = pool
                 .retired
                 .iter()
-                .position(|h| crate::host::references(h) == 1)
+                .position(|h| std::sync::Arc::strong_count(h) == 1)
                 .map(|i| pool.retired.swap_remove(i));
             let next = match recycled {
                 Some(heap) => heap,
                 None => {
-                    let heap = make_heap(device)?;
+                    let heap = std::sync::Arc::new(make_heap(device)?);
                     pool.chunks_made += 1;
                     heap
                 }
@@ -408,11 +412,11 @@ fn record_resources(
     if let Some(depth) = depth {
         list.keep(depth);
     }
-    list.keep(&heap);
+    list.keep_lease(heap.clone());
     let l = &list.list;
     uav_barrier(l);
     // SAFETY: an open list; live textures and a live shader-visible heap
-    // retained by `list.keep` until the list resets after GPU completion.
+    // retained by `list.keep_lease` until the list resets after GPU completion.
     unsafe {
         let cpu = heap.GetCPUDescriptorHandleForHeapStart();
         let gpu = heap.GetGPUDescriptorHandleForHeapStart();
@@ -435,7 +439,7 @@ fn record_resources(
         };
         let beside = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: at.ptr + pass.step as usize };
         device.CreateShaderResourceView(depth, Some(&seen), beside);
-        l.SetDescriptorHeaps(&[Some(heap)]);
+        l.SetDescriptorHeaps(&[Some((*heap).clone())]);
         l.SetComputeRootSignature(&pass.root);
         l.SetPipelineState(&pass.pso);
         l.SetComputeRoot32BitConstants(0, 10, constants.as_ptr().cast(), 0);
@@ -652,21 +656,44 @@ mod tests {
             }
         };
 
+        let reset_uav = |list: &crate::host::HostList| {
+            let to_uav: Vec<_> = textures
+                .iter()
+                .map(|t| {
+                    transition_tex(
+                        t,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    )
+                })
+                .collect();
+            // SAFETY: open list, all test textures are in COPY_SOURCE state.
+            unsafe { list.list.ResourceBarrier(&to_uav) };
+        };
+
         let list1 = host.new_list().expect("first host list");
         run_batch(&list1, 0, 2);
-        drop(list1);
 
-        // Transition textures back to UAV and cross another chunk boundary:
-        // retired chunk 0 must be recycled rather than allocating chunk 2.
+        // Keep `list1` alive so its lease blocks chunk 0 reuse: `list2` wraps
+        // chunk 1 and must allocate chunk 2 rather than overwriting chunk 0.
+        // Keep `level <= 512` (exact integer precision of R9G9B9E5_SHAREDEXP).
         let list2 = host.new_list().expect("second host list");
-        let to_uav: Vec<_> = textures
-            .iter()
-            .map(|t| transition_tex(t, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
-            .collect();
-        // SAFETY: open list, all test textures are in COPY_SOURCE state.
-        unsafe { list2.list.ResourceBarrier(&to_uav) };
-        run_batch(&list2, 200, 2);
+        reset_uav(&list2);
+        run_batch(&list2, 50, 3);
+        drop(list1);
         drop(list2);
+
+        // Once all leases on retired chunks drop, two more full wraps recycle
+        // chunks 0 and 1 in turn without growing `chunks_made` past 3.
+        let list3 = host.new_list().expect("third host list");
+        reset_uav(&list3);
+        run_batch(&list3, 100, 3);
+        drop(list3);
+
+        let list4 = host.new_list().expect("fourth host list");
+        reset_uav(&list4);
+        run_batch(&list4, 150, 3);
+        drop(list4);
         drop(readback);
     }
 }

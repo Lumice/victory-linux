@@ -2234,6 +2234,145 @@ pub(crate) fn texture_memory(this: This) -> Option<(*const u8, ResourceDesc)> {
     (r.desc.dimension != BUFFER).then(|| (r.data().cast_const(), r.desc))
 }
 
+/// A texture's default host SRV and UAV dimensions when a view omits a
+/// description, or `None` if `this` is null or not a live texture.
+#[cfg(windows)]
+pub(crate) fn default_view_dimensions(this: This) -> Option<(u32, u32)> {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_SRV_DIMENSION_TEXTURE1D, D3D12_SRV_DIMENSION_TEXTURE1DARRAY,
+        D3D12_SRV_DIMENSION_TEXTURE2D, D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+        D3D12_SRV_DIMENSION_TEXTURE2DMS, D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY,
+        D3D12_SRV_DIMENSION_TEXTURE3D, D3D12_UAV_DIMENSION_TEXTURE1D,
+        D3D12_UAV_DIMENSION_TEXTURE1DARRAY, D3D12_UAV_DIMENSION_TEXTURE2D,
+        D3D12_UAV_DIMENSION_TEXTURE2DARRAY, D3D12_UAV_DIMENSION_TEXTURE3D,
+    };
+    if this.is_null() || !textures().contains(&(this as usize)) {
+        return None;
+    }
+    let desc = resource(this).desc;
+    const TEXTURE_1D: u32 = 2;
+    const TEXTURE_2D: u32 = 3;
+    let array = desc.depth_or_array_size > 1;
+    let msaa = desc.sample_count > 1;
+    Some(match desc.dimension {
+        TEXTURE_1D => {
+            if array {
+                (
+                    D3D12_SRV_DIMENSION_TEXTURE1DARRAY.0 as u32,
+                    D3D12_UAV_DIMENSION_TEXTURE1DARRAY.0 as u32,
+                )
+            } else {
+                (
+                    D3D12_SRV_DIMENSION_TEXTURE1D.0 as u32,
+                    D3D12_UAV_DIMENSION_TEXTURE1D.0 as u32,
+                )
+            }
+        }
+        TEXTURE_2D => {
+            let srv = match (msaa, array) {
+                (true, true) => D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY.0 as u32,
+                (true, false) => D3D12_SRV_DIMENSION_TEXTURE2DMS.0 as u32,
+                (false, true) => D3D12_SRV_DIMENSION_TEXTURE2DARRAY.0 as u32,
+                (false, false) => D3D12_SRV_DIMENSION_TEXTURE2D.0 as u32,
+            };
+            let uav = if array {
+                D3D12_UAV_DIMENSION_TEXTURE2DARRAY.0 as u32
+            } else {
+                D3D12_UAV_DIMENSION_TEXTURE2D.0 as u32
+            };
+            (srv, uav)
+        }
+        TEXTURE_3D => (
+            D3D12_SRV_DIMENSION_TEXTURE3D.0 as u32,
+            D3D12_UAV_DIMENSION_TEXTURE3D.0 as u32,
+        ),
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn test_committed_resource(
+    dimension: u32,
+    width: u64,
+    height: u32,
+    depth_or_array_size: u16,
+    sample_count: u32,
+    format: u32,
+) -> This {
+    let heap = HeapProperties {
+        kind: 1,
+        cpu_pages: 0,
+        pool: 0,
+        creation_nodes: 1,
+        visible_nodes: 1,
+    };
+    let desc = ResourceDesc {
+        dimension,
+        alignment: 0,
+        width,
+        height,
+        depth_or_array_size,
+        mip_levels: 1,
+        format,
+        sample_count,
+        sample_quality: 0,
+        layout: 0,
+        flags: 0,
+    };
+    let mut out: This = std::ptr::null();
+    let hr = create_committed(
+        std::ptr::null(),
+        &heap,
+        0,
+        &desc,
+        0,
+        std::ptr::null(),
+        &RESOURCE_IIDS[0],
+        &mut out,
+    );
+    assert_eq!(hr, S_OK, "create_committed failed for dim={dimension}");
+    out
+}
+
+#[cfg(test)]
+pub(crate) fn test_address_resource(
+    address: u64,
+    dimension: u32,
+    width: u64,
+    format: u32,
+) -> This {
+    let desc = ResourceDesc {
+        dimension,
+        alignment: 0,
+        width,
+        height: 1,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format,
+        sample_count: 1,
+        sample_quality: 0,
+        layout: 0,
+        flags: 0,
+    };
+    let mut out: This = std::ptr::null();
+    let hr = create_at_address(
+        std::ptr::null(),
+        address,
+        &desc,
+        0,
+        std::ptr::null(),
+        &RESOURCE_IIDS[0],
+        &mut out,
+    );
+    assert_eq!(hr, S_OK, "create_at_address failed for dim={dimension}");
+    out
+}
+
+#[cfg(test)]
+pub(crate) fn test_release_resource(this: This) {
+    object::slot::<extern "system" fn(This) -> u32>(this, 0x10)(this);
+}
+
 /// A buffer's host memory and size; `None` for textures.
 pub(crate) fn buffer_bytes(this: This) -> Option<(*mut u8, u64)> {
     if this.is_null() {
