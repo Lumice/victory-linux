@@ -753,23 +753,44 @@ fn open_here(g: &mut Guards, start: usize, end: usize) -> bool {
         .range(start / BLOCK..end.div_ceil(BLOCK))
         .copied()
         .collect();
-    for &block in &blocks {
-        g.protected.remove(&block);
-        g.clean.remove(&block);
+    if blocks.is_empty() {
+        return false;
     }
-    for (run_start, run_count) in contiguous_runs(&blocks) {
+    let set = |from: usize, count: usize| {
         let mut old = 0;
         // SAFETY: contiguous 64 KiB blocks we made read-only.
         unsafe {
             VirtualProtect(
-                (run_start * BLOCK) as *const _,
-                run_count * BLOCK,
+                (from * BLOCK) as *const _,
+                count * BLOCK,
                 PAGE_READWRITE,
                 &mut old,
-            )
-        };
+            ) != 0
+        }
+    };
+    let mut opened = false;
+    for (run_start, run_count) in contiguous_runs(&blocks) {
+        if set(run_start, run_count) {
+            for block in run_start..run_start + run_count {
+                g.protected.remove(&block);
+                g.clean.remove(&block);
+            }
+            opened = true;
+            continue;
+        }
+        // Contiguous blocks across distinct allocations or adjacent MapViewOfFile3
+        // placeholder views fail a single VirtualProtect: fall back per block
+        // (matching `protect_here`) so protected blocks are never dropped from
+        // bookkeeping while still PAGE_READONLY.
+        for block in run_start..run_start + run_count {
+            if set(block, 1) || block < uncommitted_end(block) {
+                g.protected.remove(&block);
+                g.clean.remove(&block);
+                opened = true;
+            }
+        }
     }
-    !blocks.is_empty()
+    opened
 }
 
 /// Before our own write into title memory `[at, at + len)` through the
@@ -1914,5 +1935,83 @@ mod mapping_tests {
         unsafe { VirtualProtect((base + 3 * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) };
         // SAFETY: release our allocation.
         assert_ne!(unsafe { VirtualFree(raw as *mut _, 0, MEM_RELEASE) }, 0);
+    }
+
+    #[test]
+    fn open_here_falls_back_across_adjacent_views() {
+        use super::{BLOCK, Guards, open_here, protect_here};
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER,
+            MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, MapViewOfFile3, PAGE_NOACCESS, PAGE_READWRITE,
+            UnmapViewOfFile2, VirtualAlloc2, VirtualFree,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        // SAFETY: private two-block placeholder split into two adjacent mapped views.
+        let (p, section) = unsafe {
+            let p = VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null(),
+                2 * BLOCK,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            ) as usize;
+            assert_ne!(p, 0);
+            let section = CreateFileMappingW(
+                -1isize as _,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                (2 * BLOCK) as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            (p, section)
+        };
+        let map = |block: usize| unsafe {
+            VirtualFree(
+                (p + block * BLOCK) as *mut _,
+                BLOCK,
+                MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
+            );
+            let view = MapViewOfFile3(
+                section,
+                GetCurrentProcess(),
+                (p + block * BLOCK) as *const _,
+                (block * BLOCK) as u64,
+                BLOCK,
+                MEM_REPLACE_PLACEHOLDER,
+                PAGE_READWRITE,
+                std::ptr::null_mut(),
+                0,
+            );
+            assert_eq!(view.Value as usize, p + block * BLOCK);
+            view
+        };
+        let v0 = map(0);
+        let v1 = map(1);
+        let b0 = p / BLOCK;
+        let mut g = Guards {
+            protected: std::collections::BTreeSet::new(),
+            clean: std::collections::BTreeSet::new(),
+            absent: std::collections::BTreeSet::new(),
+            aliased: std::collections::BTreeSet::new(),
+        };
+        protect_here(&mut g, b0, b0 + 2);
+        assert!(g.protected.contains(&b0) && g.protected.contains(&(b0 + 1)));
+        assert!(open_here(&mut g, p, p + 2 * BLOCK));
+        assert!(!g.protected.contains(&b0) && !g.protected.contains(&(b0 + 1)));
+        assert!(!g.clean.contains(&b0) && !g.clean.contains(&(b0 + 1)));
+        // SAFETY: both adjacent views were reopened per block so writing both pages succeeds.
+        unsafe {
+            *(p as *mut u8) = 0x11;
+            *((p + BLOCK) as *mut u8) = 0x22;
+            UnmapViewOfFile2(GetCurrentProcess(), v0, MEM_PRESERVE_PLACEHOLDER);
+            UnmapViewOfFile2(GetCurrentProcess(), v1, MEM_PRESERVE_PLACEHOLDER);
+            VirtualFree(p as *mut _, 0, MEM_RELEASE);
+            VirtualFree((p + BLOCK) as *mut _, 0, MEM_RELEASE);
+            windows_sys::Win32::Foundation::CloseHandle(section);
+        }
     }
 }

@@ -107,12 +107,32 @@ pub(crate) struct HostHeap {
 /// of 0x2c000 bytes each whose starts are 0x2000 and 0x4000 apart, all
 /// three read by the same frame's draws, run 188). What is there of a
 /// texture ends where the next one starts.
+/// Placed texture views in [`Spans::by_start`] at one start address.
+struct SpanEntry {
+    resource: [u32; 14],
+    end: u64,
+    slots: std::collections::BTreeMap<u32, u64>,
+}
+
+/// Canonical key for two views of the same placed texture in [`Spans`]:
+/// drops stack filler words (`[1]`, `[13]`, as `resource::texture_at`) and
+/// normalizes compatible format views (`[8]`) to their format family.
+fn resource_key(mut resource: [u32; 14]) -> [u32; 14] {
+    resource[1] = 0;
+    resource[13] = 0;
+    resource[8] = crate::resource::family(crate::resource::pc_format(resource[8]));
+    resource
+}
+
+/// The title memory placed texture views of a heap describe (`[start, end)`),
+/// to tell when the title writes a new texture where an older one was and
+/// when a remap or a write from a kernel hits them.
 /// No host heap is needed, so it is tested without one.
 #[derive(Default)]
 pub(crate) struct Spans {
     /// When a newer view makes an older one stale.
     rule: Rule,
-    by_start: std::collections::BTreeMap<u64, (u64, std::collections::BTreeSet<u32>)>,
+    by_start: std::collections::BTreeMap<u64, SpanEntry>,
     by_slot: std::collections::HashMap<u32, u64>,
     /// The bytes a placed texture takes, by resource description and first
     /// mip: worked out once for each (a title writes the views of a few
@@ -169,19 +189,27 @@ impl Spans {
             .by_start
             .range(..start)
             .next_back()
-            .filter(|(_, span)| span.0 > start)
+            .filter(|(_, span)| span.end > start)
             .map(|(at, _)| *at);
         before.into_iter().chain(self.by_start.range(start..end).map(|(at, _)| *at)).collect()
     }
 
-    /// Slot `index` holds a view of a texture in `[start, end)`. `newer`:
-    /// the title wrote it now, so the slots whose views cannot be there
-    /// with it ([`Rule`]) are stale: they are returned, and forgotten.
+    /// Slot `index` holds a view of a texture in `[start, end)` with
+    /// resource description `resource`. `newer`: the title wrote it now, so
+    /// the slots whose views cannot be there with it ([`Rule`]) are stale:
+    /// they are returned, and forgotten.
+    /// Sibling slots viewing the same placed texture at `start` (including
+    /// with different `first_mip` / `end`) coexist without evicting one another.
     /// Otherwise (a draw made the slot from what it held), and under
     /// [`Rule::Never`], a view that clashes with other spans is left out.
-    fn note(&mut self, index: u32, start: u64, end: u64, newer: bool) -> Vec<u32> {
-        let same = |span: Option<&(u64, std::collections::BTreeSet<u32>)>| span.is_some_and(|s| s.0 == end);
-        if self.by_slot.get(&index) == Some(&start) && same(self.by_start.get(&start)) {
+    fn note(&mut self, index: u32, start: u64, end: u64, resource: &[u32; 14], newer: bool) -> Vec<u32> {
+        let key = resource_key(*resource);
+        if self.by_slot.get(&index) == Some(&start)
+            && self
+                .by_start
+                .get(&start)
+                .is_some_and(|e| e.resource == key && e.slots.get(&index) == Some(&end))
+        {
             return Vec::new();
         }
         self.forget(index);
@@ -200,13 +228,13 @@ impl Spans {
         };
         let mut stale = Vec::new();
         for at in clashing {
-            if at == start && same(self.by_start.get(&at)) {
+            if at == start && self.by_start.get(&at).is_some_and(|e| e.resource == key) {
                 continue;
             }
             if !newer || rule == Rule::Never {
                 return stale;
             }
-            if let Some((old_end, slots)) = self.by_start.remove(&at) {
+            if let Some(entry) = self.by_start.remove(&at) {
                 // The first of them are said with both spans, to tell a
                 // replacement from a neighbour in one launch's log.
                 // Skip null/zero placeholders (`start == 0 || at == 0`) so
@@ -221,19 +249,25 @@ impl Spans {
                         start = format_args!("{start:#x}"),
                         end = format_args!("{end:#x}"),
                         stale_start = format_args!("{at:#x}"),
-                        stale_end = format_args!("{old_end:#x}"),
-                        stale_slots = slots.len(),
+                        stale_end = format_args!("{:#x}", entry.end),
+                        stale_slots = entry.slots.len(),
                         rule = ?rule,
                         "a placed texture view makes older views of other memory stale"
                     );
                 }
-                for slot in slots {
+                for slot in entry.slots.into_keys() {
                     self.by_slot.remove(&slot);
                     stale.push(slot);
                 }
             }
         }
-        self.by_start.entry(start).or_insert_with(|| (end, Default::default())).1.insert(index);
+        let entry = self.by_start.entry(start).or_insert_with(|| SpanEntry {
+            resource: key,
+            end,
+            slots: Default::default(),
+        });
+        entry.end = entry.end.max(end);
+        entry.slots.insert(index, end);
         self.by_slot.insert(index, start);
         stale
     }
@@ -243,10 +277,12 @@ impl Spans {
         let Some(start) = self.by_slot.remove(&index) else {
             return;
         };
-        if let Some(span) = self.by_start.get_mut(&start) {
-            span.1.remove(&index);
-            if span.1.is_empty() {
+        if let Some(entry) = self.by_start.get_mut(&start) {
+            entry.slots.remove(&index);
+            if entry.slots.is_empty() {
                 self.by_start.remove(&start);
+            } else {
+                entry.end = entry.slots.values().copied().max().unwrap_or(0);
             }
         }
     }
@@ -254,9 +290,22 @@ impl Spans {
     /// The slots whose texture's memory overlaps `[start, end)`.
     fn slots_in(&self, start: u64, end: u64) -> Vec<u32> {
         self.overlapping(start, end)
-            .iter()
-            .filter_map(|at| self.by_start.get(at))
-            .flat_map(|span| span.1.iter().copied())
+            .into_iter()
+            .filter_map(|at| {
+                let entry = self.by_start.get(&at)?;
+                let mut out: Vec<u32> = if at < start {
+                    entry
+                        .slots
+                        .iter()
+                        .filter(|&(_, &slot_end)| slot_end > start)
+                        .map(|(&slot, _)| slot)
+                        .collect()
+                } else {
+                    entry.slots.keys().copied().collect()
+                };
+                if out.is_empty() { None } else { Some(out.drain(..).collect::<Vec<_>>()) }
+            })
+            .flatten()
             .collect()
     }
 
@@ -269,15 +318,29 @@ impl Spans {
         if end <= start {
             return Vec::new();
         }
-        let before = if self.by_start.contains_key(&start) {
-            None
+        let before: Vec<u32> = if self.by_start.contains_key(&start) {
+            Vec::new()
         } else {
-            self.by_start.range(..start).next_back().filter(|(_, span)| span.0 > start).map(|(_, span)| span)
+            self.by_start
+                .range(..start)
+                .next_back()
+                .filter(|(_, span)| span.end > start)
+                .map(|(_, span)| {
+                    span.slots
+                        .iter()
+                        .filter(|&(_, &slot_end)| slot_end > start)
+                        .map(|(&slot, _)| slot)
+                        .collect()
+                })
+                .unwrap_or_default()
         };
         before
             .into_iter()
-            .chain(self.by_start.range(start..end).map(|(_, span)| span))
-            .flat_map(|span| span.1.iter().copied())
+            .chain(
+                self.by_start
+                    .range(start..end)
+                    .flat_map(|(_, span)| span.slots.keys().copied()),
+            )
             .collect()
     }
 }
@@ -1300,13 +1363,14 @@ impl HostHeap {
         };
         let stale = {
             let mut placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
-            let span = placed_view
-                .and_then(|(resource, start, first)| Some((start, start.saturating_add(placed.bytes(resource, first)?))));
+            let span = placed_view.and_then(|(resource, start, first)| {
+                Some((start, start.saturating_add(placed.bytes(resource, first)?), resource))
+            });
             match span {
-                Some((start, end)) => {
+                Some((start, end, resource)) => {
                     note_spanned(&SPANNED, start, end);
                     placed.rule = stale_rule();
-                    placed.note(index, start, end, !seen)
+                    placed.note(index, start, end, resource, !seen)
                 }
                 None => {
                     placed.forget(index);
@@ -1555,7 +1619,7 @@ impl HostHeap {
             }
             *last = print;
         }
-        self.mirror(index, handle, false);
+        self.mirror_words(index, handle, record_header(record).unwrap_or([0; 3]), false);
         true
     }
 
@@ -1564,6 +1628,21 @@ impl HostHeap {
     /// views are made only for draws (`for_draw`), which also copy their
     /// data: a host copy of a buffer is made on first use.
     pub(crate) fn mirror(&self, index: u32, handle: u64, for_draw: bool) -> Option<View> {
+        if index >= self.count {
+            return self.mirror_words(index, handle, [0; 3], for_draw);
+        }
+        // SAFETY: the handle is a descriptor slot in title memory.
+        let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        self.mirror_words(index, handle, words, for_draw)
+    }
+
+    fn mirror_words(
+        &self,
+        index: u32,
+        handle: u64,
+        [tag, i, generation]: [u32; 3],
+        for_draw: bool,
+    ) -> Option<View> {
         if index >= self.count {
             // Diagnostic (NVIDIA heap cap): the highest title slot past the
             // host heap seen so far.
@@ -1578,8 +1657,6 @@ impl HostHeap {
             }
             return None;
         }
-        // SAFETY: the handle is a descriptor slot in title memory.
-        let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
         // Generations start at 1, so a made slot's key is never 0.
         let key = u64::from(generation) << 32 | u64::from(i);
         let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
@@ -1808,18 +1885,20 @@ pub(crate) fn buffer_copy(view: &View) -> Option<(std::sync::Arc<crate::shadow::
     // of the copy they find, so that the copy brought up to date is the
     // one the slot shows.
     if let Some((base, width)) = buffer_extent(view)
-        && let Some((first, count, element, stride, unknown)) = buffer_fields(view)
+        && width > 0
+        && let Some(check) = buffer_fields(view)
         && let Some(whole) = crate::shadow::find(base, width)
-        && let Some((start, bytes)) = own_bytes(whole.offset(base), base, first, count, element, stride, unknown)
+        && let Some((start, bytes)) = own_bytes(whole.offset(base), base, width, check)
         && let Some(own) = crate::shadow::exact(start, bytes)
     {
         return Some((own, start, bytes));
     }
     if view_extent()
         && let Some((base, width)) = buffer_extent(view)
+        && width > 0
         // (The console is lax: a view may begin past its buffer's end.)
         && address >= base
-        && address - base < width.max(1)
+        && address - base < width
         && let Some(shadow) = crate::shadow::find(base, width)
     {
         return Some((shadow, address, len));
@@ -1856,45 +1935,93 @@ fn own_copy_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_VIEW_OWN_COPY").is_none_or(|v| v != "0"))
 }
 
-/// The title memory (start, bytes) of a buffer view that cannot be made on
-/// the host copy of its buffer: `count` elements of `element` bytes from
-/// element `first` of the buffer at `base`, which lies `offset` bytes into
-/// that copy, where `offset` is not a whole number of elements and the view
-/// cannot be a raw view of the same bytes either ([`raw_window`]:
-/// `unknown`, the view has no format, and `stride` is its structure's).
-/// The host counts a view's first element from its buffer's start, so such
-/// a view has no host view there; it is made on a copy of its own bytes
-/// (`crate::shadow::exact`), where it starts at element 0. `None`: the
-/// view is made on its buffer's copy, as every other.
-fn own_bytes(offset: u64, base: u64, first: u64, count: u32, element: u64, stride: u32, unknown: bool) -> Option<(u64, u64)> {
-    own_bytes_if(own_copy_on(), offset, base, first, count, element, stride, unknown)
+/// Decodes `[tag, i, generation]` from a pre-copied descriptor record slice.
+fn record_header(record: &[u8]) -> Option<[u32; 3]> {
+    let bytes: [u8; 12] = record.get(..12)?.try_into().ok()?;
+    Some([
+        u32::from_le_bytes(bytes[0..4].try_into().unwrap()),
+        u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
+        u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
+    ])
 }
 
-#[allow(clippy::too_many_arguments)]
-fn own_bytes_if(
-    on: bool,
-    offset: u64,
-    base: u64,
+/// Fields of a buffer view validated by [`own_bytes_if`] and [`buffer_view_ok`].
+#[derive(Clone, Copy)]
+struct OwnCheck {
+    format: DXGI_FORMAT,
     first: u64,
     count: u32,
     element: u64,
     stride: u32,
-    unknown: bool,
-) -> Option<(u64, u64)> {
-    if !on || element == 0 || count == 0 || offset.is_multiple_of(element) {
-        return None;
-    }
-    if unknown && raw_window(offset, first, count, stride).is_some() {
-        return None;
-    }
-    let start = base.checked_add(first.checked_mul(element)?)?;
-    Some((start, u64::from(count) * element))
+    raw: bool,
 }
 
-/// Of a buffer view: its first element, its elements, the bytes of one (a
-/// raw view's: 4), its structure's stride, and whether it has no format.
-/// As [`buffer_srv`] and [`buffer_uav`] read them from the same words.
-fn buffer_fields(view: &View) -> Option<(u64, u32, u64, u32, bool)> {
+fn own_check_srv(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> OwnCheck {
+    // SAFETY: a buffer view's union member.
+    let b = unsafe { desc.Anonymous.Buffer };
+    OwnCheck {
+        format: desc.Format,
+        first: b.FirstElement,
+        count: b.NumElements,
+        element: element_size(desc),
+        stride: b.StructureByteStride,
+        raw: b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0,
+    }
+}
+
+fn own_check_uav(desc: &D3D12_UNORDERED_ACCESS_VIEW_DESC) -> OwnCheck {
+    // SAFETY: a buffer view's union member.
+    let b = unsafe { desc.Anonymous.Buffer };
+    let raw = b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0;
+    let element = if b.StructureByteStride > 0 {
+        u64::from(b.StructureByteStride)
+    } else if raw {
+        4
+    } else {
+        crate::resource::element(desc.Format.0 as u32).map_or(0, |(bytes, _)| bytes)
+    };
+    OwnCheck {
+        format: desc.Format,
+        first: b.FirstElement,
+        count: b.NumElements,
+        element,
+        stride: b.StructureByteStride,
+        raw,
+    }
+}
+
+/// The title memory (start, bytes) of a buffer view that cannot be made on
+/// the host copy of its buffer: `count` elements of `element` bytes from
+/// element `first` of the buffer of `width` bytes at `base`, which lies
+/// `offset` bytes into that copy, where `offset` is not a whole number of
+/// elements, the view passes [`buffer_view_ok`] within `width`, and the view
+/// cannot be a raw view of the same bytes either ([`raw_window`]).
+/// `None`: the view is made on its buffer's copy or would be refused by the host.
+fn own_bytes(offset: u64, base: u64, width: u64, check: OwnCheck) -> Option<(u64, u64)> {
+    own_bytes_if(own_copy_on(), offset, base, width, check)
+}
+
+fn own_bytes_if(on: bool, offset: u64, base: u64, width: u64, check: OwnCheck) -> Option<(u64, u64)> {
+    if !on
+        || width == 0
+        || check.element == 0
+        || offset.is_multiple_of(check.element)
+        || !buffer_view_ok(check.format, check.first, check.count, check.stride, check.raw, width)
+    {
+        return None;
+    }
+    if check.format == DXGI_FORMAT_UNKNOWN
+        && raw_window(offset, check.first, check.count, check.stride).is_some()
+    {
+        return None;
+    }
+    let start = base.checked_add(check.first.checked_mul(check.element)?)?;
+    let bytes = u64::from(check.count).checked_mul(check.element)?;
+    Some((start, bytes))
+}
+
+/// Fields of a buffer view, shared across [`buffer_copy`], [`buffer_srv`] and [`buffer_uav`].
+fn buffer_fields(view: &View) -> Option<OwnCheck> {
     const BUFFER: u32 = 1;
     let (words, unordered): (&[u32; 10], bool) = match view {
         View::Shader(_, Some(d)) if d[1] == BUFFER => (d, false),
@@ -1902,24 +2029,11 @@ fn buffer_fields(view: &View) -> Option<(u64, u32, u64, u32, bool)> {
         View::Placed(unordered, resource, d) if resource[0] == BUFFER => (d[..10].try_into().ok()?, *unordered),
         _ => return None,
     };
-    if unordered {
-        let d = uav_desc(words);
-        // SAFETY: a buffer view's union member.
-        let b = unsafe { d.Anonymous.Buffer };
-        let element = if b.StructureByteStride > 0 {
-            u64::from(b.StructureByteStride)
-        } else if b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0 {
-            4
-        } else {
-            crate::resource::element(d.Format.0 as u32).map_or(0, |(bytes, _)| bytes)
-        };
-        Some((b.FirstElement, b.NumElements, element, b.StructureByteStride, d.Format == DXGI_FORMAT_UNKNOWN))
+    Some(if unordered {
+        own_check_uav(&uav_desc(words))
     } else {
-        let d = srv_desc(words);
-        // SAFETY: a buffer view's union member.
-        let b = unsafe { d.Anonymous.Buffer };
-        Some((b.FirstElement, b.NumElements, element_size(&d), b.StructureByteStride, d.Format == DXGI_FORMAT_UNKNOWN))
-    }
+        own_check_srv(&srv_desc(words))
+    })
 }
 
 /// A structured buffer view (`first`, `count` elements of `stride` bytes,
@@ -1991,10 +2105,8 @@ fn buffer_srv(
     // Off the elements of that copy: on a copy of its own bytes, from its
     // element 0 (`own_bytes`).
     let (shadow, offset) = {
-        // SAFETY: a buffer view's union member.
-        let b = unsafe { desc.Anonymous.Buffer };
-        let unknown = desc.Format == DXGI_FORMAT_UNKNOWN;
-        match own_bytes(offset, address, b.FirstElement, b.NumElements, element_size(&desc), b.StructureByteStride, unknown)
+        let check = own_check_srv(&desc);
+        match own_bytes(offset, address, len, check)
             .and_then(|(start, bytes)| crate::shadow::exact(start, bytes))
         {
             Some(own) => {
@@ -2075,20 +2187,17 @@ fn buffer_uav(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> Option<Kept> {
     let shadow = crate::shadow::find(address, len)?;
+    // SAFETY: a live buffer.
+    let flags = unsafe { shadow.buffer.GetDesc() }.Flags;
+    if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
+        once!("unordered access to a buffer whose host copy shaders cannot write");
+        return None;
+    }
     // Off the elements of that copy: on a copy of its own bytes, from its
     // element 0 (`own_bytes`).
     let (shadow, own) = {
-        // SAFETY: a buffer view's union member.
-        let b = unsafe { desc.Anonymous.Buffer };
-        let element = if b.StructureByteStride > 0 {
-            u64::from(b.StructureByteStride)
-        } else if b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0 {
-            4
-        } else {
-            crate::resource::element(desc.Format.0 as u32).map_or(0, |(bytes, _)| bytes)
-        };
-        let unknown = desc.Format == DXGI_FORMAT_UNKNOWN;
-        match own_bytes(shadow.offset(address), address, b.FirstElement, b.NumElements, element, b.StructureByteStride, unknown)
+        let check = own_check_uav(&desc);
+        match own_bytes(shadow.offset(address), address, len, check)
             .and_then(|(start, bytes)| crate::shadow::exact(start, bytes))
         {
             Some(own) => {
@@ -2098,12 +2207,6 @@ fn buffer_uav(
             None => (shadow, false),
         }
     };
-    // SAFETY: a live buffer.
-    let flags = unsafe { shadow.buffer.GetDesc() }.Flags;
-    if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
-        once!("unordered access to a buffer whose host copy shaders cannot write");
-        return None;
-    }
     // SAFETY: a buffer view's union member.
     let buffer = unsafe { &mut desc.Anonymous.Buffer };
     let element = if buffer.StructureByteStride > 0 {
@@ -2819,24 +2922,32 @@ mod tests {
     /// one another's address range (the three of run 188: 0x2c000 bytes
     /// each at full size, their starts 0x2000 and 0x4000 apart): writing
     /// any of them, in any order and again, leaves the others.
+    /// Distinct synthetic texture resource description (`width` differs).
+    fn span_desc(width: u32) -> [u32; 14] {
+        let mut d = [0u32; 14];
+        d[4] = width;
+        d
+    }
+
     #[test]
     fn packed_neighbours_stay() {
         let mut spans = Spans::default();
         assert_eq!(spans.rule, Rule::Start);
         let at = 0xb_86bf_8000u64;
         let (a, b, c) = (at, at + 0x2000, at + 0x6000);
-        assert!(spans.note(105_998, a, a + 0x2c000, true).is_empty());
-        assert!(spans.note(106_004, b, b + 0x2c000, true).is_empty());
-        assert!(spans.note(108_521, c, c + 0x2c000, true).is_empty());
+        let z = [0u32; 14];
+        assert!(spans.note(105_998, a, a + 0x2c000, &z, true).is_empty());
+        assert!(spans.note(106_004, b, b + 0x2c000, &z, true).is_empty());
+        assert!(spans.note(108_521, c, c + 0x2c000, &z, true).is_empty());
         // The first written again (as a title does when levels arrive),
         // from another slot too: its span reaches over the other two.
-        assert!(spans.note(7, a, a + 0x2c000, true).is_empty());
-        assert!(spans.note(106_004, b, b + 0x2c000, true).is_empty());
+        assert!(spans.note(7, a, a + 0x2c000, &z, true).is_empty());
+        assert!(spans.note(106_004, b, b + 0x2c000, &z, true).is_empty());
         let mut all = spans.slots_in(0, u64::MAX);
         all.sort_unstable();
         assert_eq!(all, [7, 105_998, 106_004, 108_521]);
         // A draw makes a slot of the second texture: it is one of them.
-        assert!(spans.note(9, b, b + 0x2c000, false).is_empty());
+        assert!(spans.note(9, b, b + 0x2c000, &z, false).is_empty());
         assert_eq!(spans.by_slot.get(&9), Some(&b));
     }
 
@@ -2847,21 +2958,22 @@ mod tests {
     fn a_texture_written_at_the_start_of_another_replaces_it() {
         let mut spans = Spans::default();
         let at = 0x7_0000_0000u64;
-        assert!(spans.note(1, at, at + 0x2c000, true).is_empty());
-        assert!(spans.note(2, at + 0x2000, at + 0x2e000, true).is_empty());
-        // Another length from the same start: slot 1 is stale, slot 2 not.
-        assert_eq!(spans.note(3, at, at + 0xb000, true), [1]);
+        let z = [0u32; 14];
+        assert!(spans.note(1, at, at + 0x2c000, &span_desc(1024), true).is_empty());
+        assert!(spans.note(2, at + 0x2000, at + 0x2e000, &z, true).is_empty());
+        // Another texture from the same start: slot 1 is stale, slot 2 not.
+        assert_eq!(spans.note(3, at, at + 0xb000, &span_desc(512), true), [1]);
         // A start inside the first 4 KiB of slot 3's texture: stale too.
-        assert_eq!(spans.note(4, at + 0x800, at + 0x1800, true), [3]);
+        assert_eq!(spans.note(4, at + 0x800, at + 0x1800, &z, true), [3]);
         // And the other way: a texture that starts just before one.
-        assert_eq!(spans.note(5, at + 0x1800, at + 0x4800, true), [2]);
+        assert_eq!(spans.note(5, at + 0x1800, at + 0x4800, &z, true), [2]);
         let mut left = spans.slots_in(0, u64::MAX);
         left.sort_unstable();
         assert_eq!(left, [4, 5]);
         // Exactly 4 KiB apart: both there.
-        assert!(spans.note(6, at + 0x2800, at + 0x3800, true).is_empty());
+        assert!(spans.note(6, at + 0x2800, at + 0x3800, &z, true).is_empty());
         // A draw's view that clashes is left out, and nothing is stale.
-        assert!(spans.note(8, at + 0x900, at + 0x2900, false).is_empty());
+        assert!(spans.note(8, at + 0x900, at + 0x2900, &z, false).is_empty());
         assert_eq!(spans.by_slot.get(&8), None);
         assert_eq!(spans.by_slot.len(), 3);
     }
@@ -2871,12 +2983,13 @@ mod tests {
     #[test]
     fn a_slot_rewritten_moves_to_its_new_span() {
         let mut spans = Spans::default();
-        assert!(spans.note(1, 0x10000, 0x3c000, true).is_empty());
-        assert!(spans.note(2, 0x12000, 0x3e000, true).is_empty());
-        assert!(spans.note(1, 0x10000, 0x3c000, true).is_empty());
+        let z = [0u32; 14];
+        assert!(spans.note(1, 0x10000, 0x3c000, &z, true).is_empty());
+        assert!(spans.note(2, 0x12000, 0x3e000, &z, true).is_empty());
+        assert!(spans.note(1, 0x10000, 0x3c000, &z, true).is_empty());
         assert_eq!(spans.slots_in(0x10000, 0x10001), [1]);
         // Slot 1 now views a texture far away.
-        assert!(spans.note(1, 0x90000, 0x91000, true).is_empty());
+        assert!(spans.note(1, 0x90000, 0x91000, &z, true).is_empty());
         assert_eq!(spans.slots_in(0x10000, 0x10001), [] as [u32; 0]);
         assert_eq!(spans.slots_in(0x12000, 0x12001), [2]);
         assert_eq!(spans.slots_in(0x90000, 0x90001), [1]);
@@ -2925,9 +3038,10 @@ mod tests {
     fn memory_changed_under_packed_neighbours_names_the_ones_there() {
         let mut spans = Spans::default();
         let at = 0x7_0000_0000u64;
-        assert!(spans.note(1, at, at + 0x2c000, true).is_empty());
-        assert!(spans.note(2, at + 0x2000, at + 0x2e000, true).is_empty());
-        assert!(spans.note(3, at + 0x6000, at + 0x32000, true).is_empty());
+        let z = [0u32; 14];
+        assert!(spans.note(1, at, at + 0x2c000, &z, true).is_empty());
+        assert!(spans.note(2, at + 0x2000, at + 0x2e000, &z, true).is_empty());
+        assert!(spans.note(3, at + 0x6000, at + 0x32000, &z, true).is_empty());
         // Inside the first one's held levels.
         assert_eq!(spans.slots_in(at + 0x1000, at + 0x2000), [1]);
         // Inside the second's: not the first, which ends where it starts.
@@ -2947,9 +3061,10 @@ mod tests {
     fn a_write_at_the_start_of_a_packed_texture_names_it_alone() {
         let mut spans = Spans::default();
         let at = 0x7_0000_0000u64;
-        assert!(spans.note(1, at, at + 0x2c000, true).is_empty());
-        assert!(spans.note(2, at + 0x2000, at + 0x2e000, true).is_empty());
-        assert!(spans.note(3, at + 0x6000, at + 0x32000, true).is_empty());
+        let z = [0u32; 14];
+        assert!(spans.note(1, at, at + 0x2c000, &z, true).is_empty());
+        assert!(spans.note(2, at + 0x2000, at + 0x2e000, &z, true).is_empty());
+        assert!(spans.note(3, at + 0x6000, at + 0x32000, &z, true).is_empty());
         // A request that fills the second texture's held levels.
         assert_eq!(spans.slots_in(at + 0x2000, at + 0x6000), [1, 2]);
         assert_eq!(spans.slots_holding(at + 0x2000, at + 0x6000), [2]);
@@ -3019,9 +3134,9 @@ mod tests {
     #[test]
     fn never_stale_leaves_overlapping_views_out() {
         let mut spans = Spans { rule: Rule::Never, ..Default::default() };
-        assert!(spans.note(1, 0x1000, 0x3000, true).is_empty());
-        assert!(spans.note(2, 0x2000, 0x4000, true).is_empty());
-        assert!(spans.note(3, 0x1000, 0x2000, true).is_empty());
+        assert!(spans.note(1, 0x1000, 0x3000, &span_desc(1), true).is_empty());
+        assert!(spans.note(2, 0x2000, 0x4000, &span_desc(2), true).is_empty());
+        assert!(spans.note(3, 0x1000, 0x2000, &span_desc(3), true).is_empty());
         assert_eq!(spans.slots_in(0, u64::MAX), [1]);
     }
 
@@ -3031,30 +3146,31 @@ mod tests {
     #[test]
     fn a_newer_view_of_other_memory_makes_the_older_stale() {
         let mut spans = Spans { rule: Rule::Overlap, ..Default::default() };
+        let z = [0u32; 14];
         // Three textures side by side, the first in two slots.
-        assert!(spans.note(1, 0x1000, 0x3000, true).is_empty());
-        assert!(spans.note(2, 0x1000, 0x3000, true).is_empty());
-        assert!(spans.note(3, 0x3000, 0x4000, true).is_empty());
-        assert!(spans.note(4, 0x8000, 0x9000, true).is_empty());
+        assert!(spans.note(1, 0x1000, 0x3000, &span_desc(1), true).is_empty());
+        assert!(spans.note(2, 0x1000, 0x3000, &span_desc(1), true).is_empty());
+        assert!(spans.note(3, 0x3000, 0x4000, &span_desc(3), true).is_empty());
+        assert!(spans.note(4, 0x8000, 0x9000, &span_desc(4), true).is_empty());
         // The same slot written with the same span again: nothing changes.
-        assert!(spans.note(2, 0x1000, 0x3000, true).is_empty());
+        assert!(spans.note(2, 0x1000, 0x3000, &span_desc(1), true).is_empty());
         assert_eq!(spans.slots_in(0x2000, 0x3800), [1, 2, 3]);
         assert_eq!(spans.slots_in(0x4000, 0x8000), [] as [u32; 0]);
         // A draw makes a slot whose view overlaps them: left out, nothing stale.
-        assert!(spans.note(9, 0x2000, 0x3800, false).is_empty());
+        assert!(spans.note(9, 0x2000, 0x3800, &z, false).is_empty());
         assert_eq!(spans.slots_in(0x2000, 0x3800), [1, 2, 3]);
         // The title writes a texture over the end of the first and all of
         // the second: their three slots are stale.
-        let mut stale = spans.note(5, 0x2000, 0x4000, true);
+        let mut stale = spans.note(5, 0x2000, 0x4000, &span_desc(5), true);
         stale.sort_unstable();
         assert_eq!(stale, [1, 2, 3]);
         assert_eq!(spans.slots_in(0, u64::MAX), [5, 4]);
-        // Another start in the same memory: stale in turn. Another length
+        // Another start in the same memory: stale in turn. Another texture
         // from the same start too.
-        assert_eq!(spans.note(6, 0x2800, 0x3000, true), [5]);
-        assert_eq!(spans.note(7, 0x2800, 0x2c00, true), [6]);
+        assert_eq!(spans.note(6, 0x2800, 0x3000, &span_desc(6), true), [5]);
+        assert_eq!(spans.note(7, 0x2800, 0x2c00, &span_desc(7), true), [6]);
         // A slot that moves to another texture leaves its span behind.
-        assert!(spans.note(7, 0x8000, 0x9000, true).is_empty());
+        assert!(spans.note(7, 0x8000, 0x9000, &span_desc(4), true).is_empty());
         assert_eq!(spans.slots_in(0x2800, 0x2c00), [] as [u32; 0]);
         assert_eq!(spans.slots_in(0x8000, 0x8001), [4, 7]);
         spans.forget(4);
@@ -3153,7 +3269,7 @@ mod tests {
         let pair = [AtomicU64::new(u64::MAX), AtomicU64::new(0)];
         note_spanned(&pair, 0, 0x2000);
         assert_eq!(pair[0].load(Relaxed), u64::MAX);
-        assert_eq!(pair[1].load(Relaxed), 0x2000);
+        assert_eq!(pair[1].load(Relaxed), 0);
         note_spanned(&pair, 0x10_0000, 0x12_0000);
         assert_eq!(pair[0].load(Relaxed), 0x10_0000);
         assert_eq!(pair[1].load(Relaxed), 0x12_0000);
@@ -3170,42 +3286,148 @@ mod tests {
         let tail = spans.bytes(&desc, 4).expect("tail");
         assert!(tail < full, "tail={tail} full={full}");
     }
+
+    #[test]
+    fn placed_texture_slots_with_different_first_mip_coexist_in_spans() {
+        let mut spans = Spans::default();
+        let at = 0x9_0000_0000u64;
+        let mut desc = [0u32; 14];
+        desc[0] = 3;
+        desc[4] = 1024;
+        desc[6] = 1024;
+        desc[7] = (10 << 16) | 1;
+        desc[8] = 98; // BC7_UNORM
+        desc[9] = 1;
+        let mut same_with_filler_srgb = desc;
+        same_with_filler_srgb[1] = 0xdead_beef;
+        same_with_filler_srgb[8] = 99; // BC7_UNORM_SRGB (same family)
+        same_with_filler_srgb[13] = 0x1234_5678;
+
+        let full = spans.bytes(&desc, 0).expect("full");
+        let tail = spans.bytes(&desc, 4).expect("tail");
+        assert!(tail < full);
+
+        assert!(spans.note(10, at, at + full, &desc, true).is_empty());
+        assert!(spans.note(11, at, at + tail, &same_with_filler_srgb, true).is_empty());
+        assert!(spans.note(12, at, at + tail, &desc, false).is_empty());
+        assert_eq!(spans.slots_in(at, at + tail), [10, 11, 12]);
+        assert_eq!(spans.slots_in(at + tail, at + full), [10]);
+        assert_eq!(spans.slots_holding(at + tail, at + full), [10]);
+
+        spans.forget(10);
+        assert_eq!(spans.by_start[&at].end, at + tail);
+        assert_eq!(spans.slots_in(at + tail, at + full), [] as [u32; 0]);
+
+        let mut other = desc;
+        other[4] = 512;
+        let mut stale = spans.note(13, at, at + tail, &other, true);
+        stale.sort_unstable();
+        assert_eq!(stale, [11, 12]);
+    }
+
+    #[test]
+    fn record_header_decodes_words_without_reading_title_pointer() {
+        let mut rec = [0u8; 32];
+        rec[0..4].copy_from_slice(&super::VIEW_TAG.to_le_bytes());
+        rec[4..8].copy_from_slice(&42u32.to_le_bytes());
+        rec[8..12].copy_from_slice(&7u32.to_le_bytes());
+        assert_eq!(super::record_header(&rec), Some([super::VIEW_TAG, 42, 7]));
+        assert_eq!(super::record_header(&rec[..11]), None);
+    }
 }
 
 fn note_spanned(spanned: &[std::sync::atomic::AtomicU64; 2], start: u64, end: u64) {
     use std::sync::atomic::Ordering::Relaxed;
-    if start != 0 {
-        spanned[0].fetch_min(start, Relaxed);
+    if start == 0 {
+        return;
     }
+    spanned[0].fetch_min(start, Relaxed);
     spanned[1].fetch_max(end, Relaxed);
 }
 
 #[cfg(test)]
 mod own_copy_tests {
-    use super::own_bytes_if;
+    use super::{OwnCheck, own_bytes_if};
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32G32B32_FLOAT, DXGI_FORMAT_UNKNOWN,
+    };
 
     /// A buffer view gets a copy of its own bytes only when it has no host
-    /// view on its buffer's copy: off that copy's elements, and not a
-    /// structured view that can be a raw view of the same bytes.
+    /// view on its buffer's copy: off that copy's elements, validated by
+    /// `buffer_view_ok` within its title buffer, and not a structured view
+    /// that can be a raw view of the same bytes.
     #[test]
     fn a_view_off_its_copys_elements_gets_its_own_bytes() {
         let base = 0xd_9000_0000u64;
+        let typed = |first, count, element| OwnCheck {
+            format: DXGI_FORMAT_R32G32B32_FLOAT,
+            first,
+            count,
+            element,
+            stride: 0,
+            raw: false,
+        };
+        let structured = OwnCheck {
+            format: DXGI_FORMAT_UNKNOWN,
+            first: 2,
+            count: 4,
+            element: 32,
+            stride: 32,
+            raw: false,
+        };
         // On an element: the buffer's copy (the two cases of every run's
         // log are the ones below).
-        assert_eq!(own_bytes_if(true, 24, base, 3, 10, 12, 0, false), None);
-        assert_eq!(own_bytes_if(true, 0, base, 0, 10, 12, 0, false), None);
+        assert_eq!(own_bytes_if(true, 24, base, 4096, typed(3, 10, 12)), None);
+        assert_eq!(own_bytes_if(true, 0, base, 4096, typed(0, 10, 12)), None);
         // A typed view of 12-byte elements, 5,222,240 bytes into its copy
         // (8 past an element): its own bytes, from its first element.
-        assert_eq!(own_bytes_if(true, 5_222_240, base, 3, 10, 12, 0, false), Some((base + 36, 120)));
+        assert_eq!(own_bytes_if(true, 5_222_240, base, 4096, typed(3, 10, 12)), Some((base + 36, 120)));
         // A structured view of 32-byte elements 8 bytes in: not on 16, so
         // no raw view of the copy either.
-        assert_eq!(own_bytes_if(true, 8, base, 2, 4, 32, 32, true), Some((base + 64, 128)));
+        assert_eq!(own_bytes_if(true, 8, base, 4096, structured), Some((base + 64, 128)));
         // The same 16 bytes in: off its elements, but a raw view of the
         // copy's bytes does (as before).
-        assert_eq!(own_bytes_if(true, 16, base, 2, 4, 32, 32, true), None);
-        // No elements, no size, or the switch off: as before.
-        assert_eq!(own_bytes_if(true, 8, base, 2, 0, 32, 32, true), None);
-        assert_eq!(own_bytes_if(true, 8, base, 2, 4, 0, 0, false), None);
-        assert_eq!(own_bytes_if(false, 8, base, 2, 4, 32, 32, true), None);
+        assert_eq!(own_bytes_if(true, 16, base, 4096, structured), None);
+        // Rejects empty width, out-of-bounds views, invalid strides/formats,
+        // and disabled switch BEFORE exact copy allocation.
+        assert_eq!(own_bytes_if(true, 8, base, 0, structured), None);
+        assert_eq!(own_bytes_if(true, 5_222_240, base, 120, typed(3, 10, 12)), None);
+        assert_eq!(
+            own_bytes_if(
+                true,
+                8,
+                base,
+                4096,
+                OwnCheck {
+                    format: DXGI_FORMAT_R32_TYPELESS,
+                    first: 0,
+                    count: 4,
+                    element: 4,
+                    stride: 0,
+                    raw: false,
+                },
+            ),
+            None
+        );
+        assert_eq!(
+            own_bytes_if(
+                true,
+                8,
+                base,
+                4096,
+                OwnCheck {
+                    format: DXGI_FORMAT_UNKNOWN,
+                    first: 0,
+                    count: 4,
+                    element: 4096,
+                    stride: 4096,
+                    raw: false,
+                },
+            ),
+            None
+        );
+        assert_eq!(own_bytes_if(true, 8, base, 4096, OwnCheck { count: 0, ..structured }), None);
+        assert_eq!(own_bytes_if(true, 8, base, 4096, typed(2, 4, 0)), None);
+        assert_eq!(own_bytes_if(false, 8, base, 4096, structured), None);
     }
 }
