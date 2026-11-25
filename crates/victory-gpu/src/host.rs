@@ -5721,6 +5721,9 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
         return;
     }
     if title_dst {
+        if !ask_first && copy_dst_check() && !crate::texture::committed(dst, len) {
+            return;
+        }
         // The kernel writes the destination: it must not be guarded.
         crate::watch::writing(dst as usize, len);
         let s = src as usize;
@@ -5863,7 +5866,7 @@ pub(crate) fn read_into_now(src: *const u8, dst: &mut [u8]) -> bool {
             let chunk = (dst.len() - offset).min(INPROC_CHUNK);
             let s = src.wrapping_add(offset);
             let d = dst.as_mut_ptr().wrapping_add(offset);
-            if !range_readable_by_query(s as usize, chunk)
+            if (!wine_fast_read() && !range_readable_by_query(s as usize, chunk))
                 || !crate::watch::try_copy_bytes(d, s, chunk)
             {
                 return false;
@@ -5888,6 +5891,25 @@ pub(crate) fn wine_inproc_copy() -> bool {
         tracing::info!(enabled, wine = crate::watch::on_wine(), "in-process title memory copy");
         enabled
     })
+}
+
+/// Whether non-overlapping `copy_mapped` writes into title memory pre-check
+/// `texture::committed(dst, len)` before opening guards or copying
+/// (`VICTORY_COPY_DST_CHECK`, defaults to `wine_inproc_copy()`).
+fn copy_dst_check() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var_os("VICTORY_COPY_DST_CHECK") {
+        Some(v) => v != "0",
+        None => wine_inproc_copy(),
+    })
+}
+
+/// Whether `read` and `read_into_now` skip `range_readable_by_query` before
+/// `try_copy_bytes` (`VICTORY_WINE_FAST_READ=1`; off by default to avoid
+/// `STATUS_GUARD_PAGE_VIOLATION` / VEH traps on unmapped holes).
+fn wine_fast_read() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WINE_FAST_READ").is_some_and(|v| v == "1"))
 }
 
 /// Whether relay writes into title memory use in-process `try_copy_bytes`
@@ -5962,7 +5984,7 @@ fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     }
     if wine_inproc_copy() {
         if crate::watch::reading_on_this_thread() {
-            return range_readable_by_query(src as usize, len)
+            return (wine_fast_read() || range_readable_by_query(src as usize, len))
                 && crate::watch::try_copy_bytes(dst, src, len);
         }
         let mut offset = 0;
@@ -5971,7 +5993,7 @@ fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
             let _reading = crate::watch::title_memory_reading();
             let s = src.wrapping_add(offset);
             let d = dst.wrapping_add(offset);
-            if !range_readable_by_query(s as usize, chunk)
+            if (!wine_fast_read() && !range_readable_by_query(s as usize, chunk))
                 || !crate::watch::try_copy_bytes(d, s, chunk)
             {
                 return false;
@@ -6338,7 +6360,7 @@ impl Meter {
                      as read through a table, {parts} uploads of textures not all mapped ({tails} of them without their first page), \
                      {same} looks that found no more mapped; {} slots made stale by a newer view of other memory there, \
                      {} ranges of memory mapped, unmapped or written under texture views ({} dropped), {} slots made due by them, \
-                     {} made slots found unmapped and made null, {} passes without room ({} resident reuploads); idle sweep let go {} host copies ({} MB)",
+                     {} made slots found unmapped and made null, {} passes without room ({} resident reuploads, {} held breaks); idle sweep let go {} host copies ({} MB)",
                     crate::draw::HEAP_TEXTURES_TABLED.load(Ordering::Relaxed),
                     crate::descriptor::host::TABLED_WRITES[0].load(Ordering::Relaxed),
                     crate::descriptor::host::TABLED_WRITES[1].load(Ordering::Relaxed),
@@ -6349,8 +6371,27 @@ impl Meter {
                     crate::descriptor::host::STALE[4].load(Ordering::Relaxed),
                     crate::draw::HEAP_TEXTURES_FULL.load(Ordering::Relaxed),
                     crate::draw::HEAP_TEXTURES_REUPLOADED_FULL.load(Ordering::Relaxed),
+                    crate::draw::HEAP_TEXTURES_HELD_BREAKS.load(Ordering::Relaxed),
                     crate::resource::KINDS[2].load(Ordering::Relaxed),
                     crate::resource::KINDS[3].load(Ordering::Relaxed) >> 20
+                );
+            }
+            {
+                let mode = crate::watch::page_writes();
+                let [writes, bytes, guarded, plain] =
+                    [0, 1, 2, 3].map(|i| crate::watch::WRITTEN[i].load(Ordering::Relaxed));
+                let [kept, dropped, slots, uploaded] =
+                    [0, 1, 2, 3].map(|i| crate::descriptor::host::PAGE_WRITES[i].load(Ordering::Relaxed));
+                tracing::info!(
+                    "writes behind the guards, since the start: {writes} DirectStorage writes into physical pages at addresses the \
+                     title had mapped ({} MB); {guarded} guarded 64 KiB blocks of host copies lay under them ({}); {plain} reads to \
+                     plain addresses finished ({}); {kept} ranges under texture views kept for the texture pass ({dropped} dropped); \
+                     {slots} slots of placed textures held their bytes, {uploaded} of them uploaded before the write ({}) \
+                     (VICTORY_PAGE_WRITES: unset counts, 1 acts, guards, slots, all)",
+                    bytes >> 20,
+                    if mode & 1 != 0 { "opened, taken again" } else { "left as they were" },
+                    if mode & 4 != 0 { "told as well" } else { "counted only" },
+                    if mode & 2 != 0 { "made due again" } else { "left as they were" }
                 );
             }
             #[cfg(feature = "diagnostics")]
@@ -7339,6 +7380,30 @@ mod dxc_and_fence {
             assert!(std::slice::from_raw_parts(buf, PAGE).iter().all(|&b| b == 0xAA));
             assert!(std::slice::from_raw_parts(buf.add(PAGE), PAGE).iter().all(|&b| b == 0xBB));
             assert_ne!(VirtualFree(buf.cast(), 0, MEM_RELEASE), 0);
+        }
+    }
+
+    #[test]
+    fn copy_mapped_nonoverlapping_title_copy_skips_unmapped_dst_tail() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc,
+            VirtualFree,
+        };
+        const PAGE: usize = 4096;
+        // SAFETY: private 2-page reservation with only page 0 committed, released below.
+        let dst = unsafe { VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_RESERVE, PAGE_NOACCESS) }
+            as *mut u8;
+        assert!(!dst.is_null());
+        let src = vec![0x99u8; 2 * PAGE];
+        // SAFETY: page 0 is committed RW; page 1 stays reserved.
+        unsafe {
+            assert!(!VirtualAlloc(dst.cast(), PAGE, MEM_COMMIT, PAGE_READWRITE).is_null());
+            std::slice::from_raw_parts_mut(dst, PAGE).fill(0x55);
+            super::copy_mapped(dst, src.as_ptr(), 2 * PAGE, true);
+            if super::copy_dst_check() {
+                assert!(std::slice::from_raw_parts(dst, PAGE).iter().all(|&b| b == 0x55));
+            }
+            assert_ne!(VirtualFree(dst.cast(), 0, MEM_RELEASE), 0);
         }
     }
 }
