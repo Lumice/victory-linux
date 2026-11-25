@@ -2083,54 +2083,54 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         key[13] = 0;
     }
     let desc = &key;
-    let hit_or_new = {
+    let out = {
         let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        let record_raw = |hit: bool| {
+            if !keep_filler {
+                let inserted = PLACED_RAW
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_or_insert_with(Default::default)
+                    .insert((address, raw));
+                if hit && inserted {
+                    PLACED_TWINS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        };
         if let Some(&r) = map.get(&(address, *desc)) {
-            Err(r as This)
-        } else {
-            // SAFETY: 56 bytes in the description's layout.
-            let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
-            if d.dimension == BUFFER {
-                return None;
-            }
-            let mut out = std::ptr::null();
-            let made = create_at_address(
-                std::ptr::null(),
-                address,
-                &d,
-                0,
-                std::ptr::null(),
-                &RESOURCE_IIDS[0],
-                &mut out,
-            );
-            if made != S_OK {
-                return None;
-            }
-            map.insert((address, *desc), out as usize);
-            Ok(out)
+            record_raw(true);
+            return Some(r as This);
         }
+        // SAFETY: 56 bytes in the description's layout.
+        let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+        if d.dimension == BUFFER {
+            return None;
+        }
+        let mut out = std::ptr::null();
+        let made = create_at_address(
+            std::ptr::null(),
+            address,
+            &d,
+            0,
+            std::ptr::null(),
+            &RESOURCE_IIDS[0],
+            &mut out,
+        );
+        if made != S_OK {
+            return None;
+        }
+        // Publish `placed = true` before inserting into `PLACED_TEXTURES` so
+        // concurrent `texture_at` callers synchronize via the mutex.
+        resource(out)
+            .host
+            .placed
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        map.insert((address, *desc), out as usize);
+        record_raw(false);
+        out
     };
-    if !keep_filler {
-        let inserted = PLACED_RAW
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_or_insert_with(Default::default)
-            .insert((address, raw));
-        if hit_or_new.is_err() && inserted {
-            PLACED_TWINS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
-    match hit_or_new {
-        Err(r) => Some(r),
-        Ok(out) => {
-            crate::texture::placed_in_host_written(address, desc);
-            resource(out)
-                .host
-                .placed
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-            Some(out)
-        }
-    }
+    crate::texture::placed_in_host_written(address, desc);
+    Some(out)
 }
 
 pub(crate) extern "system" fn create_placed(
@@ -3492,6 +3492,7 @@ float4 lit() : SV_Target { return 1.0; }
         let before_twins = placed_filler_twins();
 
         let first = texture_at(base, &clean).expect("clean placed texture");
+        assert!(resource(first).host.placed.load(std::sync::atomic::Ordering::Relaxed));
         assert_eq!(placed_textures(), before_placed + 1);
         assert_eq!(placed_filler_twins(), before_twins);
 
@@ -3519,6 +3520,7 @@ float4 lit() : SV_Target { return 1.0; }
         let mut wider = clean;
         wider[4] = 128;
         let distinct = texture_at(base, &wider).expect("distinct width creates new resource");
+        assert!(resource(distinct).host.placed.load(std::sync::atomic::Ordering::Relaxed));
         assert_ne!(distinct, first);
         assert_eq!(placed_textures(), before_placed + 2);
 
