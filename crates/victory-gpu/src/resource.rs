@@ -1358,9 +1358,9 @@ pub(crate) fn host_made<'a>(
 /// shaders that pick textures by index (`draw.rs` `heap_textures`): always
 /// up to `FLOOR` bytes of them, beyond that while the card's memory in use
 /// by this process is under nine tenths of the budget the system gives it
-/// (`VICTORY_TEXTURE_BUDGET_MB` sets a limit on those copies' bytes
-/// instead). Past the budget the system moves the card's memory into the
-/// PC's, which ended runs 20 and 24.
+/// ([`room_percent`] says another share; `VICTORY_TEXTURE_BUDGET_MB` sets a
+/// limit on those copies' bytes instead). Past the budget the system moves
+/// the card's memory into the PC's, which ended runs 20 and 24.
 #[cfg(windows)]
 pub(crate) fn room() -> bool {
     use std::sync::atomic::Ordering::Relaxed;
@@ -1379,9 +1379,23 @@ pub(crate) fn room() -> bool {
         return true;
     }
     match crate::host::host().and_then(|h| h.video_memory()) {
-        Some([budget, used, ..]) => used < budget / 10 * 9,
+        Some([budget, used, ..]) => used < budget / 100 * room_percent(),
         None => filled < WITHOUT_BUDGET,
     }
+}
+
+/// The share of the card's budget, in percent, up to which host copies of
+/// textures picked by index are made ([`room`]): 90 unless
+/// `VICTORY_TEXTURE_ROOM_PERCENT` says another (50 to 97).
+#[cfg(windows)]
+fn room_percent() -> u64 {
+    static PERCENT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *PERCENT.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_ROOM_PERCENT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(90, |percent| percent.clamp(50, 97))
+    })
 }
 
 /// Lets go of the host copies of textures the title fills that nothing
@@ -1568,8 +1582,8 @@ impl Drop for HostTexture {
 }
 
 /// How many textures placed in title memory have a resource of ours
-/// (never released), for the memory line.
-#[cfg(all(windows, feature = "diagnostics"))]
+/// (never released), for the memory and frame telemetry lines.
+#[cfg(windows)]
 pub(crate) fn placed_textures() -> u64 {
     PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).len() as u64
 }
@@ -2018,6 +2032,24 @@ pub(crate) extern "system" fn create_at_address(
 static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 14]), usize>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
+/// The placed textures asked for with filler words set, as asked
+/// (address and description): for [`PLACED_TWINS`].
+#[cfg(windows)]
+static PLACED_RAW: std::sync::Mutex<Option<std::collections::HashSet<(u64, [u32; 14])>>> =
+    std::sync::Mutex::new(None);
+
+/// Placed textures asked for a second time with other filler words in
+/// their description: each was a second resource and host copy before the
+/// filler was left out of the key ([`texture_at`]).
+#[cfg(windows)]
+static PLACED_TWINS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// See [`PLACED_TWINS`].
+#[cfg(windows)]
+pub(crate) fn placed_filler_twins() -> u64 {
+    PLACED_TWINS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The bytes of title memory a texture with the resource description
 /// `desc` (as words) takes where the title placed it; `None` for a buffer
 /// and for a description without a size.
@@ -2035,34 +2067,70 @@ pub(crate) fn placed_bytes(desc: &[u32; 14]) -> Option<u64> {
 /// description `desc` (as words), made on first use.
 #[cfg(windows)]
 pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
-    let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(&r) = map.get(&(address, *desc)) {
-        return Some(r as This);
+    // Words 1 and 13 of the description are the filler of its layout
+    // (after the dimension, and at the end): the title leaves there what
+    // its stack held, and two views of one texture that differed only in
+    // them each got a resource and a host copy of their own, on a card
+    // that fills at world entry. They are not part of what a texture is.
+    // `VICTORY_PLACED_FILLER=1`: kept in the key, as before.
+    static KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let keep_filler =
+        *KEPT.get_or_init(|| std::env::var_os("VICTORY_PLACED_FILLER").is_some_and(|v| v == "1"));
+    let raw = *desc;
+    let mut key = *desc;
+    if !keep_filler {
+        key[1] = 0;
+        key[13] = 0;
     }
-    // SAFETY: 56 bytes in the description's layout.
-    let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
-    if d.dimension == BUFFER {
-        return None;
+    let desc = &key;
+    let hit_or_new = {
+        let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&r) = map.get(&(address, *desc)) {
+            Err(r as This)
+        } else {
+            // SAFETY: 56 bytes in the description's layout.
+            let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+            if d.dimension == BUFFER {
+                return None;
+            }
+            let mut out = std::ptr::null();
+            let made = create_at_address(
+                std::ptr::null(),
+                address,
+                &d,
+                0,
+                std::ptr::null(),
+                &RESOURCE_IIDS[0],
+                &mut out,
+            );
+            if made != S_OK {
+                return None;
+            }
+            map.insert((address, *desc), out as usize);
+            Ok(out)
+        }
+    };
+    if !keep_filler {
+        let inserted = PLACED_RAW
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(Default::default)
+            .insert((address, raw));
+        if hit_or_new.is_err() && inserted {
+            PLACED_TWINS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
     }
-    let mut out = std::ptr::null();
-    let made = create_at_address(
-        std::ptr::null(),
-        address,
-        &d,
-        0,
-        std::ptr::null(),
-        &RESOURCE_IIDS[0],
-        &mut out,
-    );
-    if made != S_OK {
-        return None;
+    match hit_or_new {
+        Err(r) => Some(r),
+        Ok(out) => {
+            crate::texture::placed_in_host_written(address, desc);
+            resource(out)
+                .host
+                .placed
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            Some(out)
+        }
     }
-    map.insert((address, *desc), out as usize);
-    resource(out)
-        .host
-        .placed
-        .store(true, std::sync::atomic::Ordering::Relaxed);
-    Some(out)
 }
 
 pub(crate) extern "system" fn create_placed(
@@ -3406,5 +3474,54 @@ float4 lit() : SV_Target { return 1.0; }
         // The resource keeps the heap alive.
         assert_eq!(slot::<Release>(heap, 0x10)(heap), 1);
         assert_eq!(slot::<Release>(placed, 0x10)(placed), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn placed_texture_at_deduplicates_filler_words_and_counts_twins() {
+        let heap = heap(2 * KIB_64);
+        // SAFETY: a heap we just made with valid zeroed memory.
+        let base = unsafe { (*heap.cast::<Heap>()).memory.ptr.as_ptr() } as u64;
+        let desc = texture(64, 64, 87, 1);
+        // SAFETY: 56 bytes in the description's layout (`size_of::<ResourceDesc>() == 56`).
+        let mut clean = unsafe { std::ptr::from_ref(&desc).cast::<[u32; 14]>().read_unaligned() };
+        clean[1] = 0;
+        clean[13] = 0;
+
+        let before_placed = placed_textures();
+        let before_twins = placed_filler_twins();
+
+        let first = texture_at(base, &clean).expect("clean placed texture");
+        assert_eq!(placed_textures(), before_placed + 1);
+        assert_eq!(placed_filler_twins(), before_twins);
+
+        let mut dirty1 = clean;
+        dirty1[1] = 0xdead_beef;
+        let second = texture_at(base, &dirty1).expect("dirty1 deduplicated");
+        assert_eq!(second, first);
+        assert_eq!(placed_textures(), before_placed + 1);
+        assert_eq!(placed_filler_twins(), before_twins + 1);
+
+        // Repeating the exact same dirty filler pair must not double-count twins.
+        let repeat = texture_at(base, &dirty1).expect("repeat dirty1 deduplicated");
+        assert_eq!(repeat, first);
+        assert_eq!(placed_filler_twins(), before_twins + 1);
+
+        let mut dirty2 = clean;
+        dirty2[1] = 0x1111_2222;
+        dirty2[13] = 0x3333_4444;
+        let third = texture_at(base, &dirty2).expect("dirty2 deduplicated");
+        assert_eq!(third, first);
+        assert_eq!(placed_textures(), before_placed + 1);
+        assert_eq!(placed_filler_twins(), before_twins + 2);
+
+        // Changing a real dimension word (`width`, `words[4]`) must create a distinct resource.
+        let mut wider = clean;
+        wider[4] = 128;
+        let distinct = texture_at(base, &wider).expect("distinct width creates new resource");
+        assert_ne!(distinct, first);
+        assert_eq!(placed_textures(), before_placed + 2);
+
+        assert_eq!(slot::<Release>(heap, 0x10)(heap), 0);
     }
 }
