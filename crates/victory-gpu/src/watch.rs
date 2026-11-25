@@ -652,8 +652,11 @@ fn uncommitted_end(block: usize) -> usize {
 /// ours, `crate::host::copy_mapped`) goes through one view, and every
 /// guard over the pages must copy them again.
 fn open(g: &mut Guards, start: usize, end: usize) -> bool {
+    if start >= end {
+        return false;
+    }
     let any = open_here(g, start, end);
-    if start >= end || g.aliased.is_empty() {
+    if g.aliased.is_empty() {
         return any;
     }
     let aliased: Vec<usize> = g.aliased.range(start / BLOCK..end.div_ceil(BLOCK)).copied().collect();
@@ -673,6 +676,9 @@ fn open(g: &mut Guards, start: usize, end: usize) -> bool {
 /// [`open`] for one range, without the other views of its pages.
 fn open_here(g: &mut Guards, start: usize, end: usize) -> bool {
     use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+    if start >= end {
+        return false;
+    }
     let blocks: Vec<usize> = g
         .protected
         .range(start / BLOCK..end.div_ceil(BLOCK))
@@ -961,6 +967,9 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// shows is new and read-write, so it is no longer guarded (nor known
 /// unmapped).
 pub fn title_memory_remapped(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
     // A placed texture there arrives, goes or changes with no descriptor
     // written.
     crate::descriptor::host::remapped(at, len);
@@ -1606,6 +1615,22 @@ mod tests {
         assert_eq!(guard(one, one + BLOCK), Some(vec![one / PAGE]));
         title_memory_remapped(filler, MANY_VIEWS * BLOCK);
         drop_views(section, &[one, two], BLOCK);
+    }
+
+    #[test]
+    fn zero_length_unaligned_write_and_remap_leave_aliased_guards_intact() {
+        const SIZE: usize = BLOCK;
+        let (section, guarded, other) = two_views(SIZE);
+        let pages = |block: usize| (guarded + block * BLOCK) / PAGE;
+        assert_eq!(guard(guarded, guarded + SIZE), Some(vec![pages(0)]));
+        assert_eq!(guard(guarded, guarded + SIZE), Some(Vec::new()));
+        // Zero-length unaligned operations must not open one view without its aliases
+        // or panic in BTreeMap::range.
+        writing(other + 8, 0);
+        title_memory_remapped(other + 8, 0);
+        assert_eq!(guard(guarded, guarded + SIZE), Some(Vec::new()));
+        assert!(!writable(guarded) && !writable(other));
+        drop_views(section, &[guarded, other], SIZE);
     }
 
     /// A write or mapping that runs past the end of the address space (a

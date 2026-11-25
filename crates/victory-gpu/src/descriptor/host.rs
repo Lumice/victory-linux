@@ -1184,6 +1184,7 @@ impl HostHeap {
             if tabled_out() {
                 let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
                 if textures.slots.remove(&index).is_some() {
+                    textures.held.remove(&index);
                     TABLED_WRITES[1].fetch_add(1, Relaxed);
                 }
             }

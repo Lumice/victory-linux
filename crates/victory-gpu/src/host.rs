@@ -5895,13 +5895,11 @@ pub(crate) fn wine_inproc_copy() -> bool {
 
 /// Whether non-overlapping `copy_mapped` writes into title memory pre-check
 /// `texture::committed(dst, len)` before opening guards or copying
-/// (`VICTORY_COPY_DST_CHECK`, defaults to `wine_inproc_copy()`).
+/// (`VICTORY_COPY_DST_CHECK=1`; off by default so GE-Proton keeps Phase 9C's
+/// fast copy path without `VirtualQuery` on every write).
 fn copy_dst_check() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| match std::env::var_os("VICTORY_COPY_DST_CHECK") {
-        Some(v) => v != "0",
-        None => wine_inproc_copy(),
-    })
+    *ON.get_or_init(|| std::env::var_os("VICTORY_COPY_DST_CHECK").is_some_and(|v| v == "1"))
 }
 
 /// Whether `read` and `read_into_now` skip `range_readable_by_query` before

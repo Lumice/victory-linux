@@ -644,6 +644,9 @@ pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<
 /// not by whole pages: the title packs several small textures into one
 /// page and fills each with a request of its own.
 pub(crate) fn shown_at(pages: &[usize], offset: usize, len: usize) -> Vec<(usize, usize)> {
+    if len == 0 {
+        return Vec::new();
+    }
     let Some(end) = offset.checked_add(len) else {
         return Vec::new();
     };
