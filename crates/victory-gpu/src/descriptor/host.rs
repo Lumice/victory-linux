@@ -595,6 +595,7 @@ impl TextureQueue {
         if let Some(w) = self.same(index, write) {
             w.due = frame + (1u64 << w.looks.min(16)).min(most.max(1));
             w.looks = w.looks.saturating_add(1);
+            w.checked = (0, 0, 0, 0, 0);
         }
     }
 
@@ -629,6 +630,7 @@ impl TextureQueue {
     fn partly(&mut self, index: u32, write: u64, due: u64, mapped: u64) {
         if let Some(w) = self.same(index, write) {
             (w.due, w.looks, w.mapped) = (due, 0, mapped.max(1));
+            w.checked = (0, 0, 0, 0, 0);
         }
     }
 
@@ -676,7 +678,7 @@ impl TextureQueue {
         for w in self.slots.values() {
             if w.mapped > 0 {
                 c[3] += 1;
-            } else if w.looks > 0 {
+            } else if w.looks > 0 && w.checked.2 == 0 {
                 c[2] += 1;
             }
             if w.due <= frame {
@@ -1187,8 +1189,9 @@ impl HostHeap {
         slots.retain(|&slot| !self.tabled_lately(slot, frame));
         let held = slots.len();
         let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-        // Uploaded before: out of the queue, or in it after an upload in part.
-        slots.retain(|slot| textures.slots.get(slot).is_none_or(|w| w.mapped > 0));
+        // Uploaded before: out of the queue, in it after a partial upload,
+        // or waiting on a whole-upload recheck.
+        slots.retain(|slot| textures.slots.get(slot).is_none_or(|w| w.mapped > 0 || w.checked.2 != 0));
         PAGE_WRITES[2].fetch_add(held as u64, Relaxed);
         PAGE_WRITES[3].fetch_add(slots.len() as u64, Relaxed);
         if !due {
@@ -3429,6 +3432,35 @@ fn note_spanned(spanned: &[std::sync::atomic::AtomicU64; 2], start: u64, end: u6
     }
     spanned[0].fetch_min(start, Relaxed);
     spanned[1].fetch_max(end, Relaxed);
+}
+
+#[cfg(test)]
+mod recheck_tests {
+    use super::TextureQueue;
+
+    #[test]
+    fn later_and_partly_clear_checked_state_and_census_skips_rechecks() {
+        let mut q = TextureQueue::default();
+        q.written(7, 1, 1, false);
+        let [(idx, w1)] = q.due(1, 16).try_into().expect("one due slot");
+        assert_eq!(idx, 7);
+
+        q.recheck(7, w1, 5, (0x1000, 4096), 0xfeed_face_0001, 0, 1);
+        assert_eq!(q.checked(7), Some((0x1000, 4096, 0xfeed_face_0001, 0, 1)));
+        // Recheck slot is already uploaded whole, not "waiting for its memory" (`away`).
+        assert_eq!(q.census(5), [1, 1, 0, 0, 4]);
+
+        // Unmapping clears `checked` on backoff (`later`).
+        q.later(7, w1, 5, 256);
+        assert!(q.checked(7).is_none());
+
+        // Re-arm recheck, then downgrade to partial (`partly`): clears `checked`.
+        q.recheck(7, w1, 10, (0x1000, 4096), 0xfeed_face_0003, 1, 5);
+        assert!(q.checked(7).is_some());
+        q.partly(7, w1, 11, 512);
+        assert!(q.checked(7).is_none());
+        assert_eq!(q.mapped(7), 512);
+    }
 }
 
 #[cfg(test)]

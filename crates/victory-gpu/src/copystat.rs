@@ -130,7 +130,7 @@ pub(crate) enum C {
     /// `watch::writes` kernel askings that failed (the range is not
     /// write-watched: view memory or not watchable).
     WatchFailed,
-    /// `watch::writes` / `ask_ahead` / `ask_once` askings skipped because
+    /// `watch::writes` / `watch::ask_ahead` askings skipped because
     /// the range is already known to be view memory (no kernel call).
     WatchKnownView,
 }

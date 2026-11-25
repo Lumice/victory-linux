@@ -1556,6 +1556,18 @@ impl State {
         if compute || (early_ms == 0 && bake_ms == 0) {
             return;
         }
+        let Some(heap) = self
+            .heaps
+            .iter()
+            .filter(|&&h| h != 0)
+            .map(|&h| crate::descriptor::heap(h as This))
+            .find(|h| !h.samplers())
+        else {
+            return;
+        };
+        let Some(host) = heap.host() else {
+            return;
+        };
         let bake = bake_ms > 0
             && p.stages.iter().any(|s| BAKE_PIXEL_SHADERS.contains(&s.shader.hash.as_str()));
         static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -1574,18 +1586,6 @@ impl State {
         } else if first && early_ms > 0 {
             (early_ms, 64 << 20)
         } else {
-            return;
-        };
-        let Some(heap) = self
-            .heaps
-            .iter()
-            .filter(|&&h| h != 0)
-            .map(|&h| crate::descriptor::heap(h as This))
-            .find(|h| !h.samplers())
-        else {
-            return;
-        };
-        let Some(host) = heap.host() else {
             return;
         };
         let bake = bake && left > 0;
