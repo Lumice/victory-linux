@@ -33,6 +33,27 @@ pub(crate) const PAGE: usize = 64 << 10;
 /// The kernel's page, the unit of its answers.
 const KERNEL_PAGE: usize = 4096;
 
+/// A title-memory range whose changed pages another subsystem needs to read.
+pub(crate) struct Tracked {
+    start: usize,
+    end: usize,
+    seen: Mutex<BTreeMap<usize, u64>>,
+}
+
+/// Tracks a runtime GPU-memory range, including physical-page views when
+/// `views` is true. Other process memory is not tracked.
+pub(crate) fn track(start: usize, len: usize, views: bool) -> Option<Tracked> {
+    let end = start.checked_add(len)?;
+    if len == 0 || writes(start, end, views).is_none() {
+        return None;
+    }
+    Some(Tracked {
+        start,
+        end,
+        seen: Mutex::default(),
+    })
+}
+
 struct Journal {
     /// Numbers the askings; 0 is "never".
     asked: u64,
@@ -377,6 +398,42 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     ))
 }
 
+impl Tracked {
+    /// Takes changed pages of `[from, to)`, cut to the tracked range. A
+    /// partial page stays changed so a later take can read its other bytes.
+    pub(crate) fn take(&self, from: usize, to: usize) -> Vec<(usize, usize)> {
+        let (from, to) = (from.max(self.start), to.min(self.end));
+        if from >= to {
+            return Vec::new();
+        }
+        let Some((_, pages)) = writes(from, to, true) else {
+            return Vec::new();
+        };
+        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        for (page, write) in pages {
+            if seen.get(&page).is_some_and(|&last| last >= write) {
+                continue;
+            }
+            let (start, end) = ((page * PAGE).max(from), ((page + 1) * PAGE).min(to));
+            if start >= end {
+                continue;
+            }
+            // Keep partial pages dirty: the caller has not taken the rest.
+            if (page * PAGE).max(self.start) >= from
+                && ((page + 1) * PAGE).min(self.end) <= to
+            {
+                seen.insert(page, write);
+            }
+            match ranges.last_mut() {
+                Some((_, last)) if *last == start => *last = end,
+                _ => ranges.push((start, end)),
+            }
+        }
+        ranges
+    }
+}
+
 /// Guarded blocks of view memory.
 const BLOCK: usize = PAGE;
 
@@ -673,6 +730,18 @@ fn open(g: &mut Guards, start: usize, end: usize) -> bool {
     any
 }
 
+/// Coalesces sorted block indices into `(start_block, block_count)` contiguous runs.
+fn contiguous_runs(blocks: &[usize]) -> Vec<(usize, usize)> {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for &block in blocks {
+        match runs.last_mut() {
+            Some((start, count)) if *start + *count == block => *count += 1,
+            _ => runs.push((block, 1)),
+        }
+    }
+    runs
+}
+
 /// [`open`] for one range, without the other views of its pages.
 fn open_here(g: &mut Guards, start: usize, end: usize) -> bool {
     use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
@@ -687,9 +756,18 @@ fn open_here(g: &mut Guards, start: usize, end: usize) -> bool {
     for &block in &blocks {
         g.protected.remove(&block);
         g.clean.remove(&block);
+    }
+    for (run_start, run_count) in contiguous_runs(&blocks) {
         let mut old = 0;
-        // SAFETY: a block we made read-only.
-        unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) };
+        // SAFETY: contiguous 64 KiB blocks we made read-only.
+        unsafe {
+            VirtualProtect(
+                (run_start * BLOCK) as *const _,
+                run_count * BLOCK,
+                PAGE_READWRITE,
+                &mut old,
+            )
+        };
     }
     !blocks.is_empty()
 }
@@ -711,16 +789,22 @@ pub fn writing(at: usize, len: usize) {
 /// copies of buffers and textures read through tables take them again);
 /// 2, the placed textures picked by index that lie under it are due again;
 /// 4, both also for reads to plain addresses when they have finished.
-/// Unset or `0`: nothing, counted only. `1`: bits 1 and 2. `guards`: bit 1
-/// alone. `slots`: bit 2 alone. `all`: everything.
+/// Unset or `guards`: bit 1 alone. `0`: nothing, counted only (the default
+/// until run 199). `1`: bits 1 and 2. `slots`: bit 2 alone. `all`:
+/// everything.
+/// (Bit 1 by default: in every run 10,000 to 50,000 guarded blocks of host
+/// copies lay under such writes and kept the bytes from before; runs 197
+/// and 198 opened them, 9,766 and 10,796 blocks, with nothing worse for
+/// it. Bit 2 makes texture slots due and is the one that flooded the
+/// queue in an earlier form: still asked for by name.)
 pub(crate) fn page_writes() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("VICTORY_PAGE_WRITES").as_deref().map(str::trim) {
+        Ok("0") => 0,
         Ok("1") => 3,
-        Ok("guards") => 1,
         Ok("slots") => 2,
         Ok("all") => 7,
-        _ => 0,
+        _ => 1,
     })
 }
 
@@ -1775,5 +1859,60 @@ mod mapping_tests {
         assert_eq!(super::allocation_span(base), MIB);
         // SAFETY: release the reservation.
         assert_ne!(unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) }, 0);
+    }
+
+    #[test]
+    fn open_here_coalesces_contiguous_blocks() {
+        use super::{BLOCK, Guards, contiguous_runs, open_here};
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READONLY, PAGE_READWRITE, VirtualAlloc,
+            VirtualFree, VirtualProtect,
+        };
+        assert!(contiguous_runs(&[]).is_empty());
+        assert_eq!(contiguous_runs(&[7]), vec![(7, 1)]);
+        assert_eq!(
+            contiguous_runs(&[2, 3, 4, 9, 10, 15]),
+            vec![(2, 3), (9, 2), (15, 1)]
+        );
+        // SAFETY: private aligned allocation freed at the end of the test.
+        let raw = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                5 * BLOCK,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        } as usize;
+        assert_ne!(raw, 0);
+        let base = raw.next_multiple_of(BLOCK);
+        let mut old = 0;
+        // SAFETY: base..base+4*BLOCK lies inside the 5*BLOCK allocation.
+        assert_ne!(
+            unsafe { VirtualProtect(base as *const _, 4 * BLOCK, PAGE_READONLY, &mut old) },
+            0
+        );
+        let b0 = base / BLOCK;
+        let mut g = Guards {
+            protected: std::collections::BTreeSet::new(),
+            clean: std::collections::BTreeSet::new(),
+            absent: std::collections::BTreeSet::new(),
+            aliased: std::collections::BTreeSet::new(),
+        };
+        for b in [b0, b0 + 1, b0 + 2, b0 + 3] {
+            g.protected.insert(b);
+            g.clean.insert(b);
+        }
+        assert!(open_here(&mut g, base, base + 3 * BLOCK));
+        for b in [b0, b0 + 1, b0 + 2] {
+            assert!(!g.protected.contains(&b));
+            assert!(!g.clean.contains(&b));
+        }
+        assert!(g.protected.contains(&(b0 + 3)));
+        // SAFETY: opening [b0, b0+3) restored write access to all three blocks.
+        unsafe { std::slice::from_raw_parts_mut(base as *mut u8, 3 * BLOCK) }.fill(0x55);
+        assert!(!open_here(&mut g, base, base + 3 * BLOCK));
+        unsafe { VirtualProtect((base + 3 * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) };
+        // SAFETY: release our allocation.
+        assert_ne!(unsafe { VirtualFree(raw as *mut _, 0, MEM_RELEASE) }, 0);
     }
 }

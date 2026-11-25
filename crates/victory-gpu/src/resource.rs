@@ -1382,10 +1382,37 @@ pub(crate) fn room() -> bool {
     }
     match crate::host::host().and_then(|h| h.video_memory()) {
         // What is kept for card copies of title buffers not made yet
-        // counts as used (`crate::shadow::card_room_kept`; 0 by default).
-        Some([budget, used, ..]) => used + crate::shadow::card_room_kept() < budget / 100 * room_percent(),
+        // (`crate::shadow::card_room_kept`) and for the render targets a
+        // world makes in its first frame ([`targets_room_kept`]) counts as
+        // used.
+        Some([budget, used, ..]) => {
+            used + crate::shadow::card_room_kept() + targets_room_kept() < budget / 100 * room_percent()
+        }
         None => filled < WITHOUT_BUDGET,
     }
+}
+
+/// The bytes of the card's memory the texture queue leaves free for
+/// render targets and other host copies the host itself writes that are
+/// not made yet: `VICTORY_CARD_ROOM_FOR_TARGETS_MB` (3,072 on native
+/// Windows; 0 under Wine unless set, so an 8.6 GiB DXGI budget is not
+/// starved at startup; 0: none) less what such copies hold now.
+#[cfg(windows)]
+pub(crate) fn targets_room_kept() -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let most = *MOST.get_or_init(|| {
+        std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or_else(
+                || if crate::watch::on_wine() { 0 } else { 3072 << 20 },
+                |mb| mb.min(8192) << 20,
+            )
+    });
+    // Every host texture's bytes less those of the copies the title fills.
+    let targets = HOST_TEXTURES[1].load(Relaxed).saturating_sub(KINDS[1].load(Relaxed));
+    most.saturating_sub(targets)
 }
 
 /// The share of the card's budget, in percent, up to which host copies of
@@ -2065,6 +2092,73 @@ pub(crate) fn placed_bytes(desc: &[u32; 14]) -> Option<u64> {
         return None;
     }
     footprint(&d).map(|f| f.size)
+}
+
+/// Whether streamed placed textures detile, upload and span only from their
+/// view's first mip on (`VICTORY_PARTIAL_MIPS=0` falls back to whole-texture
+/// staging and spans).
+pub(crate) fn partial_mips() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PARTIAL_MIPS").is_none_or(|v| v != "0"))
+}
+
+/// The bytes of title memory the mips from `first` on of a texture with the
+/// resource description `desc` take where the title placed it. A title that
+/// streams textures describes every mip of them and has memory for the ones
+/// it streamed in, which a view of it shows: the title puts the
+/// next texture right behind a 1024x1024 one of which 128x128 is there.
+#[cfg(windows)]
+pub(crate) fn placed_bytes_from(desc: &[u32; 14], first: u32) -> Option<u64> {
+    // SAFETY: 56 bytes in the description's layout.
+    let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+    if first == 0 || d.dimension == BUFFER {
+        return placed_bytes(desc);
+    }
+    let whole = placed_bytes(desc)?;
+    let Some(t) = texture_layout(&d).filter(|t| t.planes.len() == 1) else {
+        return Some(whole);
+    };
+    let bytes = t.planes[0].layout.bytes_from(first);
+    Some(bytes.next_multiple_of(t.alignment.max(1)).min(whole))
+}
+
+/// The first mip a placed texture's view shows: of views of one 2D texture
+/// (the others show whole textures).
+#[cfg(windows)]
+pub(crate) fn first_mip(view: &[u32]) -> u32 {
+    const TEXTURE_2D_VIEW: u32 = 4;
+    match *view {
+        [_, TEXTURE_2D_VIEW, _, _, first, ..] => first.min(15),
+        _ => 0,
+    }
+}
+
+#[cfg(all(test, windows))]
+mod partial_mip_tests {
+    use super::{first_mip, placed_bytes, placed_bytes_from};
+
+    #[test]
+    fn first_mip_reads_2d_views_and_clamps_to_15() {
+        assert_eq!(first_mip(&[71, 4, 0x1688, 0, 4, 5, 0, 0, 0, 0]), 4);
+        assert_eq!(first_mip(&[71, 5, 0x1688, 0, 4, 5, 0, 0, 0, 0]), 0);
+        assert_eq!(first_mip(&[71, 4, 0x1688, 0, 99, 5, 0, 0, 0, 0]), 15);
+        assert_eq!(first_mip(&[71, 4, 0]), 0);
+    }
+
+    #[test]
+    fn placed_bytes_from_shrinks_for_smaller_mips() {
+        let mut desc = [0u32; 14];
+        desc[0] = 3; // Texture2D
+        desc[4] = 1024;
+        desc[6] = 1024;
+        desc[7] = (9 << 16) | 1; // 9 mips, 1 slice
+        desc[8] = 71; // BC1_UNORM
+        desc[9] = 1; // sample count
+        let whole = placed_bytes(&desc).expect("placed bytes");
+        assert_eq!(placed_bytes_from(&desc, 0), Some(whole));
+        let partial = placed_bytes_from(&desc, 4).expect("partial bytes");
+        assert!(partial < whole, "partial={partial} whole={whole}");
+    }
 }
 
 /// The resource for a texture placed at `address` with the resource
