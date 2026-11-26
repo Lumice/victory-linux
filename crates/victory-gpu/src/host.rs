@@ -7314,7 +7314,7 @@ impl HostList {
                         add(C::CopyBytes, len as u64);
                         fill_check::runs(src, len);
                     }
-                    copy_mapped(dst as *mut u8, src as *const u8, len, false);
+                    copy_fill(dst as *mut u8, src as *const u8, len);
                     len
                 }
                 Step::Refresh(shadow, address, len) => {
@@ -7693,6 +7693,75 @@ impl Batch {
 fn wide_textures() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_TEXTURES").is_some_and(|v| v == "1"))
+}
+
+fn parse_fills_plain_mode(val: Option<&str>) -> u8 {
+    match val.map(str::trim) {
+        Some("1") => 1,
+        Some("alt") => 2,
+        _ => 0,
+    }
+}
+
+/// Whether a list's fills of under 256 bytes are copied in place
+/// (`VICTORY_FILLS_PLAIN=1`, with `VICTORY_COPY_PLAIN=1`; off by default:
+/// through the kernel's copy, as before). `alt`: twenty seconds with,
+/// twenty without, in turn, each change said in the log.
+///
+/// A fill copies constants the title recorded a draw with into upload
+/// memory of the list's own. `crate::plaincopy` leaves copies that short
+/// to the kernel because the layer's ASKINGS are that short and fail; the
+/// fills are there, and each was a system call
+/// (`crate::plaincopy::copy_short`). The same bytes, read at the same
+/// step; a source page that is gone goes to the kernel's copy as before.
+fn fills_plain() -> bool {
+    /// 0 off, 1 on, 2 in turn.
+    static MODE: OnceLock<u8> = OnceLock::new();
+    match *MODE.get_or_init(|| {
+        let mode = parse_fills_plain_mode(std::env::var("VICTORY_FILLS_PLAIN").ok().as_deref());
+        if mode == 1 {
+            tracing::info!(
+                "a list's fills of under {} bytes are copied in place when VICTORY_COPY_PLAIN=1 \
+                 (VICTORY_FILLS_PLAIN=1)",
+                crate::plaincopy::least()
+            );
+        }
+        mode
+    }) {
+        0 => false,
+        1 => true,
+        _ => {
+            static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+            let on = (EPOCH.get_or_init(std::time::Instant::now).elapsed().as_secs() / 20) % 2 == 1;
+            static LAST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+            if LAST.swap(u8::from(on), Ordering::Relaxed) != u8::from(on) {
+                tracing::info!(
+                    "a list's fills of under 256 bytes are copied in place from now (VICTORY_FILLS_PLAIN=alt): {}",
+                    if on { "ON" } else { "off, through the kernel's copy as usual" }
+                );
+            }
+            on
+        }
+    }
+}
+
+/// A fill's copy ([`Step::Fill`]): title memory at `src` into upload memory
+/// at `dst`. In place if it is short and [`fills_plain`] says so, else (and
+/// if a source page was not there) as every copy ([`copy_mapped`]).
+fn copy_fill(dst: *mut u8, src: *const u8, len: usize) {
+    #[cfg(feature = "diagnostics")]
+    let timing_only = crate::copystat::mode() != 0;
+    #[cfg(not(feature = "diagnostics"))]
+    let timing_only = false;
+    if len > 0
+        && len < crate::plaincopy::least()
+        && !timing_only
+        && fills_plain()
+        && crate::plaincopy::copy_short(dst, src, len)
+    {
+        return;
+    }
+    copy_mapped(dst, src, len, false);
 }
 
 /// Copies title memory at submission. The ranges were checked against their
@@ -9563,6 +9632,17 @@ mod writes {
         assert!(!super::parse_wine_writes(Some("true")));
         assert!(super::parse_wine_writes(Some("1")));
         assert!(super::parse_wine_writes(Some(" 1 ")));
+    }
+
+    #[test]
+    fn fills_plain_switch_is_opt_in() {
+        assert_eq!(super::parse_fills_plain_mode(None), 0);
+        assert_eq!(super::parse_fills_plain_mode(Some("")), 0);
+        assert_eq!(super::parse_fills_plain_mode(Some("0")), 0);
+        assert_eq!(super::parse_fills_plain_mode(Some("1")), 1);
+        assert_eq!(super::parse_fills_plain_mode(Some(" 1 ")), 1);
+        assert_eq!(super::parse_fills_plain_mode(Some("alt")), 2);
+        assert_eq!(super::parse_fills_plain_mode(Some(" alt ")), 2);
     }
 
     /// Title memory with a hole: the pages around it get the host's bytes
