@@ -452,14 +452,46 @@ fn library() -> Option<&'static Library> {
         .as_ref()
 }
 
+/// `CreatePipelineLibrary` that passes a null blob for an empty library, as
+/// the host requires. The safe wrapper hands over `[].as_ptr()`, which is a
+/// dangling `0x1`, and the host answers `E_INVALIDARG` for a zero length with
+/// a non-null blob — so no empty library could ever be made this way, and no
+/// pipeline was ever kept (`host-pipelines.bin` never written).
+/// From viyourmom/victory-8gb-linux-lowram `69cca8a`.
+unsafe fn create_library(
+    device: &ID3D12Device1,
+    bytes: &[u8],
+) -> windows::core::Result<ID3D12PipelineLibrary1> {
+    use windows::core::Type;
+    let blob = if bytes.is_empty() {
+        core::ptr::null()
+    } else {
+        bytes.as_ptr().cast()
+    };
+    let mut result = core::ptr::null_mut();
+    // SAFETY: the vtable is this device's own, the blob is read in full during
+    // the call, and `result` receives one interface of the IID asked for.
+    let called = unsafe {
+        (Interface::vtable(device).CreatePipelineLibrary)(
+            Interface::as_raw(device),
+            blob,
+            bytes.len(),
+            &<ID3D12PipelineLibrary1 as Interface>::IID,
+            &mut result,
+        )
+    };
+    called.ok()?;
+    // SAFETY: a successful call gives one owning reference.
+    unsafe { Type::from_abi(result) }
+}
+
 /// The library in `blob`, or an empty one if the host rejects the blob (an
 /// adapter or driver change, damage).
 fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
     let make = |bytes: &[u8]| -> windows::core::Result<ID3D12PipelineLibrary1> {
-        // SAFETY: the bytes outlive the library (kept beside it).
-        unsafe {
-            device.CreatePipelineLibrary::<ID3D12PipelineLibrary>(bytes)?.cast()
-        }
+        // SAFETY: the bytes outlive the library (kept beside it); the empty
+        // one passes none.
+        unsafe { create_library(device, bytes) }
     };
     if !blob.bytes().is_empty() {
         match make(blob.bytes()) {
@@ -487,7 +519,19 @@ fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
     // The rejected bytes are let go (a mapped file is unmapped) before the
     // empty library is made: nothing reads them any more.
     drop(blob);
-    let library = make(&[]).ok()?;
+    let library = match make(&[]) {
+        Ok(library) => library,
+        Err(e) => {
+            // Said here, not swallowed: without a library every pipeline is
+            // made again on every start.
+            tracing::warn!(
+                error = %e,
+                dir = ?DIR.get(),
+                "this device refuses an empty pipeline library: pipelines will be made again every run"
+            );
+            return None;
+        }
+    };
     Some(Library {
         library,
         _blob: Blob::None,
@@ -569,7 +613,33 @@ pub(crate) fn pipeline(
 pub(crate) fn save(now: bool) {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
-    let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
+    let Some(dir) = DIR.get() else { return };
+    let Some(library) = library() else {
+        // The host keeps no pipeline library here (vkd3d-proton has no
+        // CreatePipelineLibrary): the early list is still worth a run of
+        // its own, and starts the next run's pipelines during loading.
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if !now && last.is_some_and(|t| t.elapsed() < SAVE_EVERY) {
+            return;
+        }
+        if !USED_CHANGED.swap(false, Ordering::Relaxed) {
+            return;
+        }
+        *last = Some(std::time::Instant::now());
+        if let Err(e) = std::fs::create_dir_all(dir) {
+            tracing::warn!(error = %e, "early pipeline list not saved");
+            return;
+        }
+        // With what earlier runs listed: a run that asks for no title pipeline
+    // (`victory warm`) wrote an empty list over theirs, and the next world
+    // began with every pipeline still to be asked for (giga 4436f8f).
+    let used: Vec<String> = used().iter().flatten().cloned().collect();
+        match write_atomically(&dir.join(EARLY_FILE), used.join("\n").as_bytes()) {
+            Ok(()) => tracing::info!(early = used.len(), "early pipeline list saved"),
+            Err(e) => tracing::warn!(error = %e, "early pipeline list not saved"),
+        }
+        return;
+    };
     {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
         if !now && last.is_some_and(|t| t.elapsed() < SAVE_EVERY) {
@@ -610,7 +680,10 @@ pub(crate) fn save(now: bool) {
             size
         }
     };
-    let used: Vec<String> = USED.lock().unwrap_or_else(|e| e.into_inner()).iter().flatten().cloned().collect();
+    // With what earlier runs listed: a run that asks for no title pipeline
+    // (`victory warm`) wrote an empty list over theirs, and the next world
+    // began with every pipeline still to be asked for (giga 4436f8f).
+    let used: Vec<String> = used().iter().flatten().cloned().collect();
     let library_written = if bytes > 0 { replace_library(dir, &tmp) } else { Ok(()) };
     if bytes > 0 && library_written.is_ok() {
         // In place unless the system refused and the new one waits beside it.

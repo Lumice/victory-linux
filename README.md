@@ -17,7 +17,7 @@ mip dropping, and the async/copy switches — plus the fixes below.
 | Prologue / prison cell | renders: cell, window light, textures, HUD, subtitles, body |
 | Frame rate | ~2 fps (≈530 ms) at 1920×1080 on an RTX 3070, 3700X |
 | VRAM | 4.9 of 8 GB |
-| Open defect | the character's **head/face** is a hair/skin blob — body renders, face does not |
+| Open defect | fixed: the head renders and the hair draws with `VICTORY_CULL_NONE=1` (patch 8); the face texture under light is still to be checked |
 | Driver | no NVRM / device loss in a normal run |
 
 Measured frame (5,728 draws): preparing 229 ms (copies 64 ms/104 MB, textures
@@ -70,6 +70,8 @@ VICTORY_CLAMP_WAITS=0  VICTORY_JOIN_PARTS=1  VICTORY_BACK_OWN_VIEW=1
 VICTORY_GUARD_HOLES_FRAME=1  VICTORY_HEAP_WORKER=1  VICTORY_ALIAS_ONCE=1
 VICTORY_TEXTURE_NO_WAIT=1  VICTORY_COPY_PLAIN=1  VICTORY_SKIP_WC_COMPARE=1
 VICTORY_WIDE_TEXTURES=1  VICTORY_DISK_CORES=slow  VICTORY_XMEM_PERSISTENT_VIEW=1
+VICTORY_CULL_NONE=1       # the head/hair fix (patch 8); 0 brings the blank head back
+VKD3D_SHADER_CACHE_PATH=$HOME/.cache/victory-vkd3d  # vkd3d's cache, kept across boots
 ```
 
 plus the Linux runtime settings `VKD3D_CONFIG=descriptor_heap` and
@@ -103,6 +105,16 @@ See [`docs/PATCHES.md`](docs/PATCHES.md). In short:
 7. **Signature rows share one interpolation mode** — an integer element or
    `SV_IsFrontFace` makes its row `constant`; unread siblings take the used
    element's mode.
+8. **Draw both faces** — character head/hair meshes are wound opposite to the
+   world's and were culled away. `VICTORY_CULL_NONE=1` restores the head and
+   hair; `0` brings the blank head back. Face texture under light still to be
+   verified.
+9. **Host pipelines are kept** — `CreatePipelineLibrary` was given a dangling
+   pointer for an empty blob (`E_INVALIDARG`), so no library was ever made and
+   ~2,168 pipelines were remade each boot. With a null blob the library is
+   written, 2,190 early keys prewarm pipelines during loading, and
+   `VKD3D_SHADER_CACHE_PATH` keeps vkd3d's cache across runs
+   (viyourmom fork `69cca8a`).
 
 ## Findings
 
@@ -116,6 +128,8 @@ GPL-3.0-or-later, as upstream. Built on
 [VIctory](https://github.com/Marvisak/VIctory),
 [fxceless/victory-fork](https://github.com/fxceless/victory-fork),
 [soldsawn/victory-nvidia-8gb](https://github.com/soldsawn/victory-nvidia-8gb),
-[Neptune_VI](https://github.com/zm0kiemedia/Neptune_VI) and
-[victory-giga-fork](https://gitlab.com/byartesao/victory-giga-fork). No game
+[Neptune_VI](https://github.com/zm0kiemedia/Neptune_VI),
+[victory-giga-fork](https://gitlab.com/byartesao/victory-giga-fork) and
+[viyourmom/victory-8gb-linux-lowram](https://github.com/viyourmom/victory-8gb-linux-lowram)
+(the empty-pipeline-library fix and the libvkd3d setup fix). No game
 data, no binaries from the game.

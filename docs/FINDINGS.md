@@ -60,14 +60,35 @@ pool for 13–14 GB; the PC mirrors it).
 - A preflight that creates a Vulkan device is the only reliable "is the card
   usable" check; `nvidia-smi` alone can answer while device creation fails.
 
-## Open defect: head/face
+## Head/face: winding, not skinning (patch 8)
 
-With the Mandy save (straight into a character scene) the body, arms, hands and
-clothes render; the **head mesh is absent** — eyes and teeth (separate meshes)
-draw, so it is not alpha, hair or skin shading. The ~347 drops/frame are the
-ray-tracing builder, which is off. Applied so far: quad reads with helper lanes,
-helper-lane `v_readfirstlane`, mesh index mask, typed-buffer formats, row
-interpolation, `v_div_fixup`. Candidates left in `docs/PATCHES.md`.
+With the Mandy save the body, arms, hands and clothes rendered; every
+character's head and hair were absent, while eyes and teeth (separate meshes)
+drew. It is not alpha or skinning: with `VICTORY_CULL_NONE=1` the same save
+draws the head, the profile and the hair, so the character meshes are wound the
+opposite way to the world's. The scene still looks right with both faces drawn.
+
+Still open: the face **texture** under good light. Every view so far is
+backlit, so the head is a silhouette; the geometry is fixed, the shading is not
+yet verified.
+
+## Warm starts: the pipeline library was never created (patch 9)
+
+The safe `CreatePipelineLibrary` wrapper passes a dangling pointer for an empty
+blob; the device answers `E_INVALIDARG`, so no library was made,
+`host-pipelines.bin` was never written, and every start remade all ~2,168
+pipelines. With the vtable call fixed (viyourmom fork `69cca8a`) the log shows:
+
+```
+title pipelines to start early pipelines=2190
+host pipeline library saved bytes=248 early=2190 made=1
+host pipeline library saved bytes=116984 early=2303 made=612 loaded=39 started_early=1929
+```
+
+i.e. 1,929 pipelines start during loading, and `host-pipelines.bin` grows as
+they are made. `run-linux.sh` also sets `VKD3D_SHADER_CACHE_PATH` so
+vkd3d-proton's shader/pipeline cache persists across boots. The second-boot
+load count is the measurement still to take.
 
 ## Copy-back and pipeline waits (same evening)
 

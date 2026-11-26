@@ -63,6 +63,13 @@ export VICTORY_SKIP_WC_COMPARE=${VICTORY_SKIP_WC_COMPARE:-1}
 export VICTORY_WIDE_TEXTURES=${VICTORY_WIDE_TEXTURES:-1}
 export VICTORY_DISK_CORES=${VICTORY_DISK_CORES:-slow}
 export VICTORY_XMEM_PERSISTENT_VIEW=${VICTORY_XMEM_PERSISTENT_VIEW:-1}
+# Character head/hair are wound opposite to the world's meshes; drawing both
+# faces restores them (see docs/PATCHES.md, patch 9). `0` culls as the title
+# asks, and the head disappears again.
+export VICTORY_CULL_NONE=${VICTORY_CULL_NONE:-1}
+# vkd3d-proton keeps its shader/pipeline cache across runs here; the first
+# boot fills it, later boots reuse it.
+export VKD3D_SHADER_CACHE_PATH=${VKD3D_SHADER_CACHE_PATH:-$HOME/.cache/victory-vkd3d}
 
 # Quality of life: advance the boot screens. Set VICTORY_KEYS= to disable.
 export VICTORY_KEYS=${VICTORY_KEYS-12:Enter,16:Enter,20:A,25:Enter,30:A,35:Enter,40:A,50:Enter}

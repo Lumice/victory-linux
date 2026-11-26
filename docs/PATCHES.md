@@ -101,9 +101,47 @@ interpolation mode. One integer or `SV_IsFrontFace` element forces the row to
 `constant`; otherwise a used element's mode wins over unread siblings in the
 same row. Without this, a row mixing modes is rejected or misread.
 
-## Not yet applied (known candidates for the open head/face defect)
+## 8. Draw both faces: the missing head and hair
+
+**Files:** `crates/victory-gpu/src/pipeline/host.rs`, `scripts/run-linux.sh`
+
+The body, arms, hands, eyes and teeth drew; every character's head and hair
+were absent. With `VICTORY_CULL_NONE=1` the head, profile and hair render on the
+same save and scene, so the character meshes are wound the opposite way to the
+world's. Drawing both faces restores them; the scene (walls, railing, plants,
+HUD) was checked and looks right. Backfaces cost fill time; on this card the
+GPU is not the limit. `VICTORY_CULL_NONE=0` restores the title's culling and the
+head disappears again.
+
+Not yet proven: the face **texture** under good light. Every view so far is
+backlit, so the head is a silhouette; the geometry is fixed, the shading is
+still to be checked.
+
+## 9. Host pipelines are kept across runs (the empty-library blob)
+
+**Files:** `crates/victory-gpu/src/pipeline/library.rs`, `scripts/run-linux.sh`,
+`scripts/setup-linux.sh`
+
+The safe `CreatePipelineLibrary` wrapper passes `[].as_ptr()` — a dangling
+`0x1` — for an empty blob; the device answers `E_INVALIDARG` for a non-null
+blob of length 0, so the empty library was never made, `host-pipelines.bin` was
+never written, and every start remade all ~2,168 pipelines. The vtable is now
+called directly with a real null blob (from
+`viyourmom/victory-8gb-linux-lowram` `69cca8a`).
+
+With it, `host-pipelines.bin` is written, the early list is 2,190 keys, and
+1,926 pipelines start during loading instead of on first draw. `run-linux.sh`
+also points `VKD3D_SHADER_CACHE_PATH` at a persistent cache, so vkd3d-proton's
+shader/pipeline cache survives a boot. `setup-linux.sh` copies vkd3d-proton's
+`libvkd3d-*` DLLs beside `d3d12.dll` for a fresh prefix.
+
+## Not yet applied (known candidates)
 
 - `da1f7e9` (fxceless): textures picked by index looked at again after upload —
   soldsawn already carries this feature (`233a65f`).
 - victory-giga: blend-shape skinning and hair programs (named in its README,
   no single commit identified).
+- `viyourmom/victory-8gb-linux-lowram` `69cca8a`: DXC retry for the root signature and the depth plane
+  (we ported the card-compare fallback already), RAM-pressure idle thresholds,
+  and an abort-to-log handler. The depth-plane retry is worth trying if depth
+  or shadow passes still go missing under Wine.
