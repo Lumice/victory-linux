@@ -50,6 +50,10 @@ pub(crate) struct Staging {
     /// The staging buffer's bytes (counted in `STAGED` while it lives).
     bytes: u64,
     memory: *const u8,
+    /// Whether the guard may stand for a hash of this texture (`fxceless` #489):
+    /// false for linear video picture planes that a CPU decoder updates through
+    /// another view of the same pages (`VICTORY_VIDEO_PLANES=1`).
+    guard_view: bool,
     last: Mutex<Last>,
     /// Whether the staging buffer was detiled since a submitted list last
     /// uploaded it, and whether one has uploaded it at all: a list records
@@ -787,29 +791,88 @@ pub(crate) fn upload(list: &HostList, resource: This, texture: &ID3D12Resource) 
             }
         }
     }
+    // The video decoder cycles CPU-written linear plane buffers. Keep a
+    // dedicated per-list upload buffer through the list's GPU fence/reset so
+    // concurrent frames never overwrite each other or stall on staging hashes.
+    if movie_plane_on() && staging.movie_plane() {
+        let (at, len) = staging.memory();
+        let footprint = staging.footprints[0].Footprint;
+        let pitch = footprint.RowPitch as usize;
+        let bytes = pitch * staging.rows[0] as usize;
+        let plane = staging.clone();
+        if let Some(source) = list.plane_upload(bytes as u64, (at, len), move |dst| {
+            fill_plane(&plane.layout, at, len, dst, bytes, pitch);
+        }) {
+            record_upload(list, resource, texture, &staging, &source);
+            staging.uploaded.store(true, Relaxed);
+            return;
+        }
+        once!("no upload buffer for a CPU-written movie plane");
+    }
     // The host texture has the staging buffer's contents: only the check
     // at submission is left, and what it finds changed the next list that
     // samples the texture uploads (a frame late where every list of the
     // frame was recorded before that check).
-    if staging.uploaded.load(Relaxed) && !staging.dirty.load(Relaxed) {
+    if staging.guard_view && staging.uploaded.load(Relaxed) && !staging.dirty.load(Relaxed) {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexSkipped, 1);
         list.defer_texture(staging);
         return;
     }
+    record_upload(list, resource, texture, &staging, &staging.buffer);
+    // When the list is submitted, its copy takes what the staging buffer
+    // holds by then: noted before the check below, which sets `dirty`
+    // again if it detiles (the next list then uploads once more).
+    {
+        let staging = staging.clone();
+        list.defer_host(move || {
+            staging.uploaded.store(true, Relaxed);
+            staging.dirty.store(false, Relaxed);
+        });
+    }
+    // Levels on demand (`crate::tiles`): after the check below, in the
+    // order of this list's steps, and before the list is executed, the
+    // levels the staging buffer holds as the title's are given the card's
+    // memory if they have none. The list copies every level, so each one
+    // given here is written whole by it (the rest are copies into no
+    // memory, which the card drops).
+    let on_demand = if staging.on_demand { crate::resource::host_tiled(resource) } else { None };
+    let Some(on_demand) = on_demand else {
+        // Once per submission however many of its lists sample the texture.
+        list.defer_texture(staging);
+        return;
+    };
+    list.defer_texture(staging.clone());
+    list.defer_host(move || {
+        let waiting = on_demand.uploaded(staging.detiled.load(Relaxed), staging.memory as u64);
+        staging.waiting.store(if waiting { crate::host::moment().max(1) } else { 0 }, Relaxed);
+        // A texture picked by index has no staging buffer after this
+        // upload: its slots are made due again by the texture pass.
+        if waiting {
+            crate::descriptor::host::levels_waiting(staging.memory as u64);
+        }
+    });
+}
+
+fn record_upload(
+    list: &HostList,
+    resource: This,
+    texture: &ID3D12Resource,
+    staging: &Staging,
+    source: &ID3D12Resource,
+) {
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::TexUploads, 1);
     crate::framelog::add(crate::framelog::T::Uploads, 1);
     const COPY_DEST: u32 = 0x400;
     crate::list::ensure_state(list, resource, COPY_DEST);
-    // The staging buffer lives as long as `staging`, which the deferred
-    // refresh below holds until the list is reset.
+    // The staging or plane upload buffer lives until the list is reset.
     for (i, footprint) in staging.footprints.iter().enumerate() {
         #[cfg(feature = "diagnostics")]
         {
             let f = footprint.Footprint;
             // SAFETY: live resources.
-            let (gpu, d) = unsafe { (staging.buffer.GetGPUVirtualAddress(), texture.GetDesc()) };
+            let (gpu, d) = unsafe { (source.GetGPUVirtualAddress(), texture.GetDesc()) };
             let len = u64::from(f.RowPitch) * u64::from(staging.rows[i]) * u64::from(f.Depth);
             list.note_read(
                 || {
@@ -842,7 +905,7 @@ pub(crate) fn upload(list: &HostList, resource: This, texture: &ID3D12Resource) 
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: as above.
-            pResource: unsafe { std::mem::transmute_copy(&staging.buffer) },
+            pResource: unsafe { std::mem::transmute_copy(source) },
             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
                 PlacedFootprint: *footprint,
@@ -851,36 +914,51 @@ pub(crate) fn upload(list: &HostList, resource: This, texture: &ID3D12Resource) 
         // SAFETY: an open list; both locations name live resources.
         unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
-    // When the list is submitted, its copy takes what the staging buffer
-    // holds by then: noted before the check below, which sets `dirty`
-    // again if it detiles (the next list then uploads once more).
-    {
-        let staging = staging.clone();
-        list.defer_host(move || {
-            staging.uploaded.store(true, Relaxed);
-            staging.dirty.store(false, Relaxed);
-        });
-    }
-    // Levels on demand (`crate::tiles`): after the check below, in the
-    // order of this list's steps, and before the list is executed, the
-    // levels the staging buffer holds as the title's are given the card's
-    // memory if they have none. The list copies every level, so each one
-    // given here is written whole by it (the rest are copies into no
-    // memory, which the card drops).
-    let on_demand = if staging.on_demand { crate::resource::host_tiled(resource) } else { None };
-    let Some(on_demand) = on_demand else {
-        // Once per submission however many of its lists sample the texture.
-        list.defer_texture(staging);
-        return;
+}
+
+/// Whether per-list linear movie plane uploads are enabled (`VICTORY_MOVIE_PLANE=1`;
+/// off by default).
+pub(crate) fn movie_plane_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MOVIE_PLANE").is_some_and(|v| v == "1"))
+}
+
+/// Whether linear single-mip 2D `R8_UNORM`/`R8G8_UNORM` video planes bypass
+/// view-guarding and staging-skip caching (`VICTORY_VIDEO_PLANES=1`; off by default).
+fn video_planes_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_VIDEO_PLANES").is_some_and(|v| v == "1"))
+}
+
+fn fill_plane(
+    layout: &victory_formats::texture::Layout,
+    at: usize,
+    len: usize,
+    dst: usize,
+    bytes: usize,
+    pitch: usize,
+) {
+    let _pin = if no_wait() {
+        crate::watch::title_memory_reading_now()
+    } else {
+        Some(crate::watch::title_memory_reading())
     };
-    list.defer_texture(staging.clone());
-    list.defer_host(move || {
-        let waiting = on_demand.uploaded(staging.detiled.load(Relaxed), staging.memory as u64);
-        staging.waiting.store(if waiting { crate::host::moment().max(1) } else { 0 }, Relaxed);
-        // A texture picked by index has no staging buffer after this
-        // upload: its slots are made due again by the texture pass.
-        if waiting {
-            crate::descriptor::host::levels_waiting(staging.memory as u64);
+    // SAFETY: the list owns this full upload allocation until its GPU work completes.
+    let out = unsafe { std::slice::from_raw_parts_mut(dst as *mut u8, bytes) };
+    let mip = &layout.mips[0];
+    if mip.offset == 0
+        && mip.pitch as usize * layout.desc.element_bytes as usize == pitch
+        && bytes <= len
+        && crate::host::read_into(at as *const _, out)
+    {
+        return;
+    }
+    out.fill(0);
+    with_read(len, |read| {
+        crate::host::copy_mapped(read.as_mut_ptr(), at as *const u8, len, false);
+        if let Err(error) = layout.detile(read, 0, 0, out, pitch, bytes) {
+            out.fill(0);
+            once!("could not copy the linear plane into the list's upload buffer: {error:?}");
         }
     });
 }
@@ -1067,6 +1145,24 @@ impl Staging {
         (self.memory as usize, self.layout.size as usize)
     }
 
+    fn movie_plane(&self) -> bool {
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM};
+        let desc = &self.layout.desc;
+        !self.on_demand
+            && self.first_mip == 0
+            && desc.dimension == victory_formats::texture::Dimension::Tex2d
+            && desc.swizzle.0 == 0
+            && desc.depth == 1
+            && desc.mips == 1
+            && desc.samples == 1
+            && self.footprints.len() == 1
+            && self.footprints[0].Offset == 0
+            && matches!(
+                self.footprints[0].Footprint.Format,
+                DXGI_FORMAT_R8_UNORM | DXGI_FORMAT_R8G8_UNORM
+            )
+    }
+
     /// Detiles the texture memory into the staging buffer if it changed
     /// since the last time (and is mapped at all).
     pub(crate) fn refresh(&self) {
@@ -1119,7 +1215,8 @@ impl Staging {
         // texture's address, so the textures take turns.
         // `VICTORY_TEXTURE_GUARD=0` hashes at every check, as before.
         static GUARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
+        if self.guard_view
+            && *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
             && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, true))
         {
             const HASH_EVERY: u64 = 8;
@@ -1229,7 +1326,8 @@ impl Staging {
             // Detiled before: the submission's check is cheap.
             return true;
         }
-        let asked = crate::watch::writes(start, start + size, false).or_else(|| crate::watch::writes(start, start + size, true));
+        let asked = crate::watch::writes(start, start + size, false)
+            .or_else(|| self.guard_view.then(|| crate::watch::writes(start, start + size, true)).flatten());
         let Some((now, _)) = asked else {
             return false;
         };
@@ -1369,6 +1467,20 @@ pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
         }
     });
     let hash = hasher.finalize();
+    let mut first = [0u8; 8];
+    first.copy_from_slice(&hash.as_bytes()[..8]);
+    u64::from_le_bytes(first) | 1
+}
+
+/// Full-content fingerprint (capped at 16 MiB) for placed linear movie planes
+/// so interior frame updates beyond the sparse 48 KiB sample windows are detected.
+pub(crate) fn fingerprint_plane(at: u64, len: u64) -> u64 {
+    let bytes = (len as usize).min(16 << 20);
+    let hash = with_read(bytes, |read| {
+        read.fill(0);
+        crate::host::copy_mapped(read.as_mut_ptr(), at as usize as *const u8, bytes, false);
+        blake3::hash(read)
+    });
     let mut first = [0u8; 8];
     first.copy_from_slice(&hash.as_bytes()[..8]);
     u64::from_le_bytes(first) | 1
@@ -1610,6 +1722,32 @@ fn staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<Staging>> {
     let host = host()?;
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
+    let video_planes = video_planes_on();
+    let video_plane_format = matches!(
+        d.Format,
+        windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8_UNORM
+            | windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8_UNORM
+    );
+    let guard_view = !(video_planes
+        && d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && video_plane_format
+        && d.MipLevels == 1
+        && d.DepthOrArraySize == 1
+        && layout.desc.swizzle == victory_formats::texture::Swizzle::LINEAR);
+    if (video_planes || movie_plane_on()) && video_plane_format && d.MipLevels == 1 {
+        static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 24 {
+            tracing::info!(
+                width = d.Width,
+                height = d.Height,
+                format = d.Format.0,
+                layers = d.DepthOrArraySize,
+                swizzle = ?layout.desc.swizzle,
+                video_plane = !guard_view,
+                "a one-level R8/R8G8 texture staged"
+            );
+        }
+    }
     let count = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
         u32::from(d.MipLevels)
     } else {
@@ -1656,6 +1794,7 @@ fn staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<Staging>> {
         title_bytes,
         bytes: total,
         memory,
+        guard_view,
         last: Mutex::default(),
         dirty: std::sync::atomic::AtomicBool::new(true),
         uploaded: std::sync::atomic::AtomicBool::new(false),
@@ -1957,5 +2096,65 @@ mod title_memory_tests {
                 assert_ne!(VirtualFree(base.cast(), 0, MEM_RELEASE), 0);
             }
         }
+    }
+
+    #[test]
+    fn fill_plane_reads_committed_linear_bytes_without_faulting_on_unmapped() {
+        use victory_formats::texture::{Desc, Dimension, Layout, Swizzle};
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc,
+            VirtualFree,
+        };
+        let desc = Desc {
+            dimension: Dimension::Tex2d,
+            width: 64,
+            height: 2,
+            depth: 1,
+            mips: 1,
+            element_bytes: 1,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::LINEAR,
+        };
+        let mut layout = Layout::new(&desc).expect("linear R8 layout");
+        layout.mips[0].pitch = 256;
+        let pitch = 256usize;
+        let bytes = pitch * 2;
+        let len = layout.size as usize;
+
+        // SAFETY: private 1-page reservation + committed RW pages for output.
+        unsafe {
+            let src = VirtualAlloc(std::ptr::null(), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+                .cast::<u8>();
+            assert!(!src.is_null());
+            std::slice::from_raw_parts_mut(src, bytes.min(4096)).fill(0x5A);
+            let mut dst = vec![0u8; bytes];
+            super::fill_plane(&layout, src as usize, len, dst.as_mut_ptr() as usize, bytes, pitch);
+            assert!(dst.iter().all(|&b| b == 0x5A));
+            assert_ne!(VirtualFree(src.cast(), 0, MEM_RELEASE), 0);
+
+            let unmapped = VirtualAlloc(std::ptr::null(), 4096, MEM_RESERVE, PAGE_NOACCESS).cast::<u8>();
+            assert!(!unmapped.is_null());
+            let mut dst2 = vec![0xFFu8; bytes];
+            super::fill_plane(&layout, unmapped as usize, 4096.min(len), dst2.as_mut_ptr() as usize, bytes, pitch);
+            assert!(dst2.iter().all(|&b| b == 0));
+            assert_ne!(VirtualFree(unmapped.cast(), 0, MEM_RELEASE), 0);
+        }
+    }
+
+    #[test]
+    fn fingerprint_plane_detects_interior_changes_missed_by_sparse_fingerprint() {
+        let mut buf = vec![0x11u8; 192 << 10];
+        let p = buf.as_ptr() as u64;
+        let len = buf.len() as u64;
+        let sparse0 = super::fingerprint(p, len);
+        let full0 = super::fingerprint_plane(p, len);
+        // Offset 80 KiB sits outside the 16 KiB start [0..16K], middle [96K..112K],
+        // and end [176K..192K] sample windows.
+        buf[80 << 10] ^= 0xFF;
+        let sparse1 = super::fingerprint(p, len);
+        let full1 = super::fingerprint_plane(p, len);
+        assert_eq!(sparse0, sparse1);
+        assert_ne!(full0, full1);
     }
 }

@@ -2020,14 +2020,32 @@ impl State {
             // first look for the rest of the run. The look reads 48 KiB;
             // only a changed texture is uploaded again.
             // `VICTORY_HEAP_RECHECK=0`: uploaded once, as before.
+            let is_movie_plane = crate::texture::movie_plane_on()
+                && matches!(
+                    &record,
+                    Some((View::Placed(false, resource, _), _))
+                        if crate::resource::placed_movie_plane(resource)
+                );
+            let current_print = |at, len| {
+                if is_movie_plane {
+                    crate::texture::fingerprint_plane(at, len)
+                } else {
+                    crate::texture::fingerprint(at, len)
+                }
+            };
+            let again_in = if is_movie_plane { 1 } else { RECHECK_FRAMES[0] };
             if let Some((at, len, print, looks, uploaded)) = host.texture_slot_checked(index) {
-                if crate::texture::fingerprint(at, len) == print {
+                if current_print(at, len) == print {
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
-                    match RECHECK_FRAMES.get(usize::from(looks) + 1) {
-                        Some(wait) => {
-                            host.texture_slot_recheck(index, write, frame + wait, (at, len), print, looks + 1, uploaded)
+                    if is_movie_plane {
+                        host.texture_slot_recheck(index, write, frame + 1, (at, len), print, 0, uploaded);
+                    } else {
+                        match RECHECK_FRAMES.get(usize::from(looks) + 1) {
+                            Some(wait) => {
+                                host.texture_slot_recheck(index, write, frame + wait, (at, len), print, looks + 1, uploaded)
+                            }
+                            None => host.texture_slot_done(index, write, None),
                         }
-                        None => host.texture_slot_done(index, write, None),
                     }
                     continue;
                 }
@@ -2186,7 +2204,16 @@ impl State {
                 // next draw that reads the texture through a table stage,
                 // detile and upload all of it once more.
                 HEAP_TEXTURES_TABLED.fetch_add(1, Ordering::Relaxed);
-                host.texture_slot_done(index, write, again);
+                if is_movie_plane
+                    && again.is_none()
+                    && heap_recheck()
+                    && let Some((at, len)) = crate::texture::staged_memory(resource)
+                {
+                    let print = current_print(at, len);
+                    host.texture_slot_recheck(index, write, frame + 1, (at, len), print, 0, frame);
+                } else {
+                    host.texture_slot_done(index, write, again);
+                }
                 continue;
             }
             // Uploaded: the list holds the staging buffer until it has run;
@@ -2214,8 +2241,8 @@ impl State {
             match memory {
                 // Whole and uploaded: looked at again (see above).
                 Some((at, len)) => {
-                    let print = crate::texture::fingerprint(at, len);
-                    host.texture_slot_recheck(index, write, frame + RECHECK_FRAMES[0], (at, len), print, 0, frame);
+                    let print = current_print(at, len);
+                    host.texture_slot_recheck(index, write, frame + again_in, (at, len), print, 0, frame);
                 }
                 None => host.texture_slot_done(index, write, again),
             }
