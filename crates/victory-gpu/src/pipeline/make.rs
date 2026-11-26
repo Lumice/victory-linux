@@ -29,6 +29,8 @@ pub(crate) struct Pending {
     pub(crate) graphics: Option<Box<GraphicsState>>,
     queue_state: AtomicU8,
     made: OnceLock<Option<HostPipeline>>,
+    /// When a worker claimed it ([`crate::host::now_us`]); 0 until then.
+    claimed_us: AtomicU64,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
     key: String,
@@ -54,6 +56,7 @@ impl Pending {
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
             made: OnceLock::new(),
+            claimed_us: AtomicU64::new(0),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
         }
@@ -65,6 +68,16 @@ impl Pending {
         let (lock, done) = &DONE;
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
         done.notify_all();
+    }
+
+    /// Claimed longer ago than any compile takes: the worker that took it
+    /// is gone. Above two minutes: prewarming 2,500 pipelines keeps eight
+    /// workers busy for minutes, and one of them may sit claimed that long
+    /// under load (the slowest compile seen is 3.4 s).
+    fn abandoned(&self) -> bool {
+        const MOST_US: u64 = 120_000_000;
+        let claimed = self.claimed_us.load(Ordering::Relaxed);
+        claimed != 0 && crate::host::now_us().saturating_sub(claimed) > MOST_US
     }
 }
 
@@ -125,6 +138,17 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.made.get().is_none() {
         start(p, REQUESTED);
         wait(p, crate::frame::current());
+    }
+    // A claim no compile outlives: its worker ended (11/26: four of eight
+    // did; their four computes made every frame wait its whole budget --
+    // 428 of 527 ms). It goes back in the queue for a worker that is alive,
+    // so the frame stops waiting on the claim while the pipeline is still
+    // made once.
+    if p.made.get().is_none() && p.abandoned() {
+        p.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+        p.claimed_us.store(0, Ordering::Relaxed);
+        tracing::warn!(key = %p.key, "a pipeline claimed by a worker that never answered is queued again");
+        start(p, REQUESTED);
     }
     p.made.get()?.as_ref()
 }
@@ -194,6 +218,26 @@ fn wait(p: &Pending, frame: u64) {
     }
     drop(held);
     let waited = started.elapsed().min(left);
+    if p.made.get().is_none() {
+        // A pipeline the frame's budget ran out on: name it once, so a
+        // permanent "being made" can be told from a slow compile.
+        static NAMED: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+        let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
+        let named = named.get_or_insert_with(Default::default);
+        if named.len() < 64 && named.insert(p as *const Pending as usize) {
+            let stages: Vec<String> = p
+                .shaders
+                .iter()
+                .map(|s| format!("{} {}", s.stage, s.hash))
+                .collect();
+            tracing::warn!(
+                ?stages,
+                graphics = p.graphics.is_some(),
+                waited = format_args!("{waited:?}"),
+                "a pipeline the frame's budget ran out on is still being made"
+            );
+        }
+    }
     {
         let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
         // A frame that began meanwhile has its own budget.
@@ -254,6 +298,7 @@ impl Queue {
                 .find(|p| p.queue_state.load(Ordering::Relaxed) == EARLY)
         })?;
         p.queue_state.store(MAKING, Ordering::Relaxed);
+        p.claimed_us.store(crate::host::now_us(), Ordering::Relaxed);
         Some(p)
     }
 }
@@ -298,6 +343,7 @@ fn workers() -> bool {
     *RUNNING.get_or_init(|| {
         let mut running = false;
         let workers = std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(2, 8));
+        tracing::info!(workers, "host pipeline workers");
         for i in 0..workers {
             let spawned = std::thread::Builder::new()
                 .name(format!("victory-pipelines-{i}"))
@@ -309,11 +355,40 @@ fn workers() -> bool {
                         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                     }
                     loop {
-                        next().make();
-                        if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
-                            drained();
-                        } else {
-                            super::library::save(false);
+                        // A panic anywhere in an iteration used to end the
+                        // worker for good: its pipeline stayed "being made"
+                        // and every frame after waited its whole budget on it
+                        // (11/26: four workers gone, four computes, 437 of
+                        // 583 ms a frame waited). The pipeline is answered
+                        // "none" instead, so draws drop as for a refusal.
+                        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            let job = next();
+                            let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.make()));
+                            if let Err(e) = &made {
+                                let why = e
+                                    .downcast_ref::<&str>()
+                                    .map(|s| (*s).to_owned())
+                                    .or_else(|| e.downcast_ref::<String>().cloned())
+                                    .unwrap_or_default();
+                                tracing::error!(why, key = %job.key, "a pipeline worker panicked; the pipeline is answered none");
+                                let _ = job.made.set(None);
+                                let (lock, done) = &DONE;
+                                let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+                                done.notify_all();
+                            }
+                            if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
+                                drained();
+                            } else {
+                                super::library::save(false);
+                            }
+                        }));
+                        if let Err(e) = outcome {
+                            let why = e
+                                .downcast_ref::<&str>()
+                                .map(|s| (*s).to_owned())
+                                .or_else(|| e.downcast_ref::<String>().cloned())
+                                .unwrap_or_default();
+                            tracing::error!(why, "a pipeline worker survived a panicking iteration");
                         }
                     }
                 });
