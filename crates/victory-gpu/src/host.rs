@@ -2803,6 +2803,8 @@ enum Step {
     Run(Box<dyn Fn() + Send>),
     /// Work that writes host memory only.
     Host(Box<dyn Fn() + Send>),
+    /// Work that runs on host state alongside its [`HostList`] before prelude generation.
+    HostWithList(Box<dyn Fn(&HostList) + Send>),
     /// Shaders write a range (address, bytes) of a buffer's host copy.
     GpuWrite(std::sync::Arc<crate::shadow::Shadow>, usize, usize),
     /// Brings a texture's staging buffer up to date: once per submission,
@@ -3539,7 +3541,7 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                     }
                 }
                 Step::Run(_) => return Some(WHY_RUN),
-                Step::Refresh(..) | Step::GpuWrite(..) | Step::Host(_) => {}
+                Step::Refresh(..) | Step::GpuWrite(..) | Step::Host(_) | Step::HostWithList(_) => {}
             }
         }
     }
@@ -8046,6 +8048,27 @@ impl HostList {
         self.deferred().copies.push(Step::Host(Box::new(work)));
     }
 
+    /// As [`HostList::defer_host`], passing the owning [`HostList`] at
+    /// submission time (before `prelude()` builds).
+    pub(crate) fn defer_with_list(&self, work: impl Fn(&HostList) + Send + 'static) {
+        self.deferred().copies.push(Step::HostWithList(Box::new(work)));
+    }
+
+    /// Ensures `self.prelude()` transitions `resource`'s host copy into
+    /// `wanted` when a submission-time descriptor repair activates a texture on
+    /// an already-closed list.
+    pub(crate) fn ensure_prelude_state(&self, resource: crate::object::This, wanted: u32) {
+        let Some(copy) = crate::resource::host_copy(resource) else {
+            return;
+        };
+        let wanted = legal_state(&copy.texture, wanted);
+        self.states
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(std::sync::Arc::as_ptr(&copy) as usize)
+            .or_insert((wanted, wanted, copy));
+    }
+
     /// Brings a texture's staging buffer up to date when the list is
     /// submitted, keeping both it and `held` alive until the list is reset.
     pub(crate) fn defer_texture(
@@ -8125,6 +8148,15 @@ impl HostList {
                     if matches!(step, Step::Run(_)) {
                         crate::watch::ask_once_end();
                     }
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        add(C::Runs, 1);
+                        add(C::RunUs, started.elapsed().as_micros() as u64);
+                    }
+                    continue;
+                }
+                Step::HostWithList(work) => {
+                    work(self);
                     #[cfg(feature = "diagnostics")]
                     {
                         add(C::Runs, 1);

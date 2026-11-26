@@ -1164,6 +1164,9 @@ struct Hosted {
     /// True while a worker thread (`heap_worker`) created the host copy and
     /// its upload list has not yet been ordered onto the submission queue.
     ahead_pending: std::sync::atomic::AtomicBool,
+    /// Number of recorded lists holding a deferred dynamic-slot repair guard
+    /// for this texture so [`let_go_idle`] keeps its host copy alive.
+    pending_repairs: std::sync::atomic::AtomicU32,
 }
 
 /// Counts for the memory line: host copies of textures the title fills
@@ -1216,6 +1219,45 @@ impl Drop for Held {
     }
 }
 
+#[cfg(windows)]
+static AHEAD_PENDING_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(windows)]
+static AHEAD_PENDING: std::sync::Mutex<std::collections::BTreeSet<usize>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Marks `this` as having a worker-created texture or host copy whose upload
+/// list has not yet been ordered onto the submission queue.
+#[cfg(windows)]
+fn set_ahead_pending(this: This) {
+    if this.is_null() {
+        return;
+    }
+    resource(this)
+        .host
+        .ahead_pending
+        .store(true, std::sync::atomic::Ordering::Release);
+    if AHEAD_PENDING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(this as usize)
+    {
+        AHEAD_PENDING_COUNT.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+#[cfg(windows)]
+fn clear_ahead_pending_addr(addr: usize) {
+    if AHEAD_PENDING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&addr)
+    {
+        AHEAD_PENDING_COUNT.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
 /// Clears the worker-publication hold on `this` once its upload list is ordered
 /// into a submission.
 #[cfg(windows)]
@@ -1225,21 +1267,49 @@ pub(crate) fn clear_ahead_pending(this: This) {
             .host
             .ahead_pending
             .store(false, std::sync::atomic::Ordering::Release);
+        clear_ahead_pending_addr(this as usize);
     }
 }
 
-/// Whether `this` is a texture whose host copy was created by `heap_worker`
-/// and whose upload list has not yet been ordered onto the submission queue
-/// (always `false` inside the worker itself).
+/// Whether `this` is a texture whose host copy or placed wrapper was created by
+/// `heap_worker` and whose upload list has not yet been ordered onto the
+/// submission queue (always `false` inside the worker itself). Safe to call on
+/// stale addresses without dereferencing.
 #[cfg(windows)]
 pub(crate) fn is_ahead_pending(this: This) -> bool {
-    if this.is_null() {
-        return false;
-    }
-    let r = resource(this);
-    r.desc.dimension != BUFFER
+    !this.is_null()
         && !crate::heap_worker::in_worker()
-        && r.host.ahead_pending.load(std::sync::atomic::Ordering::Acquire)
+        && AHEAD_PENDING_COUNT.load(std::sync::atomic::Ordering::Acquire) != 0
+        && AHEAD_PENDING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&(this as usize))
+}
+
+/// Keeps a title texture and its host copy protected from [`let_go_idle`]
+/// while a recorded command list awaits deferred dynamic-slot repair.
+#[cfg(windows)]
+pub(crate) struct RepairHold(Held);
+
+#[cfg(windows)]
+impl Drop for RepairHold {
+    fn drop(&mut self) {
+        resource(self.0.ptr())
+            .host
+            .pending_repairs
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// Acquires a [`RepairHold`] on `this` if it is a live title texture.
+#[cfg(windows)]
+pub(crate) fn hold_for_repair(this: This) -> Option<RepairHold> {
+    let held = hold(this)?;
+    resource(held.ptr())
+        .host
+        .pending_repairs
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    Some(RepairHold(held))
 }
 
 /// Holds title texture `this` alive, for work on a thread the title knows
@@ -1353,6 +1423,9 @@ pub(crate) fn host_waits(this: This) -> bool {
     if this.is_null() || !lazy() {
         return false;
     }
+    let Some(_held) = hold(this) else {
+        return false;
+    };
     let r = resource(this);
     if r.desc.dimension == BUFFER
         || r.host.refused.load(std::sync::atomic::Ordering::Relaxed)
@@ -1360,24 +1433,34 @@ pub(crate) fn host_waits(this: This) -> bool {
         return false;
     }
     r.host.made.lock().unwrap_or_else(|e| e.into_inner()).is_none()
-        || (!crate::heap_worker::in_worker()
-            && r.host.ahead_pending.load(std::sync::atomic::Ordering::Acquire))
+        || is_ahead_pending(this)
+}
+
+#[cfg(windows)]
+fn hosted(this: This, make: bool) -> Option<Made> {
+    hosted_inner(this, make, false).ok()
 }
 
 /// The host side of title texture `this`: made now if it is not there and
-/// `make` says so. `None` for buffers and for textures the host refuses.
+/// `make` says so. `Err(true)` if `for_view` is set for a non-worker caller
+/// while the worker's upload list is not yet ordered onto the submission queue;
+/// `Err(false)` for buffers and for textures the host refuses or cannot make.
 #[cfg(windows)]
-fn hosted(this: This, make: bool) -> Option<Made> {
-    use std::sync::atomic::Ordering::Relaxed;
+fn hosted_inner(this: This, make: bool, for_view: bool) -> Result<Made, bool> {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed};
     let r = resource(this);
     if r.desc.dimension == BUFFER {
-        return None;
+        return Err(false);
     }
     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-    let mut created_for_worker = None;
+    if for_view && !crate::heap_worker::in_worker() && r.host.ahead_pending.load(Acquire) {
+        return Err(true);
+    }
+    let mut created_worker_note = false;
+    let mut created_sync_note = false;
     if made.is_none() {
         if !make || r.host.refused.load(Relaxed) {
-            return None;
+            return Err(false);
         }
         let clear = r
             .host
@@ -1428,7 +1511,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         };
         let Some(texture) = texture else {
             r.host.refused.store(true, Relaxed);
-            return None;
+            return Err(false);
         };
         let twin = twin_texture(&r.desc, &texture);
         // One line per depth texture with unordered access: its address is
@@ -1448,7 +1531,8 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             None => HostTexture::new(texture, state),
         };
         host.filled = fills(&r.desc);
-        let worker_made = crate::heap_worker::in_worker() && host.filled;
+        let already_ahead = r.host.ahead_pending.load(Acquire);
+        let worker_made = (crate::heap_worker::in_worker() || already_ahead) && host.filled;
         if host.filled {
             KINDS[0].fetch_add(1, Relaxed);
             KINDS[1].fetch_add(host.bytes, Relaxed);
@@ -1459,22 +1543,26 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         }
         KINDS[6].fetch_add(1, Relaxed);
         if worker_made {
-            r.host.ahead_pending.store(true, std::sync::atomic::Ordering::Release);
+            if !already_ahead {
+                set_ahead_pending(this);
+            }
+            if crate::heap_worker::in_worker() {
+                created_worker_note = true;
+            }
+        } else {
+            created_sync_note = true;
         }
         *made = Some((std::sync::Arc::new(host), twin));
-        created_for_worker = Some(worker_made);
     }
     r.host.used.store(crate::host::moment(), Relaxed);
-    let out = made.clone();
+    let out = made.clone().ok_or(false);
     drop(made);
-    if let Some(worker_made) = created_for_worker {
-        if worker_made {
-            crate::heap_worker::note_made_texture(this);
-        } else {
-            // Slots the title wrote with views of it while it had no host copy
-            // are made before the next submission runs.
-            crate::descriptor::texture_made(this as usize);
-        }
+    if created_worker_note {
+        crate::heap_worker::note_made_texture(this);
+    } else if created_sync_note {
+        // Slots the title wrote with views of it while it had no host copy
+        // are made before the next submission runs.
+        crate::descriptor::texture_made(this as usize);
     }
     out
 }
@@ -1867,6 +1955,10 @@ pub(crate) fn let_go_idle() {
         let gone = {
             let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
             let idle = !r.host.ahead_pending.load(std::sync::atomic::Ordering::Acquire)
+                && r.host
+                    .pending_repairs
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    == 0
                 && made.as_ref().is_some_and(|(host, _)| {
                 crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
                     && std::sync::Arc::strong_count(host) == 1
@@ -2119,6 +2211,21 @@ pub(crate) fn host_resource<'a>(
     // list and no slot holds and that nothing asked for in seconds (the
     // asking just made is noted under the same lock).
     Some(unsafe { &*std::ptr::from_ref(&host.texture) })
+}
+
+/// As [`host_resource`], for descriptor creation/mirroring: returns
+/// `Err(true)` if the worker's upload list has not yet been ordered onto the
+/// submission queue.
+#[cfg(windows)]
+pub(crate) fn host_resource_for_view<'a>(
+    this: This,
+) -> Result<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource, bool> {
+    if this.is_null() {
+        return Err(false);
+    }
+    let (host, _) = hosted_inner(this, true, true)?;
+    // SAFETY: as in `host_resource`.
+    Ok(unsafe { &*std::ptr::from_ref(&host.texture) })
 }
 
 /// A title texture's host copy, shared, for a list to hold.
@@ -2386,6 +2493,7 @@ fn hand_out_resource(
             gone: std::sync::atomic::AtomicBool::new(false),
             placed: std::sync::atomic::AtomicBool::new(false),
             ahead_pending: std::sync::atomic::AtomicBool::new(false),
+            pending_repairs: std::sync::atomic::AtomicU32::new(0),
         },
     });
     // The host copy waits for the texture's first use ([`Hosted`]).
@@ -2417,7 +2525,9 @@ impl Drop for Resource {
         // Out of the table of textures first: the sweep looks at the ones
         // in it, under its lock.
         if self.desc.dimension != BUFFER {
-            textures().remove(&(std::ptr::from_ref::<Resource>(self) as usize));
+            let addr = std::ptr::from_ref::<Resource>(self) as usize;
+            textures().remove(&addr);
+            clear_ahead_pending_addr(addr);
             if !fills(&self.desc) {
                 let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
                 let at = self.data() as u64;
@@ -2732,6 +2842,10 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     if made != S_OK {
         return None;
     }
+    let worker_made = crate::heap_worker::in_worker() && fills(&d);
+    if worker_made {
+        set_ahead_pending(out);
+    }
     // Published as placed before it is in `PLACED_TEXTURES`, so a caller
     // that finds it there (under the same mutex) sees the flag set.
     resource(out)
@@ -2739,7 +2853,11 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         .placed
         .store(true, std::sync::atomic::Ordering::Relaxed);
     map.insert((address, *desc), out as usize);
+    drop(map);
     crate::texture::placed_in_host_written(address, desc);
+    if worker_made {
+        crate::heap_worker::note_made_texture(out);
+    }
     Some(out)
 }
 

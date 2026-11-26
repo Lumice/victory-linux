@@ -43,6 +43,26 @@ pub(crate) fn set_test_after_copied_snapshot_hook(
         .unwrap_or_else(|e| e.into_inner()) = hook;
 }
 
+#[cfg(test)]
+static TEST_BEFORE_MAKE_HOOK: Mutex<Option<std::sync::Arc<dyn Fn(u32) + Send + Sync>>> =
+    Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn set_test_before_make_hook(
+    hook: Option<std::sync::Arc<dyn Fn(u32) + Send + Sync>>,
+) {
+    *TEST_BEFORE_MAKE_HOOK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = hook;
+}
+
+/// Result of attempting to materialize a descriptor via [`make_checked`].
+enum MakeOutcome {
+    Made(Kept),
+    Deferred(usize),
+    Failed,
+}
+
 pub(crate) struct HostHeap {
     pub(crate) heap: ID3D12DescriptorHeap,
     cpu: usize,
@@ -1895,14 +1915,26 @@ impl HostHeap {
         dynamic_release(&mut guard.1, self.dynamic, &self.free, &self.too_long, at, n);
     }
 
-    /// Makes slot `index` (a dynamic one) from `view`; a null view if the
-    /// host cannot.
-    pub(crate) fn make_at(&self, index: u32, view: &View) {
-        let kept = make(view, self.cpu(index));
-        if kept.is_none() {
-            null_for(view, self.cpu(index));
+    /// Makes slot `index` (a dynamic one) from `view`; returns `Some(tex)` if
+    /// deferred because `tex`'s worker upload list is not yet ordered onto the
+    /// submission queue (writing a null view meanwhile).
+    pub(crate) fn make_at(&self, index: u32, view: &View) -> Option<usize> {
+        match make_checked(view, self.cpu(index)) {
+            MakeOutcome::Made(kept) => {
+                self.keep(index, kept);
+                None
+            }
+            MakeOutcome::Deferred(tex) => {
+                null_for(view, self.cpu(index));
+                self.keep(index, None);
+                Some(tex)
+            }
+            MakeOutcome::Failed => {
+                null_for(view, self.cpu(index));
+                self.keep(index, None);
+                None
+            }
         }
-        self.keep(index, kept.flatten());
     }
 
     /// The two identical descriptors an unordered access clear needs. Resolve
@@ -2271,6 +2303,7 @@ impl HostHeap {
         }
         let _guard = PublishingReset(PUBLISHING.replace(true));
         self.mirror_words_locked(&mut made, index, handle, [tag, i, generation], true)
+            .0
             .is_some()
     }
 
@@ -2408,7 +2441,7 @@ impl HostHeap {
             let _ = self.clear_unreadable_locked(&mut made, index);
             return false;
         };
-        let view = self.mirror_words_locked(&mut made, index, handle, live_words, false);
+        let (view, _) = self.mirror_words_locked(&mut made, index, handle, live_words, false);
         if view.is_some() {
             let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
             if copied.is_empty() {
@@ -2489,7 +2522,7 @@ impl HostHeap {
                 tracked_buffer: self.clear_unreadable_locked(&mut made, index),
             };
         };
-        let view = self.mirror_words_locked(&mut made, index, handle, words, for_draw);
+        let (view, _) = self.mirror_words_locked(&mut made, index, handle, words, for_draw);
         if !for_draw
             && view.is_some()
             && let Some(c) = self
@@ -2517,6 +2550,23 @@ impl HostHeap {
         }
     }
 
+    /// Mirrors draw-time slot `index` and reports whether the view was
+    /// deferred because a worker upload list has not yet been ordered onto the
+    /// submission queue (`(view, deferred_ahead)`).
+    pub(crate) fn mirror_for_draw(&self, index: u32, handle: u64) -> Option<(View, bool)> {
+        if index >= self.count {
+            let _ = self.mirror_words(index, handle, [0; 3], true);
+            return None;
+        }
+        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(words) = crate::descriptor::try_record_at(handle) else {
+            let _ = self.clear_unreadable_locked(&mut made, index);
+            return None;
+        };
+        let (view, deferred_ahead) = self.mirror_words_locked(&mut made, index, handle, words, true);
+        view.map(|v| (v, deferred_ahead))
+    }
+
     fn mirror_words(
         &self,
         index: u32,
@@ -2539,7 +2589,7 @@ impl HostHeap {
             return None;
         }
         let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
-        self.mirror_words_locked(&mut made, index, handle, words, for_draw)
+        self.mirror_words_locked(&mut made, index, handle, words, for_draw).0
     }
 
     fn mirror_words_locked(
@@ -2549,7 +2599,7 @@ impl HostHeap {
         handle: u64,
         [tag, i, generation]: [u32; 3],
         for_draw: bool,
-    ) -> Option<View> {
+    ) -> (Option<View>, bool) {
         // Generations start at 1, so a made slot's key is never 0.
         let key = u64::from(generation) << 32 | u64::from(i);
         let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
@@ -2572,7 +2622,7 @@ impl HostHeap {
             }
             // Also drop deferred/unmade buffer and texture tracking on `!for_draw` overwrites.
             let _ = self.note_buffer(index, None, false);
-            return None;
+            return (None, false);
         };
         if made[index as usize] != key {
             // Views of other textures in the memory this one describes
@@ -2592,7 +2642,8 @@ impl HostHeap {
             if let Some(texture) = waiting {
                 super::wait_for(texture, handle);
             }
-            let later = ahead.is_some() || (!for_draw && (view.is_buffer() || waiting.is_some()));
+            let mut deferred_ahead = ahead.is_some();
+            let mut later = deferred_ahead || (!for_draw && (view.is_buffer() || waiting.is_some()));
             // Another view of the placed texture the slot shows already (a
             // title that streams a texture in writes its view again with
             // more mips each time some arrive): the slot goes on showing
@@ -2606,20 +2657,46 @@ impl HostHeap {
                     .is_some_and(|old| same_placed_texture(&old, &view))
             {
                 KEPT_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                return Some(view);
+                return (Some(view), deferred_ahead);
             }
-            made[index as usize] = if later { 0 } else { key };
+            #[cfg(test)]
+            if !later
+                && let Some(hook) = TEST_BEFORE_MAKE_HOOK
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+            {
+                hook(index);
+            }
             let kept = if later {
                 None
             } else {
-                make(&view, self.cpu(index))
+                match make_checked(&view, self.cpu(index)) {
+                    MakeOutcome::Made(kept) => Some(kept),
+                    MakeOutcome::Deferred(texture) => {
+                        super::wait_for(texture, handle);
+                        deferred_ahead = true;
+                        if keep_views()
+                            && view_at(made[index as usize] as u32, (made[index as usize] >> 32) as u32)
+                                .is_some_and(|old| same_placed_texture(&old, &view))
+                        {
+                            KEPT_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            return (Some(view), true);
+                        }
+                        later = true;
+                        None
+                    }
+                    MakeOutcome::Failed => None,
+                }
             };
+            made[index as usize] = if later { 0 } else { key };
             if kept.is_none() && !self.sampler {
                 null_for(&view, self.cpu(index));
             }
             self.keep(index, kept.flatten());
+            return (Some(view), deferred_ahead);
         }
-        Some(view)
+        (Some(view), false)
     }
 
     /// Whether slot `index` is backed by a made host descriptor (tests).
@@ -3429,21 +3506,34 @@ fn constant_view_size(size: u32) -> u32 {
 /// Makes the host descriptor for `view` at `at`: the host resource it
 /// views, or `None` if it cannot.
 fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
-    if view.ahead_pending_texture().is_some() {
-        return None;
+    match make_checked(view, at) {
+        MakeOutcome::Made(kept) => Some(kept),
+        MakeOutcome::Deferred(_) | MakeOutcome::Failed => None,
     }
-    let host = host()?;
+}
+
+/// Makes the host descriptor for `view` at `at`, distinguishing worker
+/// `ahead_pending` deferrals from permanent/buffer failures.
+fn make_checked(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> MakeOutcome {
+    if let Some(tex) = view.ahead_pending_texture() {
+        return MakeOutcome::Deferred(tex);
+    }
+    let Some(host) = host() else {
+        return MakeOutcome::Failed;
+    };
     let device = &host.device;
     match view {
         &View::Constant(address, size) => {
-            let shadow = crate::shadow::find(address, u64::from(size))?;
+            let Some(shadow) = crate::shadow::find(address, u64::from(size)) else {
+                return MakeOutcome::Failed;
+            };
             let gpu = shadow.gpu(address);
             if gpu % 256 != 0 {
                 once!(
                     address = format_args!("{address:#x}"),
                     "constant buffer not 256-byte aligned on the host"
                 );
-                return None;
+                return MakeOutcome::Failed;
             }
             let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
                 BufferLocation: gpu,
@@ -3451,91 +3541,103 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
             };
             // SAFETY: a slot of our heap; the range lies in the host copy.
             unsafe { device.CreateConstantBufferView(Some(&desc), at) };
-            Some(Some(shadow.buffer.clone()))
+            MakeOutcome::Made(Some(shadow.buffer.clone()))
         }
         View::Shader(resource, desc) => {
             let resource = *resource as crate::object::This;
-            if let Some(texture) = crate::resource::host_resource(resource) {
-                // The title's views of textures with a stencil plane, as it
-                // describes them (format, dimension, component mapping, a
-                // pad, then first level, levels, plane): each distinct one
-                // once. They say how its shaders read the stencil plane
-                // (the lighting takes each pixel's material class and its
-                // "inside a room" bit from it).
-                #[cfg(feature = "diagnostics")]
-                {
-                    // SAFETY: a live resource.
-                    let own = unsafe { texture.GetDesc() }.Format.0;
-                    if matches!(own, 19..=22 | 44..=47) {
-                        static SEEN: Mutex<Vec<(i32, Option<[u32; 10]>)>> = Mutex::new(Vec::new());
-                        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-                        if seen.len() < 64 && !seen.contains(&(own, *desc)) {
-                            seen.push((own, *desc));
-                            tracing::info!(
-                                ?resource,
-                                texture_format = own,
-                                view = ?desc,
-                                "shader view of a depth-stencil texture"
-                            );
+            match crate::resource::host_resource_for_view(resource) {
+                Ok(texture) => {
+                    // The title's views of textures with a stencil plane, as it
+                    // describes them (format, dimension, component mapping, a
+                    // pad, then first level, levels, plane): each distinct one
+                    // once. They say how its shaders read the stencil plane
+                    // (the lighting takes each pixel's material class and its
+                    // "inside a room" bit from it).
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        // SAFETY: a live resource.
+                        let own = unsafe { texture.GetDesc() }.Format.0;
+                        if matches!(own, 19..=22 | 44..=47) {
+                            static SEEN: Mutex<Vec<(i32, Option<[u32; 10]>)>> = Mutex::new(Vec::new());
+                            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+                            if seen.len() < 64 && !seen.contains(&(own, *desc)) {
+                                seen.push((own, *desc));
+                                tracing::info!(
+                                    ?resource,
+                                    texture_format = own,
+                                    view = ?desc,
+                                    "shader view of a depth-stencil texture"
+                                );
+                            }
                         }
                     }
-                }
-                let mut desc = desc.as_ref().map(srv_desc);
-                if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false) {
-                    return None;
-                }
-                // Levels on demand (`crate::tiles`): a texture made level by
-                // level is shown from the first level that is the title's
-                // and has memory, if the title's view starts before it (a
-                // level without memory reads zeros: a black texture). The
-                // title's own view mostly starts there already.
-                if let Some(first) = crate::resource::first_shown(resource)
-                    && first > 0
-                {
-                    // SAFETY: a live resource.
-                    let own = unsafe { texture.GetDesc() };
-                    // The texture's own view (the title gave none): all of it.
-                    let whole = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                        Format: own.Format,
-                        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-                        Shader4ComponentMapping: 5768,
-                        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                            Texture2D: D3D12_TEX2D_SRV {
-                                MostDetailedMip: 0,
-                                MipLevels: u32::MAX,
-                                PlaneSlice: 0,
-                                ResourceMinLODClamp: 0.0,
+                    let mut desc = desc.as_ref().map(srv_desc);
+                    if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false) {
+                        return MakeOutcome::Failed;
+                    }
+                    // Levels on demand (`crate::tiles`): a texture made level by
+                    // level is shown from the first level that is the title's
+                    // and has memory, if the title's view starts before it (a
+                    // level without memory reads zeros: a black texture). The
+                    // title's own view mostly starts there already.
+                    if let Some(first) = crate::resource::first_shown(resource)
+                        && first > 0
+                    {
+                        // SAFETY: a live resource.
+                        let own = unsafe { texture.GetDesc() };
+                        // The texture's own view (the title gave none): all of it.
+                        let whole = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                            Format: own.Format,
+                            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                            Shader4ComponentMapping: 5768,
+                            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                Texture2D: D3D12_TEX2D_SRV {
+                                    MostDetailedMip: 0,
+                                    MipLevels: u32::MAX,
+                                    PlaneSlice: 0,
+                                    ResourceMinLODClamp: 0.0,
+                                },
                             },
-                        },
+                        };
+                        crate::tiles::show_from(desc.get_or_insert(whole), first, u32::from(own.MipLevels));
+                    }
+                    // SAFETY: a live texture and a slot of our heap.
+                    unsafe {
+                        device.CreateShaderResourceView(
+                            texture,
+                            desc.as_ref().map(std::ptr::from_ref),
+                            at,
+                        )
                     };
-                    crate::tiles::show_from(desc.get_or_insert(whole), first, u32::from(own.MipLevels));
+                    MakeOutcome::Made(Some(texture.clone()))
                 }
-                // SAFETY: a live texture and a slot of our heap.
-                unsafe {
-                    device.CreateShaderResourceView(
-                        texture,
-                        desc.as_ref().map(std::ptr::from_ref),
-                        at,
-                    )
-                };
-                Some(Some(texture.clone()))
-            } else if let (Some((data, len)), Some(desc)) =
-                (crate::resource::buffer_bytes(resource), desc)
-            {
-                buffer_srv(data as u64, len, srv_desc(desc), at)
-            } else {
-                None
+                Err(true) => MakeOutcome::Deferred(resource as usize),
+                Err(false) => {
+                    if let (Some((data, len)), Some(desc)) =
+                        (crate::resource::buffer_bytes(resource), desc)
+                    {
+                        buffer_srv(data as u64, len, srv_desc(desc), at)
+                            .map_or(MakeOutcome::Failed, MakeOutcome::Made)
+                    } else {
+                        MakeOutcome::Failed
+                    }
+                }
             }
         }
         View::Unordered(resource, _counter, desc) => {
             let resource = *resource as crate::object::This;
-            let Some(texture) = crate::resource::host_resource(resource) else {
-                return match (crate::resource::buffer_bytes(resource), desc) {
-                    (Some((data, len)), Some(desc)) => {
-                        buffer_uav(data as u64, len, uav_desc(desc), at)
-                    }
-                    _ => None,
-                };
+            let texture = match crate::resource::host_resource_for_view(resource) {
+                Ok(texture) => texture,
+                Err(true) => return MakeOutcome::Deferred(resource as usize),
+                Err(false) => {
+                    return match (crate::resource::buffer_bytes(resource), desc) {
+                        (Some((data, len)), Some(desc)) => {
+                            buffer_uav(data as u64, len, uav_desc(desc), at)
+                                .map_or(MakeOutcome::Failed, MakeOutcome::Made)
+                        }
+                        _ => MakeOutcome::Failed,
+                    };
+                }
             };
             // The first such views of depth textures are logged as the
             // title describes them (format, dimension, then mip, slices and
@@ -3569,7 +3671,7 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
                 None => texture,
             };
             if !fits(texture, desc.as_mut().map(|d| &mut d.Format), true) {
-                return None;
+                return MakeOutcome::Failed;
             }
             // SAFETY: a live texture and a slot of our heap.
             unsafe {
@@ -3580,7 +3682,7 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
                     at,
                 )
             };
-            Some(Some(texture.clone()))
+            MakeOutcome::Made(Some(texture.clone()))
         }
         View::Sampler(words) => {
             // SAFETY: 13 words in the host's layout.
@@ -3591,17 +3693,17 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
             };
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
-            Some(None)
+            MakeOutcome::Made(None)
         }
         View::ConsoleSampler(words) => {
             let desc = crate::sampler::console(words);
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
-            Some(None)
+            MakeOutcome::Made(None)
         }
         View::Placed(unordered, resource, desc) => {
             if let Some(view) = placed_texture(view) {
-                return make(&view, at);
+                return make_checked(&view, at);
             }
             const BUFFER: u32 = 1;
             if resource[0] != BUFFER {
@@ -3612,7 +3714,7 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
                 // itself is not mirrored; give it a resource as shader
                 // views of such textures get when a dispatch writes one.
                 once!(dimension = resource[0], "placed unordered texture view not mirrored");
-                return None;
+                return MakeOutcome::Failed;
             }
             // The resource description's width, after the alignment.
             let len = u64::from(resource[4]) | u64::from(resource[5]) << 32;
@@ -3621,13 +3723,14 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
             // An empty title buffer: nothing to view, and no host copy to
             // look for (#70: such views were in flight at device removals).
             if len == 0 {
-                return None;
+                return MakeOutcome::Failed;
             }
             if *unordered {
                 buffer_uav(address, len, uav_desc(words), at)
             } else {
                 buffer_srv(address, len, srv_desc(words), at)
             }
+            .map_or(MakeOutcome::Failed, MakeOutcome::Made)
         }
     }
 }

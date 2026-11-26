@@ -52,7 +52,8 @@ pub(crate) fn in_worker() -> bool {
 /// current iteration so its publication wait stays active until its upload list
 /// is ordered onto the submission queue.
 pub(crate) fn note_made_texture(this: This) {
-    if let Some(held) = crate::resource::hold(this) {
+    let already = WORKER_MADE.with(|m| m.borrow().iter().any(|h| h.ptr() == this));
+    if !already && let Some(held) = crate::resource::hold(this) {
         WORKER_MADE.with(|m| m.borrow_mut().push(held));
     }
 }
@@ -111,21 +112,26 @@ pub(crate) struct Publish {
 }
 
 /// Holds a reference to a title heap.
-struct HeldHeap(This);
+pub(crate) struct HeldHeap(This);
 // SAFETY: a reference counted title object, of which only the count and the
 // parts behind locks are touched.
 unsafe impl Send for HeldHeap {}
 
 impl HeldHeap {
-    fn new(heap: &Heap) -> Self {
+    pub(crate) fn new(heap: &Heap) -> Self {
         let this = std::ptr::from_ref(heap).cast();
         crate::object::add_ref(this);
         HeldHeap(this)
     }
 
-    fn heap(&self) -> &Heap {
+    pub(crate) fn heap(&self) -> &Heap {
         crate::descriptor::heap(self.0)
     }
+}
+
+/// Acquires a [`HeldHeap`] keep-alive token for `heap`.
+pub(crate) fn hold_heap(heap: &Heap) -> HeldHeap {
+    HeldHeap::new(heap)
 }
 
 impl Drop for HeldHeap {
@@ -400,10 +406,16 @@ fn worker() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Condvar, Mutex};
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+
+    /// Serialize `heap_worker::tests` because they share process-global `READY`,
+    /// `WAITING`, `MADE_LATE`, and descriptor test hooks.
+    static TEST_SERIAL: Mutex<()> = Mutex::new(());
 
     #[test]
     fn worker_texture_stays_waiting_until_submitted_and_survives_release() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let Some(host) = crate::host::test_host() else {
             return;
         };
@@ -488,6 +500,7 @@ mod tests {
         };
         const MEM_WRITE_WATCH: u32 = 0x20_0000;
 
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let Some(host) = crate::host::test_host() else {
             return;
         };
@@ -618,8 +631,8 @@ mod tests {
                     }
 
                     // 4. Dynamic table slots (`make_at`) must stay null while ahead_pending.
-                    outer_host.make_at(dyn0, &view0_c);
-                    outer_host.make_at(dyn0 + 1, &view1_c);
+                    assert!(outer_host.make_at(dyn0, &view0_c).is_some());
+                    assert!(outer_host.make_at(dyn0 + 1, &view1_c).is_some());
                     assert!(!outer_host.keeps(dyn0), "placed dynamic slot stayed null");
                     assert!(!outer_host.keeps(dyn0 + 1), "object dynamic slot stayed null");
 
@@ -660,5 +673,471 @@ mod tests {
         crate::descriptor::test_release_heap(vh);
         // SAFETY: heap was released/unregistered above; leave `tex_mem` mapped since `PLACED_TEXTURES` keeps `placed_r`.
         unsafe { VirtualFree(heap_mem, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn released_waiting_texture_in_made_late_does_not_uaf_on_make_waiting() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(_host) = crate::host::test_host() else {
+            return;
+        };
+        let vh = crate::descriptor::test_create_heap(0, 4, 0, 0);
+        let heap = crate::descriptor::heap(vh);
+        let h0 = heap.handle(0).expect("slot 0");
+        let h1 = heap.handle(1).expect("slot 1");
+        let host_heap = heap.host().expect("host heap");
+
+        let tex = crate::resource::test_filled_texture(4, 4, DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32);
+        crate::descriptor::create_srv(std::ptr::null(), tex, std::ptr::null(), h0);
+        host_heap.mirror(0, h0, false);
+        assert!(!host_heap.made(0));
+
+        // Simulate `texture_made` pushed into `MADE_LATE`, then title releases and frees `tex`
+        // before `make_waiting()` runs. `forget` removes from `MADE_LATE`/`WAITING`, and a
+        // later stale `texture_made(tex as usize)` entry is still rejected safely via `hold()`.
+        crate::descriptor::texture_made(tex as usize);
+        crate::resource::test_release_resource(tex);
+        assert!(crate::resource::hold(tex).is_none(), "texture must be released");
+        assert!(!crate::resource::is_ahead_pending(tex));
+        crate::descriptor::make_waiting();
+
+        // Also test an orphaned address explicitly injected into `MADE_LATE` + released object.
+        let tex2 = crate::resource::test_filled_texture(4, 4, DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32);
+        crate::descriptor::create_srv(std::ptr::null(), tex2, std::ptr::null(), h1);
+        host_heap.mirror(1, h1, false);
+        crate::resource::test_release_resource(tex2);
+        crate::descriptor::texture_made(tex2 as usize);
+        assert!(!crate::resource::is_ahead_pending(tex2));
+        crate::descriptor::make_waiting();
+        assert!(!host_heap.made(0));
+        assert!(!host_heap.made(1));
+
+        crate::descriptor::test_release_heap(vh);
+    }
+
+    #[test]
+    fn worker_creation_interleaving_defers_without_poisoning_made_key() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, D3D12_SHADER_RESOURCE_VIEW_DESC,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0, D3D12_SRV_DIMENSION_TEXTURE2D, D3D12_TEX2D_SRV,
+        };
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
+        };
+
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(host) = crate::host::test_host() else {
+            return;
+        };
+        // SAFETY: private 4 KiB placed texture memory.
+        let tex_mem =
+            unsafe { VirtualAlloc(std::ptr::null(), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!tex_mem.is_null());
+        // SAFETY: 4x4 RGBA8 = 64 bytes within `tex_mem`.
+        unsafe { std::ptr::write_bytes(tex_mem.cast::<u8>(), 0x7E, 64) };
+
+        let vh = crate::descriptor::test_create_heap(0, 4, 0, 0);
+        let heap = crate::descriptor::heap(vh);
+        let host_heap = heap.host().expect("host heap");
+        let h0 = heap.handle(0).expect("slot 0");
+        let h1 = heap.handle(1).expect("slot 1");
+
+        let obj_tex = crate::resource::test_filled_texture(4, 4, DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32);
+        // SAFETY: `obj_tex` backing holds at least 64 bytes.
+        unsafe { std::ptr::write_bytes(crate::resource::test_texture_data(obj_tex), 0x4D, 64) };
+        let res_words =
+            crate::resource::test_placed_texture_words(4, 4, DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32);
+        let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV {
+                    MostDetailedMip: 0,
+                    MipLevels: 1,
+                    PlaneSlice: 0,
+                    ResourceMinLODClamp: 0.0,
+                },
+            },
+        };
+        // SAFETY: layout-identical 40-byte SRV description.
+        let srv10: [u32; 10] =
+            unsafe { std::ptr::from_ref(&srv).cast::<[u32; 10]>().read_unaligned() };
+        let mut view_words = [0u32; 16];
+        view_words[..10].copy_from_slice(&srv10);
+        let addr = tex_mem as u64;
+        view_words[10] = addr as u32;
+        view_words[11] = (addr >> 32) as u32;
+
+        // Seed slots without calling `mirror` on `h0`/`h1` before releasing stale hooks.
+        crate::descriptor::create_srv(std::ptr::null(), obj_tex, std::ptr::null(), h0);
+        crate::descriptor::create_placed_srv(std::ptr::null(), &res_words, &view_words, h1);
+        assert!(!host_heap.made(0));
+        assert!(!host_heap.made(1));
+
+        // Phase A: Worker creates placed wrapper in `texture_at` BEFORE `host_resource`.
+        // Verify another thread already observes `is_ahead_pending == true` and
+        // `host_resource_for_view == Err(true)` immediately after `texture_at`.
+        let vh_addr = vh as usize;
+        let obj_addr = obj_tex as usize;
+
+        // Synchronizer: phase 0 = wait hook entry on slot 0, phase 1 = worker created obj_tex + placed_r, phase 2 = proceed.
+        #[derive(Default)]
+        struct Gate {
+            stage: u8,
+        }
+        let gate = Arc::new((Mutex::new(Gate::default()), Condvar::new()));
+        let gate_hook = gate.clone();
+        crate::descriptor::host::set_test_before_make_hook(Some(Arc::new(move |slot| {
+            if slot != 0 {
+                return;
+            }
+            let (lock, cv) = &*gate_hook;
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if g.stage != 0 {
+                return;
+            }
+            g.stage = 1;
+            cv.notify_all();
+            while g.stage < 2 {
+                g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
+            }
+        })));
+
+        std::thread::scope(|s| {
+            let gate_draw = gate.clone();
+            let draw_thread = s.spawn(move || {
+                let outer_heap = crate::descriptor::heap(vh_addr as This);
+                let outer_host = outer_heap.host().expect("outer host heap");
+                // Draw-time mirror enters `mirror_words_locked` while `ahead_pending` is false,
+                // then pauses inside `TEST_BEFORE_MAKE_HOOK(0)` until worker sets `ahead_pending = true`.
+                let res = outer_host.mirror_for_draw(0, h0);
+                assert!(
+                    matches!(res, Some((_, true))),
+                    "raced draw-time mirror must report deferred_ahead=true"
+                );
+                assert!(
+                    !outer_host.made(0),
+                    "deferred slot 0 must NOT poison `made[0] = key`"
+                );
+                assert!(!outer_host.keeps(0), "deferred slot 0 kept null");
+
+                // Also test placed texture race when `texture_at` happened on worker right before `host_resource`.
+                let (lock, cv) = &*gate_draw;
+                let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                g.stage = 3;
+                cv.notify_all();
+                while g.stage < 4 {
+                    g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
+                }
+                drop(g);
+                let res1 = outer_host.mirror_for_draw(1, h1);
+                assert!(matches!(res1, Some((_, true))));
+                assert!(!outer_host.made(1), "slot 1 stayed unmade while placed texture is ahead_pending");
+                assert!(!outer_host.keeps(1));
+            });
+
+            // Wait until `draw_thread` passed the initial `ahead_pending` check on slot 0.
+            {
+                let (lock, cv) = &*gate;
+                let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while g.stage < 1 {
+                    g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+
+            with_worker_scope(|| {
+                let heap = crate::descriptor::heap(vh_addr as This);
+                let mut batch = Batch::new(heap);
+                let list = batch.list().expect("worker list");
+                let ht = crate::resource::host_copy(obj_addr as This).expect("obj host copy");
+                crate::texture::upload(list, obj_addr as This, &ht.texture);
+                batch.take_worker_made();
+                let (_, key0) = crate::descriptor::view_and_key(h0).expect("slot 0 view");
+                batch.publish(0, h0, key0, crate::resource::hold(obj_addr as This));
+
+                // Resume `draw_thread` while `obj_tex` is `ahead_pending` inside `make_checked`.
+                {
+                    let (lock, cv) = &*gate;
+                    let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    g.stage = 2;
+                    cv.notify_all();
+                    while g.stage < 3 {
+                        g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
+                    }
+                }
+
+                // Now create placed wrapper in `texture_at` BEFORE `host_resource`.
+                let (view1, key1) = crate::descriptor::view_and_key(h1).expect("slot 1 view");
+                let placed_view = crate::descriptor::host::placed_texture(&view1).expect("placed_texture");
+                let crate::descriptor::View::Shader(placed_res, _) = placed_view else {
+                    panic!("expected View::Shader");
+                };
+                let placed_r = placed_res as This;
+                let placed_addr = placed_r as usize;
+                // Verify an outer thread sees `is_ahead_pending` + `Err(true)` BEFORE `host_resource` runs on worker.
+                s.spawn(move || {
+                    let r = placed_addr as This;
+                    assert!(crate::resource::is_ahead_pending(r));
+                    assert!(matches!(crate::resource::host_resource_for_view(r), Err(true)));
+                })
+                .join()
+                .unwrap();
+                assert!(
+                    matches!(crate::resource::host_resource_for_view(placed_r), Ok(_)),
+                    "inside worker must see texture"
+                );
+
+                let ht1 = crate::resource::host_resource(placed_r).expect("placed host copy");
+                crate::texture::upload(batch.list().expect("worker list"), placed_r, &ht1);
+                batch.take_worker_made();
+                batch.publish(1, h1, key1, crate::resource::hold(placed_r));
+
+                {
+                    let (lock, cv) = &*gate;
+                    let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    g.stage = 4;
+                    cv.notify_all();
+                }
+                drop(batch);
+            });
+            draw_thread.join().unwrap();
+        });
+        crate::descriptor::host::set_test_before_make_hook(None);
+
+        let pending = take_pending();
+        assert_eq!(pending.0.len(), 1);
+        let (lists, guards) = publish_pending(pending);
+        crate::descriptor::make_waiting();
+        assert!(host_heap.made(0) && host_heap.keeps(0), "slot 0 repaired after publish");
+        assert!(host_heap.made(1) && host_heap.keeps(1), "slot 1 repaired after publish");
+        drop(guards);
+
+        let refs: Vec<&HostList> = lists.iter().collect();
+        host.execute(&refs);
+        // SAFETY: live device query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+        let order: Vec<usize> = (0..lists.len()).collect();
+        crate::list::recycle(
+            lists.into_iter().map(crate::list::Detached::ours).collect(),
+            &order,
+        );
+        crate::resource::test_release_resource(obj_tex);
+        crate::descriptor::test_release_heap(vh);
+        let _ = tex_mem;
+    }
+
+    #[test]
+    fn deferred_dynamic_table_slot_repairs_at_submission_after_worker_publish() {
+        use victory_shader::{ResourceType, RootType, UsedResource};
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, D3D12_SHADER_RESOURCE_VIEW_DESC,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0, D3D12_SRV_DIMENSION_TEXTURE2D, D3D12_TEX2D_SRV,
+        };
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
+        };
+
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(host) = crate::host::test_host() else {
+            return;
+        };
+        // SAFETY: private 4 KiB placed texture memory.
+        let tex_mem =
+            unsafe { VirtualAlloc(std::ptr::null(), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!tex_mem.is_null());
+        // SAFETY: 4x4 RGBA8 = 64 bytes within `tex_mem`.
+        unsafe { std::ptr::write_bytes(tex_mem.cast::<u8>(), 0x6C, 64) };
+
+        let vh = crate::descriptor::test_create_heap(0, 8, 0, 0);
+        let heap = crate::descriptor::heap(vh);
+        let host_heap = heap.host().expect("host heap");
+
+        let cb_buf = crate::resource::test_uav_buffer(256);
+        let (cb_ptr, _) = crate::resource::buffer_bytes(cb_buf).expect("cb buffer bytes");
+        // SAFETY: zero-init 256-byte CBV backing.
+        unsafe { std::ptr::write_bytes(cb_ptr, 0x11, 256) };
+        let obj_tex = crate::resource::test_filled_texture(4, 4, DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32);
+        // SAFETY: `obj_tex` backing holds at least 64 bytes.
+        unsafe { std::ptr::write_bytes(crate::resource::test_texture_data(obj_tex), 0x29, 64) };
+
+        let res_words =
+            crate::resource::test_placed_texture_words(4, 4, DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32);
+        let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV {
+                    MostDetailedMip: 0,
+                    MipLevels: 1,
+                    PlaneSlice: 0,
+                    ResourceMinLODClamp: 0.0,
+                },
+            },
+        };
+        // SAFETY: layout-identical 40-byte SRV description.
+        let srv10: [u32; 10] =
+            unsafe { std::ptr::from_ref(&srv).cast::<[u32; 10]>().read_unaligned() };
+        let mut view_words = [0u32; 16];
+        view_words[..10].copy_from_slice(&srv10);
+        let addr = tex_mem as u64;
+        view_words[10] = addr as u32;
+        view_words[11] = (addr >> 32) as u32;
+
+        // Title descriptor table at slots 0..3: CBV at 0, placed SRV at 1, object SRV at 2.
+        let h_cbv = heap.handle(0).expect("slot 0");
+        let h_placed = heap.handle(1).expect("slot 1");
+        let h_obj = heap.handle(2).expect("slot 2");
+        let cbv_desc = [cb_ptr as u32, (cb_ptr as u64 >> 32) as u32, 256, 0];
+        crate::descriptor::create_cbv(std::ptr::null(), &cbv_desc, h_cbv);
+        crate::descriptor::create_placed_srv(std::ptr::null(), &res_words, &view_words, h_placed);
+        crate::descriptor::create_srv(std::ptr::null(), obj_tex, std::ptr::null(), h_obj);
+
+        let used = [
+            UsedResource {
+                kind: ResourceType::Cbv,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 0,
+                slot: 0,
+            },
+            UsedResource {
+                kind: ResourceType::Srv,
+                root: RootType::Table,
+                table_offset_dwords: 8,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 0,
+                slot: 0,
+            },
+            UsedResource {
+                kind: ResourceType::Srv,
+                root: RootType::Table,
+                table_offset_dwords: 16,
+                lower_bound: 1,
+                stride: 0,
+                dwords: 4,
+                user_data: 0,
+                slot: 0,
+            },
+        ];
+
+        let list_early = host.new_list().expect("early list");
+        let list_after = host.new_list().expect("after list");
+        let mut state_early = crate::draw::State::default();
+        let mut state_after = crate::draw::State::default();
+        state_early.set_heaps(&[vh]);
+        state_early.set_table(false, 0, h_cbv);
+        state_after.set_heaps(&[vh]);
+        state_after.set_table(false, 0, h_cbv);
+
+        let gate = Arc::new((Mutex::new(0u8), Condvar::new()));
+        let vh_addr = vh as usize;
+        let obj_addr = obj_tex as usize;
+
+        let (dyn_early_base, dyn_after_base) = std::thread::scope(|s| {
+            let gate_w = gate.clone();
+            let worker_thread = s.spawn(move || {
+                with_worker_scope(|| {
+                    let w_heap = crate::descriptor::heap(vh_addr as This);
+                    let w_obj = obj_addr as This;
+                    let mut batch = Batch::new(w_heap);
+                    let wlist = batch.list().expect("worker list");
+
+                    let (view_p, key_p) = crate::descriptor::view_and_key(h_placed).expect("placed view");
+                    let placed_srv =
+                        crate::descriptor::host::placed_texture(&view_p).expect("placed_texture");
+                    let crate::descriptor::View::Shader(placed_res, _) = placed_srv else {
+                        panic!("expected placed View::Shader");
+                    };
+                    let placed_r = placed_res as This;
+                    let ht_p = crate::resource::host_resource(placed_r).expect("placed host");
+                    crate::texture::upload(wlist, placed_r, &ht_p);
+                    batch.take_worker_made();
+                    batch.publish(1, h_placed, key_p, crate::resource::hold(placed_r));
+
+                    let ht_o = crate::resource::host_copy(w_obj).expect("object host");
+                    crate::texture::upload(batch.list().expect("worker list"), w_obj, &ht_o.texture);
+                    batch.take_worker_made();
+                    let (_, key_o) = crate::descriptor::view_and_key(h_obj).expect("obj view");
+                    batch.publish(2, h_obj, key_o, crate::resource::hold(w_obj));
+
+                    // Signal main thread that both textures are `ahead_pending` inside open `batch`.
+                    let (lock, cv) = &*gate_w;
+                    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    *st = 1;
+                    cv.notify_all();
+                    while *st < 2 {
+                        st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                    }
+                    drop(batch);
+                });
+            });
+
+            {
+                let (lock, cv) = &*gate;
+                let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while *st < 1 {
+                    st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+
+            // Record both dynamic tables on the outer thread while `batch` is still open.
+            let early_made = state_early.tables(&list_early, &used, &[], false);
+            assert_eq!(early_made.len(), 1);
+            let e_base = early_made[0].1 / 32;
+            let after_made = state_after.tables(&list_after, &used, &[], false);
+            assert_eq!(after_made.len(), 1);
+            let a_base = after_made[0].1 / 32;
+            assert!(!host_heap.keeps(e_base + 1) && !host_heap.keeps(e_base + 2));
+            assert!(!host_heap.keeps(a_base + 1) && !host_heap.keeps(a_base + 2));
+
+            // 1. Submit `list_early` BEFORE `batch` flushes: slots must stay null during execute.
+            list_early.close();
+            host.execute(&[&list_early]);
+            assert!(!host_heap.keeps(e_base + 1));
+            assert!(!host_heap.keeps(e_base + 2));
+            // SAFETY: live device query.
+            assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+
+            // 2. Wake worker to flush `batch` into `READY`, then execute `list_after`.
+            {
+                let (lock, cv) = &*gate;
+                let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                *st = 2;
+                cv.notify_all();
+            }
+            worker_thread.join().unwrap();
+            (e_base, a_base)
+        });
+
+        list_after.close();
+        host.execute(&[&list_after]);
+        assert!(
+            host_heap.keeps(dyn_after_base + 1),
+            "placed dynamic SRV slot {} must be repaired at submission",
+            dyn_after_base + 1
+        );
+        assert!(
+            host_heap.keeps(dyn_after_base + 2),
+            "object dynamic SRV slot {} must be repaired at submission",
+            dyn_after_base + 2
+        );
+        // SAFETY: live device query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+
+        let _ = dyn_early_base;
+        state_early.tables_done();
+        state_after.tables_done();
+        drop(list_early);
+        drop(list_after);
+        crate::resource::test_release_resource(cb_buf);
+        crate::resource::test_release_resource(obj_tex);
+        crate::descriptor::test_release_heap(vh);
     }
 }

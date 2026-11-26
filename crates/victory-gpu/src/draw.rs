@@ -3385,11 +3385,25 @@ impl State {
         let (Some(host), Some(index)) = (heap.host(), heap.index(handle)) else {
             return;
         };
-        if let Some(view) = host.mirror(index, handle, true) {
-            readable(list, u.kind, &view);
-            // Up to date by this draw: not the texture pass's to make.
-            if crate::descriptor::host::is_texture_view(&view) {
-                host.texture_slot_tabled(index, true);
+        if let Some((view, deferred_ahead)) = host.mirror_for_draw(index, handle) {
+            if deferred_ahead {
+                if u.kind == ResourceType::Srv
+                    && let Some(tex) = view.ahead_pending_texture()
+                    && let Some(repair_hold) = crate::resource::hold_for_repair(tex as This)
+                {
+                    list.defer_with_list(move |list| {
+                        let _hold = &repair_hold;
+                        if !crate::resource::is_ahead_pending(tex as This) {
+                            list.ensure_prelude_state(tex as This, SHADER_RESOURCE);
+                        }
+                    });
+                }
+            } else {
+                readable(list, u.kind, &view);
+                // Up to date by this draw: not the texture pass's to make.
+                if crate::descriptor::host::is_texture_view(&view) {
+                    host.texture_slot_tabled(index, true);
+                }
             }
         }
     }
@@ -3510,7 +3524,9 @@ impl State {
             if let Some(&first) = self.fresh_tables.get(&key) {
                 for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
                     let handle = table + u64::from(u.table_offset_dwords) * 4;
-                    if let Some(view) = crate::descriptor::view(handle) {
+                    if let Some(view) = crate::descriptor::view(handle)
+                        && view.ahead_pending_texture().is_none()
+                    {
                         readable(list, u.kind, &view);
                     }
                 }
@@ -3520,6 +3536,7 @@ impl State {
                     }
                     let handle = table + u64::from(k) * 32;
                     if let Some(view) = crate::descriptor::view(handle)
+                        && view.ahead_pending_texture().is_none()
                         && let Some(kind) = view_kind(&view)
                     {
                         readable(list, kind, &view);
@@ -3534,9 +3551,9 @@ impl State {
                 made.push((slot, u32::MAX));
                 continue;
             };
-            self.fresh_tables.insert(key, first);
             self.dynamic
                 .push((std::ptr::from_ref(heap) as usize, first, n));
+            let mut had_deferred = false;
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
             let title_first = heap.index(table).filter(|first| first + n <= host.count());
@@ -3555,25 +3572,48 @@ impl State {
                         host.constant_at(index, gpu, size);
                     }
                     Some(view) => {
-                        host.make_at(index, &view);
                         let kind = used.map(|u| u.kind).or_else(|| {
                             selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
                         });
-                        if let Some(kind) = kind {
-                            readable(list, kind, &view);
-                        }
-                        // The title's slot is a table's: out of the queue
-                        // of textures picked by index if the draw read it
-                        // (its texture is up to date now), and made in
-                        // place as the texture pass would have made it,
-                        // for a shader that picks it by index all the same.
-                        if let Some(title) = title_first
-                            && crate::descriptor::host::is_texture_view(&view)
-                            && view.ahead_pending_texture().is_none()
-                        {
-                            host.texture_slot_tabled(title + k, kind.is_some());
-                            if kind.is_some() {
-                                host.mirror(title + k, table + u64::from(k) * 32, true);
+                        if let Some(deferred_tex) = host.make_at(index, &view) {
+                            had_deferred = true;
+                            if let Some(repair_hold) =
+                                crate::resource::hold_for_repair(deferred_tex as This)
+                            {
+                                let heap_hold = crate::heap_worker::hold_heap(heap);
+                                let view_copy = view.clone();
+                                let ran = std::sync::atomic::AtomicBool::new(false);
+                                list.defer_with_list(move |list| {
+                                    let _hold = &repair_hold;
+                                    if !ran.swap(true, Ordering::AcqRel)
+                                        && let Some(host_heap) = heap_hold.heap().host()
+                                        && host_heap.make_at(index, &view_copy).is_none()
+                                        && kind == Some(ResourceType::Srv)
+                                    {
+                                        list.ensure_prelude_state(
+                                            deferred_tex as This,
+                                            SHADER_RESOURCE,
+                                        );
+                                    }
+                                });
+                            }
+                        } else {
+                            if let Some(kind) = kind {
+                                readable(list, kind, &view);
+                            }
+                            // The title's slot is a table's: out of the queue
+                            // of textures picked by index if the draw read it
+                            // (its texture is up to date now), and made in
+                            // place as the texture pass would have made it,
+                            // for a shader that picks it by index all the same.
+                            if let Some(title) = title_first
+                                && crate::descriptor::host::is_texture_view(&view)
+                                && view.ahead_pending_texture().is_none()
+                            {
+                                host.texture_slot_tabled(title + k, kind.is_some());
+                                if kind.is_some() {
+                                    host.mirror(title + k, table + u64::from(k) * 32, true);
+                                }
                             }
                         }
                     }
@@ -3588,6 +3628,9 @@ impl State {
                         }
                     }
                 }
+            }
+            if !had_deferred {
+                self.fresh_tables.insert(key, first);
             }
             made.push((slot, first * 32));
         }

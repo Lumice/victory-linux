@@ -863,7 +863,14 @@ fn wait_for(resource: usize, handle: u64) {
         }
         !ahead && slots.len() > MOST
     };
-    if many {
+    let Some(_held) = crate::resource::hold(resource as This) else {
+        WAITING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&resource);
+        return;
+    };
+    if many && !crate::resource::is_ahead_pending(resource as This) {
         // Makes it, and notes it made.
         let _ = crate::resource::host_copy(resource as This);
     } else if !crate::resource::host_waits(resource as This)
@@ -886,6 +893,13 @@ pub(crate) fn make_waiting() {
             texture_made(resource);
             continue;
         }
+        let Some(_held) = crate::resource::hold(resource as This) else {
+            WAITING
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&resource);
+            continue;
+        };
         let handles = WAITING
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -929,10 +943,16 @@ fn record(handle: u64, view: View) {
 /// The title released `resource`: the views naming it go stale.
 pub(crate) fn forget(resource: usize) {
     #[cfg(windows)]
-    WAITING
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&resource);
+    {
+        WAITING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&resource);
+        MADE_LATE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|&r| r != resource);
+    }
     let mut views = views_write();
     let Some(entries) = views.by_resource.remove(&resource) else {
         return;
