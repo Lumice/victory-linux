@@ -1306,6 +1306,10 @@ mod tests {
         let Some(host_dev) = crate::host::host() else {
             return;
         };
+        crate::host::verify_test_adapter(
+            &host_dev,
+            "copied_deferred_records_retype_null_descriptors_and_survive_gpu_reads",
+        );
         // SAFETY: private write-watched page released at the end of the test.
         let memory = unsafe {
             VirtualAlloc(
@@ -1460,10 +1464,10 @@ mod tests {
         for s in 0..=8 {
             assert!(!host_heap.made(s));
         }
-        assert_eq!(host_heap.null_spec(0), host::null_srv_structured(16));
+        assert_eq!(host_heap.null_spec(0), host::NULL_SRV_BUFFER);
         assert_eq!(host_heap.null_spec(1), host::null_srv_typed(2));
         assert_eq!(host_heap.null_spec(2), host::NULL_SRV_BUFFER);
-        assert_eq!(host_heap.null_spec(3), host::null_uav_structured(24));
+        assert_eq!(host_heap.null_spec(3), host::NULL_UAV_BUFFER);
         assert_eq!(host_heap.null_spec(4), host::null_uav_typed(42));
         assert_eq!(host_heap.null_spec(5), host::NULL_UAV_BUFFER);
         assert_eq!(host_heap.null_spec(6), host::NULL_UAV_3D);
@@ -1483,13 +1487,13 @@ mod tests {
         assert_eq!(host_heap.null_spec(8), host::NULL_SRV_2D);
         assert!(!host_heap.buffer_slots().contains(&8));
 
-        // Restore Slot 0 (Structured SRV) and Slot 7 (CBV) so slots 0..=7 match `RS`.
+        // Restore Slot 0 (Structured SRV -> Raw null) and Slot 7 (CBV) so slots 0..=7 match `RS`.
         create_placed_srv(std::ptr::null(), &buf_res, &buf_struct_srv, tmp_ptr);
         copy_slot(0, tmp_ptr as *const u8);
         create_cbv(std::ptr::null(), &[0x1000, 7, 256, 0], tmp_ptr);
         copy_slot(7, tmp_ptr as *const u8);
         sync_heaps();
-        assert_eq!(host_heap.null_spec(0), host::null_srv_structured(16));
+        assert_eq!(host_heap.null_spec(0), host::NULL_SRV_BUFFER);
         assert_eq!(host_heap.null_spec(7), host::NULL_CBV);
 
         // Execute a compute shader on the GPU reading directly from all eight
@@ -1497,12 +1501,10 @@ mod tests {
         const SHADER: &str = r#"
 #define RS "UAV(u4), DescriptorTable(SRV(t0, numDescriptors=3), UAV(u0, numDescriptors=4), CBV(b0))"
 RWByteAddressBuffer out_buf : register(u4);
-struct TestElem { uint4 v; };
-StructuredBuffer<TestElem> null_struct_srv : register(t0);
+ByteAddressBuffer null_struct_srv : register(t0);
 Buffer<float4> null_typed_srv : register(t1);
 ByteAddressBuffer null_raw_srv : register(t2);
-struct TestUav { uint a[6]; };
-RWStructuredBuffer<TestUav> null_struct_uav : register(u0);
+RWByteAddressBuffer null_struct_uav : register(u0);
 RWBuffer<uint> null_typed_uav : register(u1);
 RWByteAddressBuffer null_raw_uav : register(u2);
 RWTexture3D<uint> null_uav3d : register(u3);
@@ -1510,10 +1512,10 @@ cbuffer NullCbv : register(b0) { uint4 cval; };
 [RootSignature(RS)]
 [numthreads(1, 1, 1)]
 void main() {
-    uint v0 = null_struct_srv[0].v.x + asuint(null_typed_srv[0].x) + null_raw_srv.Load(0);
-    null_struct_uav[0].a[0] = 0x11111111u;
+    uint v0 = null_struct_srv.Load(0) + asuint(null_typed_srv[0].x) + null_raw_srv.Load(0);
+    null_struct_uav.Store(0, 0x11111111u);
     null_typed_uav[0] = 0x22222222u;
-    uint v1 = null_struct_uav[0].a[0] + null_typed_uav[0];
+    uint v1 = null_struct_uav.Load(0) + null_typed_uav[0];
     null_raw_uav.Store(0, 0x12345678u);
     null_uav3d[uint3(0, 0, 0)] = 0x87654321u;
     uint v2 = null_raw_uav.Load(0) + null_uav3d[uint3(0, 0, 0)] + cval.x;
@@ -1726,5 +1728,574 @@ void main() {
         // A size that does not match the count is not a placement.
         assert_eq!(create(desc, Placement { address, size: 7 }, &mut h), S_OK);
         assert_ne!(slot::<extern "system" fn(This) -> u64>(h, 0x48)(h), address);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn direct_mirror_then_zeroing_title_memory_resets_slot_on_sync_heaps() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        let Some(host_dev) = crate::host::host() else {
+            return;
+        };
+        crate::host::verify_test_adapter(
+            &host_dev,
+            "direct_mirror_then_zeroing_title_memory_resets_slot_on_sync_heaps",
+        );
+        // SAFETY: private write-watched page released at the end of the test.
+        let memory = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                crate::watch::PAGE,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        };
+        assert!(!memory.is_null());
+        let address = memory as u64;
+
+        let desc = HeapDesc {
+            kind: 0,
+            count: 8,
+            flags: 1,
+            nodes: 1,
+        };
+        let mut h = std::ptr::null();
+        assert_eq!(
+            create(
+                desc,
+                Placement {
+                    address,
+                    size: 8 * 32,
+                },
+                &mut h
+            ),
+            S_OK
+        );
+        let Some(host_heap) = heap(h).host() else {
+            slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
+            // SAFETY: owned allocation released after heap teardown.
+            unsafe { VirtualFree(memory, 0, MEM_RELEASE) };
+            return;
+        };
+
+        let reg_base = 0x7fe4_0000_0000u64;
+        let buf = crate::resource::test_address_resource(reg_base, 1, 256, 0);
+        let buf_res = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let mut srv_desc = [0u32; 16];
+        srv_desc[0] = 0; // DXGI_FORMAT_UNKNOWN
+        srv_desc[1] = 1; // D3D12_SRV_DIMENSION_BUFFER
+        srv_desc[4] = 4; // NumElements
+        srv_desc[5] = 16; // StructureByteStride
+        srv_desc[10] = (reg_base & 0xffff_ffff) as u32;
+        srv_desc[11] = (reg_base >> 32) as u32;
+
+        let mut tmp = [0u64; 4];
+        let tmp_ptr = tmp.as_mut_ptr() as u64;
+        create_placed_srv(std::ptr::null(), &buf_res, &srv_desc, tmp_ptr);
+
+        let write_slot = |slot_idx: usize, src: *const u8| {
+            // SAFETY: slots 0..8 lie inside the 4096-byte write-watched allocation.
+            unsafe { std::ptr::copy_nonoverlapping(src, memory.cast::<u8>().add(slot_idx * 32), 32) };
+        };
+
+        // Case A: unseen slot (`copied[0] == 0`) populated via direct `mirror()`, then zeroed before `sync_heaps()`.
+        write_slot(0, tmp_ptr as *const u8);
+        assert!(host_heap.mirror(0, address, false).is_some());
+        assert_eq!(host_heap.null_spec(0), host::NULL_SRV_BUFFER);
+        assert!(host_heap.buffer_slots().contains(&0));
+
+        write_slot(0, [0u8; 32].as_ptr());
+        sync_heaps();
+        assert!(!host_heap.made(0));
+        assert_eq!(host_heap.null_spec(0), host::NULL_SRV_2D);
+        assert!(!host_heap.buffer_slots().contains(&0));
+
+        // Case B: previously zero-fingerprinted slot (`copied[1] == print(zeros)`) populated via direct `mirror()`, then zeroed.
+        let one_rec = [1u8; 32];
+        let zero_rec = [0u8; 32];
+        assert!(host_heap.mirror_copied(1, address + 32, &one_rec));
+        assert!(host_heap.mirror_copied(1, address + 32, &zero_rec));
+        assert!(!host_heap.mirror_copied(1, address + 32, &zero_rec));
+
+        write_slot(1, tmp_ptr as *const u8);
+        assert!(host_heap.mirror(1, address + 32, false).is_some());
+        assert_eq!(host_heap.null_spec(1), host::NULL_SRV_BUFFER);
+        assert!(host_heap.buffer_slots().contains(&1));
+
+        write_slot(1, zero_rec.as_ptr());
+        assert!(
+            host_heap.mirror_copied(1, address + 32, &zero_rec),
+            "mirror_copied must not skip a slot dirtied by direct mirror() even if previously fingerprinted as zero"
+        );
+        assert!(!host_heap.made(1));
+        assert_eq!(host_heap.null_spec(1), host::NULL_SRV_2D);
+        assert!(!host_heap.buffer_slots().contains(&1));
+
+        crate::resource::test_release_resource(buf);
+        slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
+        // SAFETY: owned allocation released after heap teardown.
+        unsafe { VirtualFree(memory, 0, MEM_RELEASE) };
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn translated_gfx10_structured_shader_reads_zero_and_drops_writes_on_null_slots() {
+        use victory_shader::{FourCC, HwStage, RootType, emit::translate};
+        use windows::Win32::Graphics::Direct3D::ID3DBlob;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+
+        let Some(host_dev) = crate::host::host() else {
+            return;
+        };
+        crate::host::verify_test_adapter(
+            &host_dev,
+            "translated_gfx10_structured_shader_reads_zero_and_drops_writes_on_null_slots",
+        );
+
+        // Build a native GFX10 wave32 compute shader reading a structured SRV (stride=16) at
+        // descriptor table offset 0 dwords (slot 0) and writing `loaded.x + 1` to a structured
+        // UAV (stride=24) at table offset 8 dwords (slot 1), then translate it through victory-shader.
+        let container = {
+            const XDAT_OFFSET: usize = 0x18;
+            const KIND_NATIVE: u32 = 0x0d;
+            const XBCH_VERSION: u32 = 3;
+            const FSSM_VERSION: u32 = 0x101;
+            const FSSM_HEADER: usize = 0x10;
+            const GRAPHICS_SLOT_COUNT: u64 = 6;
+            const ABSENT: u64 = 0xDEAD_BEEF_DEAD_BEEF;
+            const RECORD_SIZE: u64 = 0x54;
+            const STAGE_DATA: usize = 0x14c + 8 * (4 + 10 * 10 * 4);
+            const CS_SLOT: usize = 0x60;
+            const FLAG_WAVE32: u32 = 1 << 5;
+            const CS_RSRC2: usize = 0x24;
+            const CS_THREADS: usize = 0x28;
+
+            let words: &[u32] = &[
+                0xBE81_0380, // s_mov_b32 s1, 0
+                0xF408_0200,
+                0xFA00_0000, // s_load_dwordx4 s[8:11], s[0:1], 0x0
+                0xF408_0300,
+                0xFA00_0020, // s_load_dwordx4 s[12:15], s[0:1], 0x20
+                0x7E0E_0280, // v_mov_b32 v7, 0
+                0xE034_1000,
+                0x8002_0107, // buffer_load_dwordx2 v[1:2], v7, s[8:11], 0 offen
+                0x4A02_0281, // v_add_nc_u32 v1, 1, v1
+                0xE070_1000,
+                0x8003_0107, // buffer_store_dword v1, v7, s[12:15], 0 offen
+                0xBF81_0000, // s_endpgm
+            ];
+            let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+
+            let mut payload = GRAPHICS_SLOT_COUNT.to_le_bytes().to_vec();
+            payload.resize(CS_SLOT + 8, 0);
+            for slot_at in [0x08usize, 0x10, 0x18, 0x20, 0x28, 0x30, 0x48, CS_SLOT] {
+                payload[slot_at..slot_at + 8].copy_from_slice(&ABSENT.to_le_bytes());
+            }
+            let record = payload.len() as u64;
+            payload[CS_SLOT..CS_SLOT + 8].copy_from_slice(&record.to_le_bytes());
+            let code_at = record + RECORD_SIZE + STAGE_DATA as u64;
+            payload.extend_from_slice(&code_at.to_le_bytes());
+            payload.extend_from_slice(&(code.len() as u64).to_le_bytes());
+            payload.extend_from_slice(&0u32.to_le_bytes());
+            payload.extend_from_slice(&FLAG_WAVE32.to_le_bytes());
+            payload.resize(record as usize + 0x50, 0);
+            payload.extend_from_slice(&(28u32 | (31 << 20)).to_le_bytes());
+
+            let stage_base = payload.len();
+            payload.resize(stage_base + STAGE_DATA, 0);
+            for mrt in 0..8usize {
+                let at = stage_base + 0x14c + mrt * (4 + 10 * 10 * 4);
+                payload[at..at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+            }
+            payload[stage_base + CS_RSRC2..][..4].copy_from_slice(&2u32.to_le_bytes());
+            for (k, v) in [1u32, 1, 1].into_iter().enumerate() {
+                payload[stage_base + CS_THREADS + k * 4..][..4].copy_from_slice(&v.to_le_bytes());
+            }
+            payload.extend_from_slice(&code);
+
+            let layout_at = payload.len() as u64;
+            // RootParam::Table { offset=0, sgprs=1, base=0, user_data=0, slot=0 }
+            for v in [3u32, 0, 1, 0] {
+                payload.extend_from_slice(&v.to_le_bytes());
+            }
+            payload.extend_from_slice(&[0u8, 0, 0, 0]);
+            let used_at = payload.len() as u64;
+            // SRV t0: structured stride=16 at offset 0 dwords
+            payload.extend_from_slice(&[0u8, 3, 0, 0]);
+            for v in [0u32, 0, 16] {
+                payload.extend_from_slice(&v.to_le_bytes());
+            }
+            payload.extend_from_slice(&[4u8, 0, 0, 0]);
+            // UAV u0: structured stride=24 at offset 8 dwords
+            payload.extend_from_slice(&[3u8, 3, 0, 0]);
+            for v in [8u32, 0, 24] {
+                payload.extend_from_slice(&v.to_le_bytes());
+            }
+            payload.extend_from_slice(&[4u8, 0, 0, 0]);
+
+            let r = record as usize;
+            payload[r + 0x28..r + 0x30].copy_from_slice(&layout_at.to_le_bytes());
+            payload[r + 0x30..r + 0x38].copy_from_slice(&used_at.to_le_bytes());
+            payload[r + 0x38..r + 0x3c].copy_from_slice(&1u32.to_le_bytes());
+            payload[r + 0x3c..r + 0x40].copy_from_slice(&2u32.to_le_bytes());
+
+            let mut fssm = b"FSSM".to_vec();
+            fssm.extend_from_slice(&FSSM_VERSION.to_le_bytes());
+            fssm.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+            fssm.extend_from_slice(&payload);
+            assert_eq!(fssm.len(), FSSM_HEADER + payload.len());
+
+            let mut comp = vec![0u8; zlib_rs::compress_bound(fssm.len())];
+            let (stream, rc) =
+                zlib_rs::compress_slice(&mut comp, &fssm, zlib_rs::DeflateConfig::new(6));
+            assert_eq!(rc, zlib_rs::ReturnCode::Ok);
+            let mut xbch = b"XBCH".to_vec();
+            xbch.extend_from_slice(&XBCH_VERSION.to_le_bytes());
+            xbch.extend_from_slice(&(stream.len() as u64).to_le_bytes());
+            xbch.extend_from_slice(&(fssm.len() as u64).to_le_bytes());
+            xbch.extend_from_slice(stream);
+
+            let mut dxil_part = vec![0u8; XDAT_OFFSET];
+            dxil_part.extend_from_slice(b"XDAT");
+            dxil_part.extend_from_slice(&1u32.to_le_bytes());
+            dxil_part.extend_from_slice(&0x24u32.to_le_bytes());
+            let off = (dxil_part.len() + 12) as u32;
+            for v in [KIND_NATIVE, off, xbch.len() as u32] {
+                dxil_part.extend_from_slice(&v.to_le_bytes());
+            }
+            dxil_part.extend_from_slice(&xbch);
+            let table = 32usize + 4;
+            let total = table + 8 + dxil_part.len();
+            let mut dxbc = Vec::with_capacity(total);
+            dxbc.extend_from_slice(b"DXBC");
+            dxbc.extend_from_slice(&[0u8; 16]);
+            dxbc.extend_from_slice(&1u16.to_le_bytes());
+            dxbc.extend_from_slice(&0u16.to_le_bytes());
+            dxbc.extend_from_slice(&(total as u32).to_le_bytes());
+            dxbc.extend_from_slice(&1u32.to_le_bytes());
+            dxbc.extend_from_slice(&(table as u32).to_le_bytes());
+            dxbc.extend_from_slice(&FourCC::DXIL.0);
+            dxbc.extend_from_slice(&(dxil_part.len() as u32).to_le_bytes());
+            dxbc.extend_from_slice(&dxil_part);
+            dxbc
+        };
+
+        let host_shader =
+            translate(&container).expect("translate GFX10 structured compute shader");
+        assert_eq!(host_shader.stage, HwStage::Cs);
+
+        // SAFETY: plain D3D12 root signature + compute PSO for the translated DXIL.
+        let (root, pso): (ID3D12RootSignature, ID3D12PipelineState) = unsafe {
+            let mut params = vec![D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Constants: D3D12_ROOT_CONSTANTS {
+                        ShaderRegister: 0,
+                        RegisterSpace: victory_shader::emit::USER_DATA_SPACE,
+                        Num32BitValues: host_shader.user_data_dwords().max(1),
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            }];
+            let mut views: Vec<(u8, u8)> = host_shader
+                .root_cbvs
+                .iter()
+                .map(|&r| (r, 0))
+                .chain(host_shader.root_srvs.iter().map(|&r| (r, 1)))
+                .chain(host_shader.root_uavs.iter().map(|&r| (r, 2)))
+                .collect();
+            views.sort_unstable();
+            views.dedup();
+            for (slot_idx, kind) in views {
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: match kind {
+                        1 => D3D12_ROOT_PARAMETER_TYPE_SRV,
+                        2 => D3D12_ROOT_PARAMETER_TYPE_UAV,
+                        _ => D3D12_ROOT_PARAMETER_TYPE_CBV,
+                    },
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                            ShaderRegister: u32::from(slot_idx),
+                            RegisterSpace: victory_shader::emit::ROOT_CBV_SPACE,
+                            Flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE,
+                        },
+                    },
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                });
+            }
+            let rs_desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+                Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+                Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+                    Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                        NumParameters: params.len() as u32,
+                        pParameters: params.as_ptr(),
+                        NumStaticSamplers: 0,
+                        pStaticSamplers: std::ptr::null(),
+                        Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+                            | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
+                    },
+                },
+            };
+            let mut blob: Option<ID3DBlob> = None;
+            let mut err: Option<ID3DBlob> = None;
+            D3D12SerializeVersionedRootSignature(&rs_desc, &mut blob, Some(&mut err))
+                .expect("serialize translated root signature");
+            let blob = blob.expect("root signature blob");
+            let bytes = std::slice::from_raw_parts(
+                blob.GetBufferPointer().cast::<u8>(),
+                blob.GetBufferSize(),
+            );
+            let root: ID3D12RootSignature =
+                host_dev.device.CreateRootSignature(0, bytes).expect("root signature");
+            let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: host_shader.dxil.as_ptr().cast(),
+                    BytecodeLength: host_shader.dxil.len(),
+                },
+                ..Default::default()
+            };
+            let pso = host_dev
+                .device
+                .CreateComputePipelineState(&pso_desc)
+                .expect("translated compute PSO");
+            (root, pso)
+        };
+
+        // Allocate placed heap + sync deferred structured SRV (slot 0) and structured UAV (slot 3).
+        // SAFETY: private write-watched page released at the end of the test.
+        let memory = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                crate::watch::PAGE,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        };
+        assert!(!memory.is_null());
+        let address = memory as u64;
+
+        let desc = HeapDesc {
+            kind: 0,
+            count: 8,
+            flags: 1,
+            nodes: 1,
+        };
+        let mut h = std::ptr::null();
+        assert_eq!(
+            create(
+                desc,
+                Placement {
+                    address,
+                    size: 8 * 32,
+                },
+                &mut h
+            ),
+            S_OK
+        );
+        let host_heap = heap(h).host().expect("placed heap host");
+
+        let buf_res = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let mut struct_srv = [0u32; 16];
+        (struct_srv[0], struct_srv[1], struct_srv[4], struct_srv[5], struct_srv[10], struct_srv[11]) =
+            (0, 1, 4, 16, 0x0000_0000, 0x100);
+        let mut struct_uav = [0u32; 16];
+        (struct_uav[0], struct_uav[1], struct_uav[4], struct_uav[5], struct_uav[10], struct_uav[11]) =
+            (0, 1, 4, 24, 0x0001_0000, 0x100);
+        let mut tmp = [0u64; 4];
+        let tmp_ptr = tmp.as_mut_ptr() as u64;
+        let write_slot = |slot_idx: usize, src: *const u8| {
+            // SAFETY: slots 0..8 lie inside the 4096-byte write-watched allocation.
+            unsafe { std::ptr::copy_nonoverlapping(src, memory.cast::<u8>().add(slot_idx * 32), 32) };
+        };
+
+        // Slot 0 = deferred structured SRV (NULL_SRV_BUFFER), Slot 3 = deferred structured UAV (NULL_UAV_BUFFER).
+        create_placed_srv(std::ptr::null(), &buf_res, &struct_srv, tmp_ptr);
+        write_slot(0, tmp_ptr as *const u8);
+        create_placed_uav(std::ptr::null(), &buf_res, &struct_uav, tmp_ptr);
+        write_slot(3, tmp_ptr as *const u8);
+        sync_heaps();
+        assert_eq!(host_heap.null_spec(0), host::NULL_SRV_BUFFER);
+        assert_eq!(host_heap.null_spec(3), host::NULL_UAV_BUFFER);
+
+        let make_buf = |heap_type: D3D12_HEAP_TYPE, flags: D3D12_RESOURCE_FLAGS, state: D3D12_RESOURCE_STATES| -> ID3D12Resource {
+            let hp = D3D12_HEAP_PROPERTIES {
+                Type: heap_type,
+                ..Default::default()
+            };
+            let bd = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: 256,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: flags,
+                ..Default::default()
+            };
+            let mut res: Option<ID3D12Resource> = None;
+            // SAFETY: standard committed buffer creation.
+            unsafe {
+                host_dev
+                    .device
+                    .CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, state, None, &mut res)
+                    .expect("committed buffer");
+            }
+            res.expect("buffer resource")
+        };
+
+        let init_buf = make_buf(
+            D3D12_HEAP_TYPE_UPLOAD,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+        );
+        let in_buf = make_buf(
+            D3D12_HEAP_TYPE_UPLOAD,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+        );
+        let out_buf = make_buf(
+            D3D12_HEAP_TYPE_DEFAULT,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        );
+        let rb_buf = make_buf(
+            D3D12_HEAP_TYPE_READBACK,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        );
+
+        // Initialize `out_buf` to sentinel `0xDEAD_BEEF`, and `in_buf` to `0x1111_0000`.
+        // SAFETY: CPU upload buffers mapped only for initialization before GPU submission.
+        unsafe {
+            let mut p = std::ptr::null_mut();
+            init_buf.Map(0, None, Some(&mut p)).expect("map init");
+            p.cast::<[u32; 4]>().write([0xDEAD_BEEF, 0xCAFE_BABE, 0, 0]);
+            init_buf.Unmap(0, None);
+            in_buf.Map(0, None, Some(&mut p)).expect("map in");
+            p.cast::<[u32; 4]>().write([0x1111_0000, 0, 0, 0]);
+            in_buf.Unmap(0, None);
+
+            // Slot 1 = live Raw UAV on `out_buf`; Slot 2 = live Raw SRV on `in_buf`.
+            let uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV {
+                        NumElements: 4,
+                        Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                        ..Default::default()
+                    },
+                },
+            };
+            host_dev
+                .device
+                .CreateUnorderedAccessView(Some(&out_buf), None::<&ID3D12Resource>, Some(&uav_desc), host_heap.cpu(1));
+            let srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_SRV {
+                        NumElements: 4,
+                        Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                        ..Default::default()
+                    },
+                },
+            };
+            host_dev
+                .device
+                .CreateShaderResourceView(Some(&in_buf), Some(&srv_desc), host_heap.cpu(2));
+        }
+
+        let user_data_for = |table_base_bytes: u32| -> Vec<u32> {
+            let mut values = vec![0u32; host_shader.user_data_dwords().max(1) as usize];
+            for u in &host_shader.user_data {
+                if u.root == RootType::Table && u.slot == 0 {
+                    values[u.index as usize] = table_base_bytes;
+                }
+            }
+            values
+        };
+        let ud0 = user_data_for(0); // slot 0 (NULL_SRV_BUFFER), slot 1 (out_buf)
+        let ud1 = user_data_for(2 * 32); // slot 2 (in_buf), slot 3 (NULL_UAV_BUFFER)
+
+        let list = host_dev.new_list().expect("host list");
+        // SAFETY: valid D3D12 resources, translated root signature, PSO, and barriers.
+        unsafe {
+            let to_uav = D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: std::mem::transmute_copy(&out_buf),
+                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        StateBefore: D3D12_RESOURCE_STATE_COPY_DEST,
+                        StateAfter: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    }),
+                },
+            };
+            let to_copy = D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: std::mem::transmute_copy(&out_buf),
+                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    }),
+                },
+            };
+            list.list.CopyResource(&out_buf, &init_buf);
+            list.list.ResourceBarrier(&[to_uav]);
+            list.list.SetDescriptorHeaps(&[Some(host_heap.heap.clone())]);
+            list.list.SetComputeRootSignature(&root);
+            list.list.SetPipelineState(&pso);
+
+            // Dispatch 1: reads NULL_SRV_BUFFER (returns 0), adds 1, writes 1 into `out_buf`.
+            list.list.SetComputeRoot32BitConstants(0, ud0.len() as u32, ud0.as_ptr().cast(), 0);
+            list.list.Dispatch(1, 1, 1);
+
+            // Dispatch 2: reads live `in_buf` (0x1111_0000), drops write onto NULL_UAV_BUFFER cleanly.
+            list.list.SetComputeRoot32BitConstants(0, ud1.len() as u32, ud1.as_ptr().cast(), 0);
+            list.list.Dispatch(1, 1, 1);
+
+            list.list.ResourceBarrier(&[to_copy]);
+            list.list.CopyResource(&rb_buf, &out_buf);
+        }
+        list.close();
+        host_dev.execute(&[&list]);
+
+        // SAFETY: GPU work completed in `execute()`, readback is readable.
+        let result = unsafe {
+            let mut p = std::ptr::null_mut();
+            rb_buf.Map(0, None, Some(&mut p)).expect("map readback");
+            let vals = p.cast::<[u32; 4]>().read();
+            rb_buf.Unmap(0, None);
+            assert!(host_dev.device.GetDeviceRemovedReason().is_ok());
+            vals
+        };
+        assert_eq!(result[0], 1, "expected 0 (from NULL_SRV_BUFFER) + 1 = 1, got {result:#x?}");
+        assert_eq!(result[1], 0xCAFE_BABE);
+
+        drop(rb_buf);
+        drop(out_buf);
+        drop(in_buf);
+        drop(init_buf);
+        drop(pso);
+        drop(root);
+        slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
+        // SAFETY: allocation belongs to this test and the placed heap was released above.
+        unsafe { VirtualFree(memory, 0, MEM_RELEASE) };
     }
 }

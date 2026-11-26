@@ -529,6 +529,7 @@ mod tests {
         let Some(host) = crate::host::host() else {
             return;
         };
+        crate::host::verify_test_adapter(&host, "ambient_pass_builds");
         super::make(&host.device).expect("the ambient pass");
     }
 
@@ -543,6 +544,10 @@ mod tests {
         let Some(host) = crate::host::host() else {
             return;
         };
+        crate::host::verify_test_adapter(
+            &host,
+            "ambient_executes_and_isolates_descriptors_across_chunk_wrap",
+        );
         let pass = super::make(&host.device).expect("the ambient pass");
         let n = super::CHUNK_PAIRS as usize + 16;
         let tex_heap = D3D12_HEAP_PROPERTIES {

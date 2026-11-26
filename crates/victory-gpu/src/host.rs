@@ -856,6 +856,39 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
 }
 
 #[cfg(test)]
+pub(crate) fn verify_test_adapter(host: &Host, test_name: &str) {
+    // SAFETY: plain DXGI adapter query on a live device LUID.
+    let (luid, desc) = unsafe {
+        let luid = host.device.GetAdapterLuid();
+        let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))
+            .expect("DXGI factory for test adapter check");
+        let desc = factory
+            .EnumAdapterByLuid::<IDXGIAdapter1>(luid)
+            .expect("adapter for host device LUID")
+            .GetDesc1()
+            .expect("DXGI adapter description");
+        (luid, desc)
+    };
+    let name_len = desc
+        .Description
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(desc.Description.len());
+    let adapter_name = String::from_utf16_lossy(&desc.Description[..name_len]);
+    eprintln!(
+        "{test_name}: D3D12 adapter={adapter_name:?} vendor={:#06x} device={:#06x} luid=({:#x},{:#x}) flags={:#x}",
+        desc.VendorId, desc.DeviceId, luid.HighPart, luid.LowPart, desc.Flags
+    );
+    if std::env::var_os("VICTORY_TEST_ON_CARD").is_some_and(|v| v == "1") {
+        assert_eq!(
+            desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32,
+            0,
+            "{test_name} ran on software adapter {adapter_name:?} under VICTORY_TEST_ON_CARD=1"
+        );
+    }
+}
+
+#[cfg(test)]
 mod tests {
     #[test]
     fn sparse_copies_preserve_islands_and_observe_remaps() {

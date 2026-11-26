@@ -2246,10 +2246,16 @@ pub(crate) fn default_view_dimensions(this: This) -> Option<(u32, u32)> {
         D3D12_UAV_DIMENSION_TEXTURE1DARRAY, D3D12_UAV_DIMENSION_TEXTURE2D,
         D3D12_UAV_DIMENSION_TEXTURE2DARRAY, D3D12_UAV_DIMENSION_TEXTURE3D,
     };
-    if this.is_null() || !textures().contains(&(this as usize)) {
+    if this.is_null() {
         return None;
     }
-    let desc = resource(this).desc;
+    let desc = {
+        let live = textures();
+        if !live.contains(&(this as usize)) {
+            return None;
+        }
+        resource(this).desc
+    };
     const TEXTURE_1D: u32 = 2;
     const TEXTURE_2D: u32 = 3;
     let array = desc.depth_or_array_size > 1;
@@ -2373,13 +2379,22 @@ pub(crate) fn test_release_resource(this: This) {
     object::slot::<extern "system" fn(This) -> u32>(this, 0x10)(this);
 }
 
-/// A buffer's host memory and size; `None` for textures.
+static LIVE_BUFFERS: std::sync::Mutex<std::collections::BTreeMap<usize, (usize, u64)>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn live_buffers(
+) -> std::sync::MutexGuard<'static, std::collections::BTreeMap<usize, (usize, u64)>> {
+    LIVE_BUFFERS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A buffer's host memory and size; `None` for textures or stale pointers.
 pub(crate) fn buffer_bytes(this: This) -> Option<(*mut u8, u64)> {
     if this.is_null() {
         return None;
     }
-    let r = resource(this);
-    (r.desc.dimension == BUFFER).then(|| (r.data(), r.desc.width))
+    live_buffers()
+        .get(&(this as usize))
+        .map(|&(data, width)| (data as *mut u8, width))
 }
 
 impl Resource {
@@ -2452,9 +2467,10 @@ fn hand_out_resource(
             let _ = hosted(at as This, true);
         }
     }
-    #[cfg(windows)]
     if desc.dimension == BUFFER {
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
+        live_buffers().insert(at, (resource.data() as usize, desc.width));
+        #[cfg(windows)]
         crate::shadow::register(at, resource.data() as u64, desc.width);
     }
     object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
@@ -2465,15 +2481,18 @@ impl Drop for Resource {
     fn drop(&mut self) {
         // Out of the table of textures first: the sweep looks at the ones
         // in it, under its lock.
+        let at = std::ptr::from_ref::<Resource>(self) as usize;
         if self.desc.dimension != BUFFER {
-            textures().remove(&(std::ptr::from_ref::<Resource>(self) as usize));
+            textures().remove(&at);
             if !fills(&self.desc) {
                 let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
-                let at = self.data() as u64;
-                if targets.get(&at) == Some(&(std::ptr::from_ref::<Resource>(self) as usize)) {
-                    targets.remove(&at);
+                let data = self.data() as u64;
+                if targets.get(&data) == Some(&at) {
+                    targets.remove(&data);
                 }
             }
+        } else {
+            live_buffers().remove(&at);
         }
         let made = self
             .host
@@ -2506,13 +2525,10 @@ impl Drop for Resource {
                 crate::host::retire(twin);
             }
         }
-        crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
-        crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
+        crate::texture::forget(at);
+        crate::descriptor::forget(at);
         if self.desc.dimension == BUFFER {
-            crate::shadow::unregister(
-                std::ptr::from_ref::<Resource>(self) as usize,
-                self.data() as u64,
-            );
+            crate::shadow::unregister(at, self.data() as u64);
         }
     }
 }

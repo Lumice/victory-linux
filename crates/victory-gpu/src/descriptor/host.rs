@@ -50,11 +50,9 @@ const TAG_SRV_3D: u8 = 7;
 const TAG_SRV_CUBE: u8 = 8;
 const TAG_SRV_CUBE_ARRAY: u8 = 9;
 const TAG_SRV_BUFFER_RAW: u8 = 10;
-const TAG_SRV_BUFFER_STRUCTURED: u8 = 11;
 const TAG_SRV_BUFFER_TYPED: u8 = 12;
 const TAG_CBV: u8 = 13;
 const TAG_UAV_BUFFER_RAW: u8 = 14;
-const TAG_UAV_BUFFER_STRUCTURED: u8 = 15;
 const TAG_UAV_BUFFER_TYPED: u8 = 16;
 const TAG_UAV_1D: u8 = 17;
 const TAG_UAV_1D_ARRAY: u8 = 18;
@@ -63,6 +61,7 @@ const TAG_UAV_3D: u8 = 20;
 const TAG_UAV_2D: u8 = 21;
 
 const NULL_NONE: u32 = null_tag(TAG_NONE);
+const COPIED_DIRTY: u64 = 2;
 #[cfg(test)]
 pub(crate) const NULL_SRV_2D: u32 = null_tag(TAG_SRV_2D);
 #[cfg(not(test))]
@@ -84,16 +83,8 @@ pub(crate) const NULL_UAV_3D: u32 = null_tag(TAG_UAV_3D);
 #[cfg(not(test))]
 const NULL_UAV_3D: u32 = null_tag(TAG_UAV_3D);
 #[cfg(test)]
-pub(crate) const fn null_srv_structured(stride: u32) -> u32 {
-    null_with(TAG_SRV_BUFFER_STRUCTURED, stride)
-}
-#[cfg(test)]
 pub(crate) const fn null_srv_typed(format: u32) -> u32 {
     null_with(TAG_SRV_BUFFER_TYPED, format)
-}
-#[cfg(test)]
-pub(crate) const fn null_uav_structured(stride: u32) -> u32 {
-    null_with(TAG_UAV_BUFFER_STRUCTURED, stride)
 }
 #[cfg(test)]
 pub(crate) const fn null_uav_typed(format: u32) -> u32 {
@@ -1605,8 +1596,12 @@ impl HostHeap {
         let now = (frame as u32).wrapping_add(1) & !TABLED_READ;
         let old = stamp.load(Relaxed);
         if !read {
-            if old & !TABLED_READ != now {
-                stamp.store(now, Release);
+            let mut cur = old;
+            while cur & !TABLED_READ != now {
+                match stamp.compare_exchange_weak(cur, now, Release, Relaxed) {
+                    Ok(_) => break,
+                    Err(actual) => cur = actual,
+                }
             }
             return;
         }
@@ -2069,7 +2064,7 @@ impl HostHeap {
         };
     }
 
-    fn cpu(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+    pub(crate) fn cpu(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
         D3D12_CPU_DESCRIPTOR_HANDLE {
             ptr: self.cpu + index as usize * self.step as usize,
         }
@@ -2127,7 +2122,13 @@ impl HostHeap {
             }
             *last = print;
         }
-        self.mirror_words(index, handle, record_header(record).unwrap_or([0; 3]), false);
+        self.mirror_words_from(
+            index,
+            handle,
+            record_header(record).unwrap_or([0; 3]),
+            false,
+            true,
+        );
         true
     }
 
@@ -2211,7 +2212,9 @@ impl HostHeap {
                 let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
                 for &(index, handle, words) in due.iter() {
                     let batch = Some(&mut changed);
-                    self.mirror_words_with_made(&mut made, index, handle, words, false, true, batch);
+                    self.mirror_words_with_made(
+                        &mut made, index, handle, words, false, true, true, batch,
+                    );
                 }
             }
             if !changed.is_empty() {
@@ -2258,9 +2261,19 @@ impl HostHeap {
             // SAFETY: the handle is a descriptor slot in title memory.
             unsafe { (handle as *const [u32; 3]).read_unaligned() }
         };
-        self.mirror_words_with_made(&mut made, index, handle, words, for_draw, record_change, None)
+        self.mirror_words_with_made(
+            &mut made,
+            index,
+            handle,
+            words,
+            for_draw,
+            record_change,
+            false,
+            None,
+        )
     }
 
+    #[cfg(test)]
     fn mirror_words(
         &self,
         index: u32,
@@ -2268,9 +2281,39 @@ impl HostHeap {
         words: [u32; 3],
         for_draw: bool,
     ) -> Option<View> {
+        self.mirror_words_from(index, handle, words, for_draw, false)
+    }
+
+    fn mirror_words_from(
+        &self,
+        index: u32,
+        handle: u64,
+        words: [u32; 3],
+        for_draw: bool,
+        from_copied: bool,
+    ) -> Option<View> {
         let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
-        self.mirror_words_with_made(&mut made, index, handle, words, for_draw, true, None)
-            .map(|(view, _)| view)
+        self.mirror_words_with_made(
+            &mut made,
+            index,
+            handle,
+            words,
+            for_draw,
+            true,
+            from_copied,
+            None,
+        )
+        .map(|(view, _)| view)
+    }
+
+    fn mark_copied_dirty(&self, index: u32) {
+        let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        if copied.is_empty() {
+            copied.resize(self.count as usize, 0);
+        }
+        if let Some(last) = copied.get_mut(index as usize) {
+            *last = COPIED_DIRTY;
+        }
     }
 
     fn mirror_words_with_made(
@@ -2281,6 +2324,7 @@ impl HostHeap {
         [tag, i, generation]: [u32; 3],
         for_draw: bool,
         record_change: bool,
+        from_copied: bool,
         mut batch: Option<&mut Vec<u32>>,
     ) -> Option<(View, Option<BufferCopy>)> {
         if index >= self.count {
@@ -2307,18 +2351,24 @@ impl HostHeap {
                 made[index as usize] = 0;
                 self.make_null(index);
                 let _ = self.note_buffer_into(index, None, false, record_change, batch);
+                if !from_copied {
+                    self.mark_copied_dirty(index);
+                }
             } else {
-                if !self.sampler && self.null_spec(index) != NULL_SRV_2D {
+                let retyped = !self.sampler && self.null_spec(index) != NULL_SRV_2D;
+                if retyped {
                     self.make_null(index);
                 }
-                if for_draw
-                    || self.slot_may(
-                        index,
-                        SLOT_IN_TEXTURES | SLOT_IN_PLACED | SLOT_IN_BUFFERS,
-                    )
-                {
+                let tracked = self.slot_may(
+                    index,
+                    SLOT_IN_TEXTURES | SLOT_IN_PLACED | SLOT_IN_BUFFERS,
+                );
+                if for_draw || tracked {
                     // Left for later or previously noted and stale since: out of the sets and the stride table.
                     let _ = self.note_buffer_into(index, None, false, record_change, batch);
+                }
+                if !from_copied && (retyped || tracked) {
+                    self.mark_copied_dirty(index);
                 }
             }
             return None;
@@ -2326,6 +2376,9 @@ impl HostHeap {
         // The copy the make resolved for a buffer view, if it made one.
         let mut resolved = None;
         if made[index as usize] != key {
+            if !from_copied {
+                self.mark_copied_dirty(index);
+            }
             // Views of other textures in the memory this one describes
             // are stale: their host slots read nothing from here on, and
             // let go of the host copies they held.
@@ -3400,8 +3453,8 @@ fn keep_views() -> bool {
 }
 
 /// Whether both are shader views of one texture the title placed in
-/// memory: the same address and the same resource description, whatever
-/// part of it each shows.
+/// memory: the same address, resource description, and view dimension,
+/// whatever part of it each shows.
 fn same_placed_texture(a: &View, b: &View) -> bool {
     match (a, b) {
         (View::Placed(false, resource, desc), View::Placed(false, other, other_desc)) => {
@@ -3476,13 +3529,18 @@ fn buffer_format_supported(format: DXGI_FORMAT, uav: bool) -> bool {
 
 fn buffer_null_srv(words: &[u32; 10]) -> u32 {
     let d = srv_desc(words);
-    // SAFETY: a buffer SRV's union member.
+    if d.ViewDimension != D3D12_SRV_DIMENSION_BUFFER {
+        return NULL_SRV_BUFFER;
+    }
+    // SAFETY: `ViewDimension` is `D3D12_SRV_DIMENSION_BUFFER`.
     let b = unsafe { d.Anonymous.Buffer };
-    if b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0 {
+    if b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0 || b.StructureByteStride > 0 {
         NULL_SRV_BUFFER
-    } else if b.StructureByteStride > 0 && b.StructureByteStride <= NULL_PARAM_MASK {
-        null_with(TAG_SRV_BUFFER_STRUCTURED, b.StructureByteStride)
-    } else if (d.Format.0 as u32) <= NULL_PARAM_MASK && buffer_format_supported(d.Format, false) {
+    } else if (d.Format.0 as u32) <= NULL_PARAM_MASK
+        && crate::resource::element(d.Format.0 as u32)
+            .is_some_and(|(bytes, block)| bytes > 0 && block == 1)
+        && buffer_format_supported(d.Format, false)
+    {
         null_with(TAG_SRV_BUFFER_TYPED, d.Format.0 as u32)
     } else {
         NULL_SRV_BUFFER
@@ -3491,13 +3549,18 @@ fn buffer_null_srv(words: &[u32; 10]) -> u32 {
 
 fn buffer_null_uav(words: &[u32; 10]) -> u32 {
     let d = uav_desc(words);
-    // SAFETY: a buffer UAV's union member.
+    if d.ViewDimension != D3D12_UAV_DIMENSION_BUFFER {
+        return NULL_UAV_BUFFER;
+    }
+    // SAFETY: `ViewDimension` is `D3D12_UAV_DIMENSION_BUFFER`.
     let b = unsafe { d.Anonymous.Buffer };
-    if b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0 {
+    if b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0 || b.StructureByteStride > 0 {
         NULL_UAV_BUFFER
-    } else if b.StructureByteStride > 0 && b.StructureByteStride <= NULL_PARAM_MASK {
-        null_with(TAG_UAV_BUFFER_STRUCTURED, b.StructureByteStride)
-    } else if (d.Format.0 as u32) <= NULL_PARAM_MASK && buffer_format_supported(d.Format, true) {
+    } else if (d.Format.0 as u32) <= NULL_PARAM_MASK
+        && crate::resource::element(d.Format.0 as u32)
+            .is_some_and(|(bytes, block)| bytes > 0 && block == 1)
+        && buffer_format_supported(d.Format, true)
+    {
         null_with(TAG_UAV_BUFFER_TYPED, d.Format.0 as u32)
     } else {
         NULL_UAV_BUFFER
@@ -3591,27 +3654,6 @@ fn null_of_spec(spec: u32, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         TAG_SRV_CUBE => null_like(&srv_words(9), at),
         TAG_SRV_CUBE_ARRAY => null_like(&srv_words(10), at),
         TAG_SRV_BUFFER_RAW => null_buffer_view(at),
-        TAG_SRV_BUFFER_STRUCTURED => {
-            let Some(host) = host() else { return };
-            let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                Format: DXGI_FORMAT_UNKNOWN,
-                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
-                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                    Buffer: D3D12_BUFFER_SRV {
-                        FirstElement: 0,
-                        NumElements: 1,
-                        StructureByteStride: param.max(1),
-                        Flags: D3D12_BUFFER_SRV_FLAG_NONE,
-                    },
-                },
-            };
-            // SAFETY: a slot of our heap; a null resource is allowed with a desc.
-            unsafe {
-                host.device
-                    .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at)
-            };
-        }
         TAG_SRV_BUFFER_TYPED => {
             let Some(host) = host() else { return };
             let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -3640,7 +3682,6 @@ fn null_of_spec(spec: u32, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
             unsafe { host.device.CreateConstantBufferView(Some(&desc), at) };
         }
         TAG_UAV_BUFFER_RAW
-        | TAG_UAV_BUFFER_STRUCTURED
         | TAG_UAV_BUFFER_TYPED
         | TAG_UAV_1D
         | TAG_UAV_1D_ARRAY
@@ -3656,17 +3697,6 @@ fn null_of_spec(spec: u32, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
                         Buffer: D3D12_BUFFER_UAV {
                             NumElements: 1,
                             Flags: D3D12_BUFFER_UAV_FLAG_RAW,
-                            ..Default::default()
-                        },
-                    },
-                },
-                TAG_UAV_BUFFER_STRUCTURED => D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                    Format: DXGI_FORMAT_UNKNOWN,
-                    ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
-                        Buffer: D3D12_BUFFER_UAV {
-                            NumElements: 1,
-                            StructureByteStride: param.max(1),
                             ..Default::default()
                         },
                     },
@@ -3905,9 +3935,9 @@ mod tests {
         let Some(heap) = HostHeap::new(false, 4) else {
             return;
         };
-        let backing = vec![0u8; 64 * 1024];
+        let backing = vec![0u8; 128 * 1024];
         let addr = backing.as_ptr() as u64;
-        let texture = [3, 0, 0, 0, 4, 0, 4, 0x1_0001, 28, 1, 0, 0x105, 0, 0];
+        let texture = [3, 0, 0, 0, 4, 0, 4, 0x1_0002, 28, 1, 0, 0x105, 0, 0];
         let mut tmp = [0u64; 4];
         let tmp_ptr = tmp.as_mut_ptr() as u64;
         let read_words = || {
@@ -3937,7 +3967,8 @@ mod tests {
         // 2) Even if a live 2DArray placed view is made (`null_spec == NULL_NONE`),
         // a deferred 2D view of the same placed texture must retype instead of keeping.
         assert!(heap.mirror_words(0, 0, array_words, true).is_some());
-        if heap.null_spec(0) == NULL_NONE {
+        if crate::host::host().is_some() {
+            assert_eq!(heap.null_spec(0), NULL_NONE);
             let mut two_d_desc = array_desc;
             two_d_desc[1] = 4; // D3D12_SRV_DIMENSION_TEXTURE2D
             crate::descriptor::create_placed_srv(std::ptr::null(), &texture, &two_d_desc, tmp_ptr);
@@ -4112,10 +4143,10 @@ mod tests {
                 },
             })),
         );
-        assert_eq!(null_spec_of(&struct_srv), null_srv_structured(32));
+        assert_eq!(null_spec_of(&struct_srv), NULL_SRV_BUFFER);
         assert_eq!(null_spec_of(&typed_srv), null_srv_typed(2));
         assert_eq!(null_spec_of(&typeless_srv), NULL_SRV_BUFFER);
-        assert_eq!(null_spec_of(&struct_uav), null_uav_structured(48));
+        assert_eq!(null_spec_of(&struct_uav), NULL_UAV_BUFFER);
         assert_eq!(null_spec_of(&typed_uav), null_uav_typed(42));
         null_for(&struct_srv, heap.cpu(15));
         null_for(&typed_srv, heap.cpu(16));
@@ -4772,5 +4803,271 @@ mod own_copy_tests {
             assert!(!heap.slot_may(slot, super::SLOT_IN_TEXTURES));
         }
         assert!(heap.texture_slots_due(u64::MAX, 32).0.is_empty());
+    }
+
+    #[test]
+    fn structured_null_buffer_rejects_invalid_strides_and_uses_raw_null() {
+        use super::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let to_srv_words = |desc: D3D12_SHADER_RESOURCE_VIEW_DESC| -> [u32; 10] {
+            // SAFETY: 40-byte POD view description.
+            unsafe { std::mem::transmute(desc) }
+        };
+        let to_uav_words = |desc: D3D12_UNORDERED_ACCESS_VIEW_DESC| -> [u32; 10] {
+            // SAFETY: 40-byte POD view description.
+            unsafe { std::mem::transmute(desc) }
+        };
+        let reg_base = 0x7fe6_0000_0000u64;
+        let buf = crate::resource::test_address_resource(reg_base, 1, 256, 0);
+        let buf_ptr = buf as usize;
+
+        for (stride, format) in [
+            (32, DXGI_FORMAT_UNKNOWN),
+            (6, DXGI_FORMAT_UNKNOWN),
+            (4096, DXGI_FORMAT_UNKNOWN),
+            (0x1_0000, DXGI_FORMAT_UNKNOWN),
+            (16, DXGI_FORMAT_R32G32B32A32_FLOAT),
+        ] {
+            let srv = View::Shader(
+                buf_ptr,
+                Some(to_srv_words(D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: format,
+                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_SRV {
+                            NumElements: 1,
+                            StructureByteStride: stride,
+                            Flags: D3D12_BUFFER_SRV_FLAG_NONE,
+                            ..Default::default()
+                        },
+                    },
+                })),
+            );
+            assert_eq!(null_spec_of(&srv), NULL_SRV_BUFFER, "stride={stride}");
+
+            let uav = View::Unordered(
+                buf_ptr,
+                0,
+                Some(to_uav_words(D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: format,
+                    ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_UAV {
+                            NumElements: 1,
+                            StructureByteStride: stride,
+                            ..Default::default()
+                        },
+                    },
+                })),
+            );
+            assert_eq!(null_spec_of(&uav), NULL_UAV_BUFFER, "stride={stride}");
+        }
+
+        // Non-buffer ViewDimension on a buffer view falls back to raw null instead
+        // of interpreting texture union fields as buffer fields.
+        let mismatched_srv = View::Shader(
+            buf_ptr,
+            Some(to_srv_words(D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_SRV {
+                        MipLevels: 1,
+                        ..Default::default()
+                    },
+                },
+            })),
+        );
+        let mismatched_uav = View::Unordered(
+            buf_ptr,
+            0,
+            Some(to_uav_words(D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_UINT,
+                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+                ..Default::default()
+            })),
+        );
+        assert_eq!(null_spec_of(&mismatched_srv), NULL_SRV_BUFFER);
+        assert_eq!(null_spec_of(&mismatched_uav), NULL_UAV_BUFFER);
+
+        // Block-compressed, typeless, and unknown formats fall back to raw null.
+        for format in [
+            DXGI_FORMAT_BC1_UNORM,
+            DXGI_FORMAT_R32_TYPELESS,
+            DXGI_FORMAT_UNKNOWN,
+        ] {
+            let typed_srv = View::Shader(
+                buf_ptr,
+                Some(to_srv_words(D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: format,
+                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_SRV {
+                            NumElements: 1,
+                            ..Default::default()
+                        },
+                    },
+                })),
+            );
+            let typed_uav = View::Unordered(
+                buf_ptr,
+                0,
+                Some(to_uav_words(D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: format,
+                    ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_UAV {
+                            NumElements: 1,
+                            ..Default::default()
+                        },
+                    },
+                })),
+            );
+            assert_eq!(null_spec_of(&typed_srv), NULL_SRV_BUFFER);
+            assert_eq!(null_spec_of(&typed_uav), NULL_UAV_BUFFER);
+        }
+
+        if let (Some(host_dev), Some(heap)) = (host(), HostHeap::new(false, 4)) {
+            crate::host::verify_test_adapter(
+                &host_dev,
+                "structured_null_buffer_rejects_invalid_strides_and_uses_raw_null",
+            );
+            null_of_spec(NULL_SRV_BUFFER, heap.cpu(0));
+            null_of_spec(NULL_UAV_BUFFER, heap.cpu(1));
+            // SAFETY: a plain device query.
+            assert!(unsafe { host_dev.device.GetDeviceRemovedReason() }.is_ok());
+        }
+        crate::resource::test_release_resource(buf);
+    }
+
+    #[test]
+    fn resource_lookup_helpers_tolerate_bogus_dropped_and_concurrent_handles() {
+        use super::*;
+        let null = std::ptr::null();
+        let bogus = 0xdead_beefusize as crate::object::This;
+        assert_eq!(crate::resource::default_view_dimensions(null), None);
+        assert_eq!(crate::resource::default_view_dimensions(bogus), None);
+        assert_eq!(crate::resource::buffer_bytes(null), None);
+        assert_eq!(crate::resource::buffer_bytes(bogus), None);
+        assert_eq!(null_spec_of(&View::Shader(0xdead_beef, None)), NULL_SRV_2D);
+        assert_eq!(
+            null_spec_of(&View::Unordered(0xdead_beef, 0, None)),
+            NULL_UAV_2D
+        );
+
+        let reg_base = 0x7fe5_0000_0000u64;
+        let buf = crate::resource::test_address_resource(reg_base, 1, 512, 0);
+        assert_eq!(
+            crate::resource::buffer_bytes(buf).map(|(_, len)| len),
+            Some(512)
+        );
+        assert_eq!(crate::resource::default_view_dimensions(buf), None);
+        crate::resource::test_release_resource(buf);
+        assert_eq!(crate::resource::buffer_bytes(buf), None);
+        assert_eq!(crate::resource::default_view_dimensions(buf), None);
+
+        let has_host = host().is_some();
+        if has_host {
+            let tex = crate::resource::test_committed_resource(3, 4, 4, 1, 1, 28);
+            assert_eq!(
+                crate::resource::default_view_dimensions(tex),
+                Some((4, 4))
+            );
+            assert_eq!(crate::resource::buffer_bytes(tex), None);
+            crate::resource::test_release_resource(tex);
+            assert_eq!(crate::resource::default_view_dimensions(tex), None);
+        }
+
+        let active_buf = std::sync::atomic::AtomicUsize::new(0);
+        let active_tex = std::sync::atomic::AtomicUsize::new(0);
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            for _ in 0..3 {
+                s.spawn(|| {
+                    while !done.load(std::sync::atomic::Ordering::Acquire) {
+                        let bp = active_buf.load(std::sync::atomic::Ordering::Acquire);
+                        if bp != 0 {
+                            let _ = crate::resource::buffer_bytes(bp as crate::object::This);
+                            let _ = null_spec_of(&View::Shader(bp, None));
+                        }
+                        let tp = active_tex.load(std::sync::atomic::Ordering::Acquire);
+                        if tp != 0 {
+                            let _ = crate::resource::default_view_dimensions(
+                                tp as crate::object::This,
+                            );
+                            let _ = null_spec_of(&View::Shader(tp, None));
+                            let _ = null_spec_of(&View::Unordered(tp, 0, None));
+                        }
+                    }
+                });
+            }
+            s.spawn(|| {
+                for step in 0..200u64 {
+                    let b = crate::resource::test_address_resource(
+                        reg_base + ((step & 7) << 12),
+                        1,
+                        128,
+                        0,
+                    );
+                    active_buf.store(b as usize, std::sync::atomic::Ordering::Release);
+                    let t = has_host
+                        .then(|| crate::resource::test_committed_resource(3, 4, 4, 1, 1, 28));
+                    if let Some(tex) = t {
+                        active_tex.store(tex as usize, std::sync::atomic::Ordering::Release);
+                    }
+                    std::thread::yield_now();
+                    crate::resource::test_release_resource(b);
+                    if let Some(tex) = t {
+                        crate::resource::test_release_resource(tex);
+                    }
+                }
+                done.store(true, std::sync::atomic::Ordering::Release);
+            });
+        });
+    }
+
+    #[test]
+    fn tabled_in_non_read_preserves_same_frame_read_and_advances_new_frames() {
+        use super::*;
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return;
+        };
+        heap.tabled_in(0, true, 10);
+        assert!(heap.tabled_lately(0, 10));
+        assert_eq!(heap.tabled_stamp(0), 11 | TABLED_READ);
+        heap.tabled_in(0, false, 10);
+        assert!(heap.tabled_lately(0, 10));
+        assert_eq!(heap.tabled_stamp(0), 11 | TABLED_READ);
+
+        heap.tabled_in(0, false, 11);
+        assert_eq!(heap.tabled_stamp(0) & TABLED_READ, 0);
+        assert_eq!(heap.tabled_stamp(0), 12);
+
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                for frame in 100..1_600u64 {
+                    barrier.wait();
+                    heap.tabled_in(1, true, frame);
+                    barrier.wait();
+                    assert!(heap.tabled_lately(1, frame));
+                    assert_ne!(
+                        heap.tabled_stamp(1) & TABLED_READ,
+                        0,
+                        "lost TABLED_READ at frame {frame}"
+                    );
+                }
+            });
+            s.spawn(|| {
+                for frame in 100..1_600u64 {
+                    barrier.wait();
+                    heap.tabled_in(1, false, frame);
+                    barrier.wait();
+                }
+            });
+        });
     }
 }
