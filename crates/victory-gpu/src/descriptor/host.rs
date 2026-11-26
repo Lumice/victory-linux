@@ -2587,11 +2587,12 @@ impl HostHeap {
             // for it, as buffer views wait for a draw: the slot is made
             // when the texture is first used (`super::make_waiting`), or
             // here when a draw reads the slot through a table.
-            let waiting = if for_draw { None } else { view.waiting_texture() };
+            let ahead = view.ahead_pending_texture();
+            let waiting = ahead.or_else(|| (!for_draw).then(|| view.waiting_texture()).flatten());
             if let Some(texture) = waiting {
                 super::wait_for(texture, handle);
             }
-            let later = !for_draw && (view.is_buffer() || waiting.is_some());
+            let later = ahead.is_some() || (!for_draw && (view.is_buffer() || waiting.is_some()));
             // Another view of the placed texture the slot shows already (a
             // title that streams a texture in writes its view again with
             // more mips each time some arrive): the slot goes on showing
@@ -2629,6 +2630,17 @@ impl HostHeap {
             .unwrap_or_else(|e| e.into_inner())
             .get(index as usize)
             .is_some_and(|&key| key != 0)
+    }
+
+    /// Whether slot `index` (title or dynamic) currently holds a non-null host
+    /// resource in `self.kept` (tests).
+    #[cfg(test)]
+    pub(crate) fn keeps(&self, index: u32) -> bool {
+        self.kept
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(index as usize)
+            .is_some_and(Option::is_some)
     }
 
     /// Reads slot `index`'s current host stride dword from the upload mapping (tests).
@@ -2760,10 +2772,10 @@ pub(crate) fn buffer_range(view: &View) -> Option<(u64, u64)> {
     let element = element_size(&desc);
     // SAFETY: a buffer view's union member.
     let buffer = unsafe { desc.Anonymous.Buffer };
-    Some((
-        base + buffer.FirstElement * element,
-        u64::from(buffer.NumElements) * element,
-    ))
+    let offset = buffer.FirstElement.checked_mul(element)?;
+    let start = base.checked_add(offset)?;
+    let len = u64::from(buffer.NumElements).checked_mul(element)?;
+    Some((start, len))
 }
 
 /// [`buffer_range`] clamped to the buffer's actual backing extent
@@ -2859,10 +2871,10 @@ fn unordered_range(base: u64, words: &[u32; 10]) -> Option<(u64, u64)> {
     } else {
         crate::resource::element(desc.Format.0 as u32)?.0
     };
-    Some((
-        base + buffer.FirstElement * element,
-        u64::from(buffer.NumElements) * element,
-    ))
+    let offset = buffer.FirstElement.checked_mul(element)?;
+    let start = base.checked_add(offset)?;
+    let len = u64::from(buffer.NumElements).checked_mul(element)?;
+    Some((start, len))
 }
 
 /// The host resource a slot made by [`make`] views, if any.
@@ -3417,6 +3429,9 @@ fn constant_view_size(size: u32) -> u32 {
 /// Makes the host descriptor for `view` at `at`: the host resource it
 /// views, or `None` if it cannot.
 fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
+    if view.ahead_pending_texture().is_some() {
+        return None;
+    }
     let host = host()?;
     let device = &host.device;
     match view {
@@ -4899,5 +4914,37 @@ mod own_copy_tests {
             clamped_buffer_range(&View::Placed(false, resource, put_desc(16, 4))),
             None
         );
+
+        // Overflowing FirstElement on SRV and UAV returns None without arithmetic panic/wrap.
+        for first in [u64::MAX, 1u64 << 62] {
+            let overflow_srv = View::Placed(false, resource, put_desc(first, 4));
+            assert_eq!(buffer_range(&overflow_srv), None);
+            assert_eq!(clamped_buffer_range(&overflow_srv), None);
+
+            let mut uav = [0u32; 16];
+            let uav_desc = super::D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_UNKNOWN,
+                ViewDimension: super::D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: super::D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: super::D3D12_BUFFER_UAV {
+                        FirstElement: first,
+                        NumElements: 4,
+                        StructureByteStride: 16,
+                        CounterOffsetInBytes: 0,
+                        Flags: super::D3D12_BUFFER_UAV_FLAG_NONE,
+                    },
+                },
+            };
+            // SAFETY: layout-identical 40-byte UAV description.
+            let uav10: [u32; 10] = unsafe {
+                std::ptr::from_ref(&uav_desc).cast::<[u32; 10]>().read_unaligned()
+            };
+            uav[..10].copy_from_slice(&uav10);
+            uav[10] = base as u32;
+            uav[11] = (base >> 32) as u32;
+            let overflow_uav = View::Placed(true, resource, uav);
+            assert_eq!(buffer_range(&overflow_uav), None);
+            assert_eq!(clamped_buffer_range(&overflow_uav), None);
+        }
     }
 }

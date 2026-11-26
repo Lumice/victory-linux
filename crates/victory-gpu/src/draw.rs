@@ -2609,7 +2609,7 @@ impl State {
             }
             let mut worker_guard = WorkerMadeGuard(ahead);
             let record = heap.handle(index).and_then(crate::descriptor::view_and_key);
-            let mut held = match &record {
+            let held = match &record {
                 Some((View::Shader(object, _), _)) if ahead => {
                     let held = crate::resource::hold(*object as This);
                     if held.is_none() {
@@ -2738,7 +2738,7 @@ impl State {
                         batch.take_worker_made();
                         worker_guard.0 = false;
                         if let (Some(handle), Some((_, key))) = (heap.handle(index), &record) {
-                            batch.publish(index, handle, *key, held.take());
+                            batch.publish(index, handle, *key, held.clone());
                         }
                     }
                 }
@@ -3569,6 +3569,7 @@ impl State {
                         // for a shader that picks it by index all the same.
                         if let Some(title) = title_first
                             && crate::descriptor::host::is_texture_view(&view)
+                            && view.ahead_pending_texture().is_none()
                         {
                             host.texture_slot_tabled(title + k, kind.is_some());
                             if kind.is_some() {

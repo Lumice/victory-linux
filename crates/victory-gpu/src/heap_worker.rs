@@ -54,9 +54,6 @@ pub(crate) fn in_worker() -> bool {
 pub(crate) fn note_made_texture(this: This) {
     if let Some(held) = crate::resource::hold(this) {
         WORKER_MADE.with(|m| m.borrow_mut().push(held));
-    } else {
-        crate::resource::clear_ahead_pending(this);
-        crate::descriptor::texture_made(this as usize);
     }
 }
 
@@ -280,7 +277,7 @@ pub(crate) fn take_pending() -> PendingReady {
 /// keeping `_heap` and `_held` alive, and returns `(lists, held_guards)` where
 /// `held_guards` must stay alive through `descriptor::make_waiting()`.
 pub(crate) fn publish_pending(
-    pending: PendingReady,
+    mut pending: PendingReady,
 ) -> (Vec<HostList>, Vec<crate::resource::Held>) {
     if pending.0.is_empty() {
         return (Vec::new(), Vec::new());
@@ -288,12 +285,14 @@ pub(crate) fn publish_pending(
     STATS[2].fetch_add(pending.0.len() as u64, Relaxed);
     let mut lists = Vec::with_capacity(pending.0.len());
     let mut held_guards = Vec::new();
-    for r in pending.0 {
-        for h in r.made_textures {
+    for r in &mut pending.0 {
+        for h in r.made_textures.drain(..) {
             crate::resource::clear_ahead_pending(h.ptr());
             crate::descriptor::texture_made(h.ptr() as usize);
             held_guards.push(h);
         }
+    }
+    for r in pending.0 {
         for p in r.publish {
             if let Some(host) = crate::descriptor::heap(p.heap as This).host() {
                 let shown = host.publish(p.index, p.handle, p.key);
@@ -415,6 +414,11 @@ mod tests {
         let host_heap = heap.host().expect("host heap");
 
         let tex = crate::resource::test_filled_texture(4, 4, DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32);
+        // Write non-zero texels so `texture::upload` + deferred `Staging::refresh` read live backing memory.
+        let tex_data = crate::resource::test_texture_data(tex);
+        assert!(!tex_data.is_null());
+        // SAFETY: `test_filled_texture(4, 4, R8G8B8A8)` allocates at least 64 bytes.
+        unsafe { std::ptr::write_bytes(tex_data, 0x5A, 64) };
         crate::descriptor::create_srv(std::ptr::null(), tex, std::ptr::null(), h0);
         crate::descriptor::create_srv(std::ptr::null(), tex, std::ptr::null(), h1);
         host_heap.mirror(0, h0, false);
@@ -422,8 +426,9 @@ mod tests {
 
         with_worker_scope(|| {
             let mut batch = Batch::new(heap);
-            let _list = batch.list().expect("worker upload list");
-            let _ = crate::resource::host_copy(tex);
+            let list = batch.list().expect("worker upload list");
+            let ht = crate::resource::host_copy(tex).expect("host copy");
+            crate::texture::upload(list, tex, &ht.texture);
             batch.take_worker_made();
             let (_, key1) = crate::descriptor::view_and_key(h1).expect("slot 1 view");
             let held = crate::resource::hold(tex);
@@ -452,14 +457,208 @@ mod tests {
         assert!(host_heap.made(0), "slot 0 made after publish_pending + make_waiting");
 
         drop(guards);
-        assert!(crate::resource::hold(tex).is_none(), "last Held released after publication");
+        assert!(
+            crate::resource::hold(tex).is_some(),
+            "Step::Texture must keep released texture alive until submission reset"
+        );
         let refs: Vec<&HostList> = lists.iter().collect();
         host.execute(&refs);
+        // SAFETY: live device query after deferred `Staging::refresh` and texture upload.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
         let order: Vec<usize> = (0..lists.len()).collect();
         crate::list::recycle(
             lists.into_iter().map(crate::list::Detached::ours).collect(),
             &order,
         );
+        assert!(
+            crate::resource::hold(tex).is_none(),
+            "last Held released after list recycle/reset"
+        );
         crate::descriptor::test_release_heap(vh);
+    }
+
+    #[test]
+    fn worker_placed_and_object_textures_block_write_sync_and_draw_mirrors_until_submit() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, D3D12_SHADER_RESOURCE_VIEW_DESC,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0, D3D12_SRV_DIMENSION_TEXTURE2D, D3D12_TEX2D_SRV,
+        };
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+
+        let Some(host) = crate::host::test_host() else {
+            return;
+        };
+        // SAFETY: private write-watched descriptor heap page and 4 KiB placed texture memory.
+        let heap_mem = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                4096,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        };
+        assert!(!heap_mem.is_null());
+        let tex_mem = unsafe { VirtualAlloc(std::ptr::null(), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!tex_mem.is_null());
+        // SAFETY: 4x4 RGBA8 = 64 bytes within `tex_mem`.
+        unsafe { std::ptr::write_bytes(tex_mem.cast::<u8>(), 0xAB, 64) };
+
+        let vh = crate::descriptor::test_create_heap(0, 8, heap_mem as u64, 4096);
+        let heap = crate::descriptor::heap(vh);
+        let host_heap = heap.host().expect("host heap");
+        let obj_tex = crate::resource::test_filled_texture(4, 4, DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32);
+        // SAFETY: `obj_tex` backing holds at least 64 bytes.
+        unsafe { std::ptr::write_bytes(crate::resource::test_texture_data(obj_tex), 0x3C, 64) };
+
+        let res_words = crate::resource::test_placed_texture_words(4, 4, DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32);
+        let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV {
+                    MostDetailedMip: 0,
+                    MipLevels: 1,
+                    PlaneSlice: 0,
+                    ResourceMinLODClamp: 0.0,
+                },
+            },
+        };
+        // SAFETY: layout-identical 40-byte SRV description.
+        let srv10: [u32; 10] =
+            unsafe { std::ptr::from_ref(&srv).cast::<[u32; 10]>().read_unaligned() };
+        let mut view_words = [0u32; 16];
+        view_words[..10].copy_from_slice(&srv10);
+        let addr = tex_mem as u64;
+        view_words[10] = addr as u32;
+        view_words[11] = (addr >> 32) as u32;
+
+        let handles: Vec<u64> = (0..6).map(|i| heap.handle(i).expect("slot")).collect();
+        crate::descriptor::create_placed_srv(std::ptr::null(), &res_words, &view_words, handles[0]);
+        crate::descriptor::create_srv(std::ptr::null(), obj_tex, std::ptr::null(), handles[1]);
+        assert!(!host_heap.made(0));
+        assert!(!host_heap.made(1));
+
+        let dyn0 = host_heap.dynamic(2).expect("dynamic slots");
+        let vh_addr = vh as usize;
+        let obj_addr = obj_tex as usize;
+
+        with_worker_scope(|| {
+            let mut batch = Batch::new(heap);
+            let list = batch.list().expect("worker upload list");
+
+            let (view0, key0) = crate::descriptor::view_and_key(handles[0]).expect("slot 0 view");
+            let placed_view = crate::descriptor::host::placed_texture(&view0).expect("placed_texture");
+            let crate::descriptor::View::Shader(placed_res, _) = placed_view else {
+                panic!("expected placed View::Shader");
+            };
+            let placed_r = placed_res as This;
+            let ht0 = crate::resource::host_resource(placed_r).expect("placed host resource");
+            crate::texture::upload(list, placed_r, &ht0);
+            batch.take_worker_made();
+            batch.publish(0, handles[0], key0, crate::resource::hold(placed_r));
+
+            let ht1 = crate::resource::host_copy(obj_tex).expect("object host resource");
+            crate::texture::upload(batch.list().expect("worker upload list"), obj_tex, &ht1.texture);
+            batch.take_worker_made();
+            let (view1, key1) = crate::descriptor::view_and_key(handles[1]).expect("slot 1 view");
+            batch.publish(1, handles[1], key1, crate::resource::hold(obj_tex));
+
+            assert!(crate::resource::is_ahead_pending(placed_r) == false, "in_worker must see false");
+            assert!(crate::resource::is_ahead_pending(obj_tex) == false, "in_worker must see false");
+
+            // While worker batch is still open, test all non-worker mirror paths on an outer thread.
+            let h2 = handles[2];
+            let h3 = handles[3];
+            let h4 = handles[4];
+            let h5 = handles[5];
+            let h0 = handles[0];
+            let h1 = handles[1];
+            let view0_c = view0.clone();
+            let view1_c = view1.clone();
+            std::thread::scope(|s| {
+                s.spawn(move || {
+                    let outer_heap = crate::descriptor::heap(vh_addr as This);
+                    let outer_host = outer_heap.host().expect("outer host heap");
+                    let obj = obj_addr as This;
+
+                    // 1. Descriptor write mirror (`for_draw = false`) must defer both.
+                    crate::descriptor::create_placed_srv(std::ptr::null(), &res_words, &view_words, h2);
+                    crate::descriptor::create_srv(std::ptr::null(), obj, std::ptr::null(), h3);
+                    assert!(!outer_host.made(2), "placed write mirror stayed unmade");
+                    assert!(!outer_host.made(3), "object write mirror stayed unmade");
+                    assert!(!outer_host.keeps(2));
+                    assert!(!outer_host.keeps(3));
+
+                    // 2. Raw copy + `sync_heaps()` must defer both.
+                    // SAFETY: copying 12-byte record headers across valid descriptor slots on write-watched page.
+                    unsafe {
+                        let p2 = (h2 as *const [u32; 3]).read_unaligned();
+                        (h4 as *mut [u32; 3]).write_unaligned(p2);
+                        let p3 = (h3 as *const [u32; 3]).read_unaligned();
+                        (h5 as *mut [u32; 3]).write_unaligned(p3);
+                    }
+                    crate::descriptor::sync_heaps();
+                    assert!(!outer_host.made(4), "placed sync_heaps stayed unmade");
+                    assert!(!outer_host.made(5), "object sync_heaps stayed unmade");
+                    assert!(!outer_host.keeps(4));
+                    assert!(!outer_host.keeps(5));
+
+                    // 3. Draw-time mirrors (`for_draw = true`) must also defer while ahead_pending.
+                    let _ = outer_host.mirror(2, h2, true);
+                    let _ = outer_host.mirror(3, h3, true);
+                    let _ = outer_host.mirror(4, h4, true);
+                    let _ = outer_host.mirror(5, h5, true);
+                    for i in 2..=5 {
+                        assert!(!outer_host.made(i), "draw-time mirror slot {i} must stay unmade");
+                        assert!(!outer_host.keeps(i), "draw-time mirror slot {i} kept null");
+                    }
+
+                    // 4. Dynamic table slots (`make_at`) must stay null while ahead_pending.
+                    outer_host.make_at(dyn0, &view0_c);
+                    outer_host.make_at(dyn0 + 1, &view1_c);
+                    assert!(!outer_host.keeps(dyn0), "placed dynamic slot stayed null");
+                    assert!(!outer_host.keeps(dyn0 + 1), "object dynamic slot stayed null");
+
+                    // 5. Waiting slots 0 and 1 stay unmade even if `make_waiting()` runs early.
+                    let _ = outer_host.mirror(0, h0, true);
+                    let _ = outer_host.mirror(1, h1, true);
+                    crate::descriptor::make_waiting();
+                    assert!(!outer_host.made(0));
+                    assert!(!outer_host.made(1));
+                })
+                .join()
+                .unwrap();
+            });
+            drop(batch);
+        });
+
+        let pending = take_pending();
+        assert_eq!(pending.0.len(), 1);
+        let (lists, guards) = publish_pending(pending);
+        crate::descriptor::make_waiting();
+
+        for i in 0..=5 {
+            assert!(host_heap.made(i), "slot {i} must be populated after publish + make_waiting");
+            assert!(host_heap.keeps(i), "slot {i} must hold host texture after publish + make_waiting");
+        }
+        drop(guards);
+
+        let refs: Vec<&HostList> = lists.iter().collect();
+        host.execute(&refs);
+        // SAFETY: live device query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+        let order: Vec<usize> = (0..lists.len()).collect();
+        crate::list::recycle(
+            lists.into_iter().map(crate::list::Detached::ours).collect(),
+            &order,
+        );
+        crate::resource::test_release_resource(obj_tex);
+        crate::descriptor::test_release_heap(vh);
+        // SAFETY: heap was released/unregistered above; leave `tex_mem` mapped since `PLACED_TEXTURES` keeps `placed_r`.
+        unsafe { VirtualFree(heap_mem, 0, MEM_RELEASE) };
     }
 }

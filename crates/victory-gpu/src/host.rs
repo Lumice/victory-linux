@@ -2806,8 +2806,12 @@ enum Step {
     /// Shaders write a range (address, bytes) of a buffer's host copy.
     GpuWrite(std::sync::Arc<crate::shadow::Shadow>, usize, usize),
     /// Brings a texture's staging buffer up to date: once per submission,
-    /// whichever lists sample it, until a `Copy` or `Run` intervenes.
-    Texture(std::sync::Arc<crate::texture::Staging>),
+    /// whichever lists sample it, until a `Copy` or `Run` intervenes, holding
+    /// the title texture alive through the submission's CPU read.
+    Texture {
+        staging: std::sync::Arc<crate::texture::Staging>,
+        _held: Option<crate::resource::Held>,
+    },
 }
 
 /// What a list does on the CPU when it is submitted: copies between host
@@ -3525,7 +3529,7 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                         return Some(WHY_READ);
                     }
                 }
-                Step::Texture(staging) => {
+                Step::Texture { staging, .. } => {
                     let (at, len) = staging.memory();
                     if touches(written, at, at + len) {
                         if count {
@@ -6393,9 +6397,8 @@ impl Host {
         };
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run (keeping `_ahead_held` alive across
-        // both publication and waiting-slot mirroring).
+        // publication, waiting-slot mirroring, and list deferred refreshes).
         crate::descriptor::make_waiting();
-        drop(_ahead_held);
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
@@ -6455,6 +6458,7 @@ impl Host {
         }
         batch.flush();
         crate::watch::ask_once_end();
+        drop(_ahead_held);
         // The snapshots of the ranges shaders may write, if they were left
         // for now (`crate::shadow::wide_back`): the refreshes are done, the
         // lists have not gone to the card.
@@ -8043,9 +8047,15 @@ impl HostList {
     }
 
     /// Brings a texture's staging buffer up to date when the list is
-    /// submitted, keeping it alive until the list is reset.
-    pub(crate) fn defer_texture(&self, staging: std::sync::Arc<crate::texture::Staging>) {
-        self.deferred().copies.push(Step::Texture(staging));
+    /// submitted, keeping both it and `held` alive until the list is reset.
+    pub(crate) fn defer_texture(
+        &self,
+        staging: std::sync::Arc<crate::texture::Staging>,
+        held: Option<crate::resource::Held>,
+    ) {
+        self.deferred()
+            .copies
+            .push(Step::Texture { staging, _held: held });
     }
 
     /// Detiles the textures the list uploads now, ahead of its submission
@@ -8056,7 +8066,7 @@ impl HostList {
             .copies
             .iter()
             .filter_map(|step| match step {
-                Step::Texture(staging) => Some(staging.clone()),
+                Step::Texture { staging, .. } => Some(staging.clone()),
                 _ => None,
             })
             .collect();
@@ -8139,7 +8149,7 @@ impl HostList {
                     }
                     continue;
                 }
-                Step::Texture(staging) => {
+                Step::Texture { staging, .. } => {
                     if batch.texture_due(staging) {
                         staging.refresh();
                     }

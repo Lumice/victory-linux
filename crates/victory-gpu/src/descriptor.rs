@@ -788,11 +788,29 @@ impl View {
         }
     }
 
+    /// The texture resource if this view names a worker-created texture whose
+    /// upload list has not yet been ordered onto the submission queue.
+    #[cfg(windows)]
+    pub(crate) fn ahead_pending_texture(&self) -> Option<usize> {
+        let r = match self {
+            View::Shader(r, _) | View::Unordered(r, _, _) => *r as This,
+            View::Placed(false, res_words, desc) if res_words[0] != 1 => {
+                let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                crate::resource::texture_at_made(address, res_words)?
+            }
+            _ => return None,
+        };
+        crate::resource::is_ahead_pending(r).then_some(r as usize)
+    }
+
     /// The texture object the view is of, if that texture has no host copy
     /// yet (`crate::resource::host_waits`): a slot written with such a
     /// view is left null until the texture is first used.
     #[cfg(windows)]
     fn waiting_texture(&self) -> Option<usize> {
+        if let Some(r) = self.ahead_pending_texture() {
+            return Some(r);
+        }
         match *self {
             View::Shader(r, _) | View::Unordered(r, _, _)
                 if crate::resource::host_waits(r as This) =>
@@ -836,18 +854,21 @@ fn wait_for(resource: usize, handle: u64) {
     /// A texture with more slots waiting than this is in use for all we
     /// know (its views are being copied about): its host copy is made.
     const MOST: usize = 64;
+    let ahead = crate::resource::is_ahead_pending(resource as This);
     let many = {
         let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
         let slots = waiting.entry(resource).or_default();
         if !slots.contains(&handle) {
             slots.push(handle);
         }
-        slots.len() > MOST
+        !ahead && slots.len() > MOST
     };
     if many {
         // Makes it, and notes it made.
         let _ = crate::resource::host_copy(resource as This);
-    } else if !crate::resource::host_waits(resource as This) {
+    } else if !crate::resource::host_waits(resource as This)
+        && !crate::resource::is_ahead_pending(resource as This)
+    {
         // Made by another thread since the slot was looked at: that making
         // may have been taken by `make_waiting` before this slot was noted.
         texture_made(resource);
@@ -861,6 +882,10 @@ fn wait_for(resource: usize, handle: u64) {
 pub(crate) fn make_waiting() {
     let made = std::mem::take(&mut *MADE_LATE.lock().unwrap_or_else(|e| e.into_inner()));
     for resource in made {
+        if crate::resource::is_ahead_pending(resource as This) {
+            texture_made(resource);
+            continue;
+        }
         let handles = WAITING
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -876,6 +901,11 @@ pub(crate) fn make_waiting() {
             };
             let same = match view(handle) {
                 Some(View::Shader(r, _) | View::Unordered(r, _, _)) => r == resource,
+                Some(View::Placed(false, res_words, desc)) if res_words[0] != 1 => {
+                    let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                    crate::resource::texture_at_made(address, &res_words)
+                        .is_some_and(|r| r as usize == resource)
+                }
                 _ => false,
             };
             if same && let Some(host) = heap.host.get() {

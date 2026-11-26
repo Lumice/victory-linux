@@ -1195,6 +1195,14 @@ pub(crate) struct Held(This);
 unsafe impl Send for Held {}
 
 #[cfg(windows)]
+impl Clone for Held {
+    fn clone(&self) -> Self {
+        crate::object::add_ref(self.0);
+        Held(self.0)
+    }
+}
+
+#[cfg(windows)]
 impl Held {
     pub(crate) fn ptr(&self) -> This {
         self.0
@@ -1218,6 +1226,20 @@ pub(crate) fn clear_ahead_pending(this: This) {
             .ahead_pending
             .store(false, std::sync::atomic::Ordering::Release);
     }
+}
+
+/// Whether `this` is a texture whose host copy was created by `heap_worker`
+/// and whose upload list has not yet been ordered onto the submission queue
+/// (always `false` inside the worker itself).
+#[cfg(windows)]
+pub(crate) fn is_ahead_pending(this: This) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    let r = resource(this);
+    r.desc.dimension != BUFFER
+        && !crate::heap_worker::in_worker()
+        && r.host.ahead_pending.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// Holds title texture `this` alive, for work on a thread the title knows
@@ -2644,7 +2666,7 @@ pub(crate) fn placed_bytes(desc: &[u32; 14]) -> Option<u64> {
 /// The resource [`texture_at`] made for a texture placed at `address` with
 /// the description `desc`, if it has made one: never made here (for the
 /// frame listing, which must not count as a use).
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 pub(crate) fn texture_at_made(address: u64, desc: &[u32; 14]) -> Option<This> {
     let mut key = *desc;
     key[1] = 0;
@@ -2980,6 +3002,31 @@ pub(crate) fn test_filled_texture(width: u64, height: u32, format: u32) -> This 
 #[cfg(all(windows, test))]
 pub(crate) fn test_release_resource(resource: This) {
     crate::object::slot::<extern "system" fn(This) -> u32>(resource, 0x10)(resource);
+}
+
+#[cfg(all(windows, test))]
+pub(crate) fn test_texture_data(this: This) -> *mut u8 {
+    resource(this).data()
+}
+
+#[cfg(all(windows, test))]
+pub(crate) fn test_placed_texture_words(width: u64, height: u32, format: u32) -> [u32; 14] {
+    let desc = ResourceDesc {
+        dimension: 3,
+        alignment: 0,
+        width,
+        height,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format,
+        sample_count: 1,
+        sample_quality: 0,
+        layout: 0,
+        flags: 0,
+    };
+    const _: () = assert!(size_of::<ResourceDesc>() == size_of::<[u32; 14]>());
+    // SAFETY: layout-identical 56-byte `ResourceDesc`.
+    unsafe { std::ptr::from_ref(&desc).cast::<[u32; 14]>().read_unaligned() }
 }
 
 #[cfg(test)]
