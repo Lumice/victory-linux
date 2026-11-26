@@ -1583,11 +1583,43 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
     let _ = this;
 }
 
+fn sync_barrier_enabled_from(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| v == "1")
+}
+
 /// Pipeline syncs: waits for earlier work and cache flushes, at the top or
-/// bottom of the pipe `(flags, control, address, size)`. Host lists order
-/// their own work and every submission is waited for, so there is nothing
-/// to do.
-extern "system" fn sync(_: This, _flags: u32, _control: u32, _address: u64, _size: u64) {}
+/// bottom of the pipe `(flags, control, address, size)`. No-op by default;
+/// with `VICTORY_SYNC_BARRIER=1` (ported from Phase 12 `39d88e37` / Flamingo
+/// `a1178ce`), emits an unordered-access barrier so draws and later dispatches
+/// do not race earlier compute writes (skinning, hair, cloth, culling).
+extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size: u64) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| {
+        sync_barrier_enabled_from(std::env::var_os("VICTORY_SYNC_BARRIER").as_deref())
+    }) {
+        return;
+    }
+    static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+        tracing::info!(
+            flags = format_args!("{flags:#x}"),
+            control = format_args!("{control:#x}"),
+            address = format_args!("{address:#x}"),
+            size,
+            "a pipeline sync (VICTORY_SYNC_BARRIER=1)"
+        );
+    }
+    #[cfg(windows)]
+    if let Some(list) = host_list(this) {
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
+        // SAFETY: the same layout; no resource named.
+        let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
+        // SAFETY: an open list.
+        unsafe { list.list.ResourceBarrier(&[barrier]) };
+    }
+    #[cfg(not(windows))]
+    let _ = this;
+}
 
 /// Reset with console flags `(allocator, pipeline, flags)`; the flags only
 /// tune the console's command memory.
@@ -2399,5 +2431,14 @@ mod tests {
         let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
         assert_eq!(release(list), 0);
         assert_eq!(release(allocator), 0);
+    }
+
+    #[test]
+    fn sync_barrier_defaults_off_and_enables_on_one() {
+        use std::ffi::OsStr;
+        assert!(!sync_barrier_enabled_from(None));
+        assert!(!sync_barrier_enabled_from(Some(OsStr::new(""))));
+        assert!(!sync_barrier_enabled_from(Some(OsStr::new("0"))));
+        assert!(sync_barrier_enabled_from(Some(OsStr::new("1"))));
     }
 }
