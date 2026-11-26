@@ -25,6 +25,8 @@ pub mod kernel;
 pub mod lifecycle;
 #[cfg(windows)]
 pub mod media;
+#[cfg(any(windows, test))]
+pub mod mmdevapi;
 #[cfg(windows)]
 pub mod net;
 pub mod speech;
@@ -59,6 +61,10 @@ pub(crate) fn all() -> Vec<HleModule> {
     all.push(apu::module());
     #[cfg(windows)]
     all.push(media::module());
+    #[cfg(windows)]
+    if std::env::var_os("VICTORY_VIRTUAL_AUDIO").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        all.push(mmdevapi::module());
+    }
     #[cfg(windows)]
     all.push(dstorage::module());
     #[cfg(windows)]
