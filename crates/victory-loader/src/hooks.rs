@@ -14,6 +14,19 @@ const BUILD_1_0_2_1: &str = "b99f876b74d4a77f";
 /// Environment variable that turns the watchdog hook on.
 pub(crate) const NO_WATCHDOG_ENV: &str = "VICTORY_NO_WATCHDOG";
 
+/// Returns `true` only when `VICTORY_NO_WATCHDOG` is set to a non-empty value
+/// other than `"0"` (matching the workspace convention where `=0` or empty
+/// disables switches).
+pub(crate) fn no_watchdog_enabled(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| match v.to_str() {
+        Some(s) => {
+            let trimmed = s.trim();
+            !trimmed.is_empty() && trimmed != "0"
+        }
+        None => !v.is_empty(),
+    })
+}
+
 /// One code patch: `rva` must hold exactly `expect` before `new` is written.
 struct Patch {
     what: &'static str,
@@ -137,5 +150,19 @@ mod tests {
         let hash = blake3::hash(b"not the title");
         // SAFETY: a foreign hash returns before any byte is read.
         assert_eq!(unsafe { disarm_watchdog(buf.as_ptr() as usize, &hash) }, 0);
+    }
+
+    #[test]
+    fn no_watchdog_env_requires_non_empty_non_zero() {
+        use std::ffi::OsStr;
+        assert!(!super::no_watchdog_enabled(None));
+        assert!(!super::no_watchdog_enabled(Some(OsStr::new(""))));
+        assert!(!super::no_watchdog_enabled(Some(OsStr::new("   "))));
+        assert!(!super::no_watchdog_enabled(Some(OsStr::new("0"))));
+        assert!(!super::no_watchdog_enabled(Some(OsStr::new(" 0 "))));
+        assert!(super::no_watchdog_enabled(Some(OsStr::new("1"))));
+        assert!(super::no_watchdog_enabled(Some(OsStr::new(" 1 "))));
+        assert!(super::no_watchdog_enabled(Some(OsStr::new("true"))));
+        assert!(super::no_watchdog_enabled(Some(OsStr::new("yes"))));
     }
 }
