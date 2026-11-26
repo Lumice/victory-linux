@@ -68,9 +68,13 @@ drew. It is not alpha or skinning: with `VICTORY_CULL_NONE=1` the same save
 draws the head, the profile and the hair, so the character meshes are wound the
 opposite way to the world's. The scene still looks right with both faces drawn.
 
-Still open: the face **texture** under good light. Every view so far is
-backlit, so the head is a silhouette; the geometry is fixed, the shading is not
-yet verified.
+Verified in run `1126-060846`: the balcony scene renders the head with skin,
+hair, beard, a blue eye and a nose. Remaining artifact: a rectangular shading
+patch on the shirt (a texture/descriptor streaming glitch), which matches
+viyourmom's open "dark and blurry" report.
+
+Warm boot in the same runs: `host-pipelines.bin` loaded **2,206 pipelines** and
+made 1 new one; 2,210 started early during loading (patch 9).
 
 ## Warm starts: the pipeline library was never created (patch 9)
 

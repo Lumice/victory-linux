@@ -3977,5 +3977,26 @@ const MAX_CBV_BYTES: u32 = 65_536;
 
 /// The host size of a constant buffer view of `size` bytes.
 fn cbv_size(size: u32) -> u32 {
-    size.next_multiple_of(256).min(MAX_CBV_BYTES)
+    // The cap before the rounding (fxceless a183ea2): a size within 255 of
+    // the largest 32-bit number rounded past it, to 0 in a release build,
+    // and a view of no bytes was made with no line said.
+    if size > MAX_CBV_BYTES {
+        return MAX_CBV_BYTES;
+    }
+    size.max(1).next_multiple_of(256)
+}
+
+#[cfg(test)]
+mod cbv_size_tests {
+    use super::*;
+
+    #[test]
+    fn caps_before_rounding() {
+        assert_eq!(cbv_size(65_536), 65_536);
+        assert_eq!(cbv_size(65_537), 65_536);
+        assert_eq!(cbv_size(u32::MAX), 65_536);
+        assert_eq!(cbv_size(u32::MAX - 100), 65_536);
+        assert_eq!(cbv_size(0), 256);
+        assert_eq!(cbv_size(1_306_368), 65_536);
+    }
 }

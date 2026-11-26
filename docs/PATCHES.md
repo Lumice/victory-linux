@@ -135,6 +135,26 @@ also points `VKD3D_SHADER_CACHE_PATH` at a persistent cache, so vkd3d-proton's
 shader/pipeline cache survives a boot. `setup-linux.sh` copies vkd3d-proton's
 `libvkd3d-*` DLLs beside `d3d12.dll` for a fresh prefix.
 
+## 10. Constant buffer views: the cap before the rounding
+
+**File:** `crates/victory-gpu/src/descriptor/host.rs`
+
+`size.next_multiple_of(256)` on a size within 255 of `u32::MAX` overflows: 0 in
+a release build, so a zero-byte CBV was made with no line said. The cap now
+comes before the rounding, with the three cases as tests (fxceless `a183ea2`).
+
+## 11. Small buffers fold into their window copy
+
+**File:** `crates/victory-gpu/src/shadow.rs`, `VICTORY_FOLD_BUFFERS` (on unless
+`0`)
+
+A buffer that fits one window takes the window the title's memory around it is
+already copied into instead of a second copy of the same bytes. Two copies of
+one range made every submission that refreshed one while a flight's shaders
+wrote the other wait for the card to drain. Ported from
+`viyourmom/victory-8gb-linux-lowram` `a540bb8` (from Neptune, where the world
+measured 179.2 → 160.1 ms a frame and settles 4.5 → 1.0); not yet A/B'd here.
+
 ## Not yet applied (known candidates)
 
 - `da1f7e9` (fxceless): textures picked by index looked at again after upload —

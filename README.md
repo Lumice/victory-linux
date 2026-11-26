@@ -17,7 +17,7 @@ mip dropping, and the async/copy switches — plus the fixes below.
 | Prologue / prison cell | renders: cell, window light, textures, HUD, subtitles, body |
 | Frame rate | ~2 fps (≈530 ms) at 1920×1080 on an RTX 3070, 3700X |
 | VRAM | 4.9 of 8 GB |
-| Open defect | fixed: the head renders and the hair draws with `VICTORY_CULL_NONE=1` (patch 8); the face texture under light is still to be checked |
+| Head/face | renders: head, hair, skin and the face texture were verified in run `1126-060846` (patch 8); a rectangular shirt texture patch remains |
 | Driver | no NVRM / device loss in a normal run |
 
 Measured frame (5,728 draws): preparing 229 ms (copies 64 ms/104 MB, textures
@@ -107,14 +107,20 @@ See [`docs/PATCHES.md`](docs/PATCHES.md). In short:
    element's mode.
 8. **Draw both faces** — character head/hair meshes are wound opposite to the
    world's and were culled away. `VICTORY_CULL_NONE=1` restores the head and
-   hair; `0` brings the blank head back. Face texture under light still to be
-   verified.
+   hair; `0` brings the blank head back. Verified: skin, hair, beard and face
+   render in run `1126-060846`.
 9. **Host pipelines are kept** — `CreatePipelineLibrary` was given a dangling
    pointer for an empty blob (`E_INVALIDARG`), so no library was ever made and
    ~2,168 pipelines were remade each boot. With a null blob the library is
    written, 2,190 early keys prewarm pipelines during loading, and
    `VKD3D_SHADER_CACHE_PATH` keeps vkd3d's cache across runs
    (viyourmom fork `69cca8a`).
+10. **CBV size capped before rounding** — a size within 255 of `u32::MAX`
+    overflowed to 0 in release, making a zero-byte view (fxceless `a183ea2`;
+    tests included).
+11. **Small buffers fold into their window copy** — one copy instead of two,
+    removing the card-drain waits between them (viyourmom `a540bb8`; Neptune
+    measured 179.2 → 160.1 ms a frame).
 
 ## Findings
 
