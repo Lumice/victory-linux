@@ -1,7 +1,7 @@
 # Patches in this tree
 
 Base: `soldsawn/victory-nvidia-8gb` @ `7b7b952` (fxceless/victory-fork
-`ca8829f`). Seven changes on top, each small and independent.
+`ca8829f`). Eight changes on top, each small and independent.
 
 ## 1. The indirect-argument clamp compiles with DXC (required for any 3D)
 
@@ -100,6 +100,18 @@ DXIL requires every element packed into a signature row to declare the same
 interpolation mode. One integer or `SV_IsFrontFace` element forces the row to
 `constant`; otherwise a used element's mode wins over unread siblings in the
 same row. Without this, a row mixing modes is rejected or misread.
+
+## 8. Textures wait for title memory to hold still (the missing head)
+
+**File:** `crates/victory-gpu/src/texture.rs` (default flipped)
+
+`VICTORY_TEXTURE_NO_WAIT` let a refresh read through the kernel while the
+runtime was remapping. If a page was not there, the texture was left for its
+next refresh — and while the world streams that page may never be there. The
+head's material kept a blank texture and its alpha test discarded every
+fragment; the same save draws the character's head with the wait. The wait is
+now the default (Neptune's tree has the same default off); `=1` still turns the
+old behavior on for speed.
 
 ## Not yet applied (known candidates for the open head/face defect)
 

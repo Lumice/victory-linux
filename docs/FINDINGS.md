@@ -60,14 +60,25 @@ pool for 13–14 GB; the PC mirrors it).
 - A preflight that creates a Vulkan device is the only reliable "is the card
   usable" check; `nvidia-smi` alone can answer while device creation fails.
 
-## Open defect: head/face
+## Head/face: the texture wait, not the skinning
 
 With the Mandy save (straight into a character scene) the body, arms, hands and
-clothes render; the **head mesh is absent** — eyes and teeth (separate meshes)
-draw, so it is not alpha, hair or skin shading. The ~347 drops/frame are the
-ray-tracing builder, which is off. Applied so far: quad reads with helper lanes,
-helper-lane `v_readfirstlane`, mesh index mask, typed-buffer formats, row
-interpolation, `v_div_fixup`. Candidates left in `docs/PATCHES.md`.
+clothes rendered but every character's **head was absent**; eyes and teeth
+(separate meshes) drew. It was not the skinning: with
+`VICTORY_TEXTURE_NO_WAIT=0` the same save draws the head, silhouette and nose
+included, at ~1.7 fps against ~2.
+
+The switch lets a texture refresh go on while the runtime is remapping title
+memory. The refresh then reads through the kernel; if a page is not there it
+leaves the texture as it was until the next frame. While the world streams that
+page may never be there, so the head's material kept a blank texture and its
+alpha test discarded every fragment. The wait is now the default (matching
+Neptune's tree); `VICTORY_TEXTURE_NO_WAIT=1` is still there as a speed switch,
+and costs the head in this scene.
+
+The ~347 drops/frame are the ray-tracing builder, which is off. Applied before
+this: quad reads with helper lanes, helper-lane `v_readfirstlane`, mesh index
+mask, typed-buffer formats, row interpolation, `v_div_fixup`.
 
 ## Copy-back and pipeline waits (same evening)
 
