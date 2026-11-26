@@ -24,6 +24,8 @@
 #[cfg(windows)]
 mod console_insn;
 mod crash;
+#[cfg(windows)]
+mod hooks;
 mod movies;
 pub mod prepare;
 pub mod resolve;
