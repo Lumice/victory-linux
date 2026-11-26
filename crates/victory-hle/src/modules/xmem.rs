@@ -1078,7 +1078,12 @@ pub extern "system" fn XMemMapPhysicalPages(
                     result = std::ptr::null_mut();
                     break;
                 };
-                if !map_run(&mut physical, at, run, first) {
+                let mapped = if victory_gpu::remap_coalesce() {
+                    map_run(&mut physical, at, run, first)
+                } else {
+                    map(&mut physical, at, run * PAGE, first)
+                };
+                if !mapped {
                     result = std::ptr::null_mut();
                     break;
                 }
@@ -1092,13 +1097,24 @@ pub extern "system" fn XMemMapPhysicalPages(
 }
 
 /// One page at each address; null `pages`, or a page number 0, unmaps
-/// (the title passes 0 for addresses to clear). Takes the page table and
-/// remapping lock once for the batch and coalesces consecutive addresses
-/// carrying consecutive slices of one section (or consecutive unmaps).
+/// (the title passes 0 for addresses to clear). When remap coalescing is on
+/// (default), takes the page table and remapping lock once for the batch and
+/// coalesces consecutive addresses carrying consecutive slices of one section
+/// (or consecutive unmaps). With `VICTORY_REMAP_COALESCE=0`, restores exact
+/// per-page mapping via `XMemMapPhysicalPages(address, 1, page)`.
 pub extern "system" fn XMemMapPhysicalPagesScatter(
     addresses: *const *mut c_void,
     n: usize,
     pages: *const usize,
+) -> BOOL {
+    scatter_with(addresses, n, pages, victory_gpu::remap_coalesce())
+}
+
+fn scatter_with(
+    addresses: *const *mut c_void,
+    n: usize,
+    pages: *const usize,
+    coalesce: bool,
 ) -> BOOL {
     if addresses.is_null() {
         return 0;
@@ -1112,6 +1128,18 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
         // SAFETY: checked non-null.
         unsafe { std::slice::from_raw_parts(pages, n) }
     });
+    if !coalesce {
+        for i in 0..n {
+            let page = match page_nums {
+                Some(s) if s[i] != 0 => std::ptr::from_ref(&s[i]),
+                _ => std::ptr::null(),
+            };
+            if XMemMapPhysicalPages(addrs[i], 1, page).is_null() {
+                return 0;
+            }
+        }
+        return 1;
+    }
     let ok = {
         let mut physical = physical();
         let changing = victory_gpu::title_memory_remapping();
@@ -1221,6 +1249,10 @@ fn consecutive_run_len(
 /// boundaries, unmapped source pages, and overlapping ranges. Returns false if
 /// any source page is not mapped physical memory or a host mapping fails.
 pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
+    map_alias_with(to, from, len, victory_gpu::remap_coalesce())
+}
+
+fn map_alias_with(to: u64, from: u64, len: u64, coalesce: bool) -> bool {
     let (to, from, len) = (to as usize, from as usize, len as usize);
     if len == 0 {
         return true;
@@ -1239,14 +1271,15 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
             true
         } else {
             victory_gpu::framelog::add(victory_gpu::framelog::T::RemapPages, pages as u64);
-            // Where the two ranges overlap, a page looked up may be one just
-            // mapped: stay page by page so each lookup sees live mappings.
+            // Where the two ranges overlap (or when `VICTORY_REMAP_COALESCE=0`),
+            // map strictly page by page.
             let overlap =
                 from < to.saturating_add(total_len) && to < from.saturating_add(total_len);
+            let page_by_page = !coalesce || overlap;
             let mut ok = true;
             let mut i = 0;
             while i < pages {
-                let run = consecutive_run_len(pages, i, overlap, |k| {
+                let run = consecutive_run_len(pages, i, page_by_page, |k| {
                     let at = from.checked_add(k * PAGE)?;
                     slice_at(&physical, at).map(|s| (Arc::as_ptr(&s.section) as usize, s.index))
                 });
@@ -2290,6 +2323,62 @@ mod tests {
         assert_eq!(query(at(0)).host.State, MEM_RESERVE);
         assert_eq!(query(at(2)).host.State, MEM_RESERVE);
         assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
+    }
+
+    #[test]
+    fn remap_coalesce_disabled_keeps_per_page_views_in_map_alias_and_scatter() {
+        const N: usize = 3;
+        let pages = allocate(N);
+        let reserve = || {
+            let p = XMemVirtualAlloc(
+                std::ptr::null_mut(),
+                N * PAGE,
+                MEM_RESERVE | PAGES_64K,
+                0,
+                PAGE_READWRITE,
+            );
+            assert!(!p.is_null());
+            p
+        };
+        let at = |p: *mut c_void, page: usize| p.wrapping_byte_add(page * PAGE);
+        let (src, dst) = (reserve(), reserve());
+        let src_addrs = [at(src, 0), at(src, 1), at(src, 2)];
+        // Scatter with coalescing off maps one 64 KiB view per page.
+        assert_eq!(scatter_with(src_addrs.as_ptr(), N, pages.as_ptr(), false), 1);
+        {
+            let physical = physical();
+            for k in 0..N {
+                assert_eq!(
+                    physical.views.get(&(at(src, k) as usize)).map(|v| v.0),
+                    Some(PAGE),
+                    "scatter page {k} stays a 1-page view when coalescing is off"
+                );
+            }
+        }
+        for k in 0..N {
+            // SAFETY: mapped read-write.
+            unsafe { at(src, k).cast::<u8>().write(70 + k as u8) };
+        }
+        // `map_alias` with coalescing off also maps one 64 KiB view per page.
+        assert!(map_alias_with(dst as u64, src as u64, (N * PAGE) as u64, false));
+        {
+            let physical = physical();
+            for k in 0..N {
+                assert_eq!(
+                    physical.views.get(&(at(dst, k) as usize)).map(|v| v.0),
+                    Some(PAGE),
+                    "map_alias page {k} stays a 1-page view when coalescing is off"
+                );
+            }
+        }
+        for k in 0..N {
+            // SAFETY: mapped read-write.
+            assert_eq!(unsafe { at(dst, k).cast::<u8>().read() }, 70 + k as u8);
+        }
+        let zeros = [0usize; N];
+        assert_eq!(scatter_with(src_addrs.as_ptr(), N, zeros.as_ptr(), false), 1);
+        assert!(map_alias_with(dst as u64, 0, (N * PAGE) as u64, false));
+        assert_eq!(XMemFreePhysicalPages(N, pages.as_ptr()), 1);
     }
 
     /// A thread that reads a mapped page in place, as the GPU side reads a

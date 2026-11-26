@@ -1531,6 +1531,31 @@ pub(crate) struct PageBatch {
 /// Bytes per mapped page.
 const PAGE: u64 = 64 << 10;
 
+/// Parses `VICTORY_REMAP_COALESCE`: on by default; `"0"` restores exact
+/// per-page behaviour in `xmem` and `CopyPageMappingsBatchX`.
+fn parse_remap_coalesce(value: Option<&std::ffi::OsStr>) -> bool {
+    value
+        .and_then(|v| v.to_str())
+        .is_none_or(|s| s.trim() != "0")
+}
+
+/// Whether `CopyPageMappingsBatchX` and `xmem` (`map_alias` / scatter /
+/// `XMemMapPhysicalPages`) coalesce contiguous page runs into multi-page host
+/// views (`VICTORY_REMAP_COALESCE=0` disables coalescing and restores exact
+/// per-page mapping; on by default).
+pub fn remap_coalesce() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_remap_coalesce(std::env::var_os("VICTORY_REMAP_COALESCE").as_deref());
+        if !on {
+            tracing::info!(
+                "remap coalescing disabled (VICTORY_REMAP_COALESCE=0): per-page mapping in xmem and CopyPageMappingsBatchX"
+            );
+        }
+        on
+    })
+}
+
 /// A pending page-mapping operation being coalesced across adjacent ranges
 /// and batches in [`copy_page_mappings`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1599,14 +1624,17 @@ impl PendingPageOp {
 /// map ranges (`kind == 0`, and single-page `kind == 1` with `count == 1`,
 /// which is the pattern the title emits for streaming textures) and adjacent
 /// unmap ranges (`kind == 2`) across both consecutive `PageRange` entries and
-/// consecutive `PageBatch` entries into single `map` calls.
+/// consecutive `PageBatch` entries into single `map` calls when `coalesce` is
+/// true, or dispatching each range directly (exact pre-coalescing behaviour)
+/// when `coalesce` is false.
 ///
 /// Returns `(all_ok, requested_ops, dispatched_calls)` where `requested_ops`
-/// is the number of `map` calls the uncoalesced loop would have issued.
-fn apply_page_batches(
+/// is the number of `map` calls the uncoalesced loop issues.
+fn apply_page_batches_with(
     batches: &[PageBatch],
     pool: u64,
     pool_pages: u32,
+    coalesce: bool,
     mut map: impl FnMut(u64, u64, u64) -> bool,
 ) -> (bool, u64, u64) {
     let mut ok = true;
@@ -1643,7 +1671,10 @@ fn apply_page_batches(
                     if r.count > 0 {
                         if let Some(src) = source.filter(|s| s.checked_add(len).is_some() && at.checked_add(len).is_some()) {
                             requested_ops += 1;
-                            if !pending.as_mut().is_some_and(|p| p.try_merge_map(at, src, len)) {
+                            if !coalesce {
+                                dispatched_calls += 1;
+                                ok &= map(at, src, len);
+                            } else if !pending.as_mut().is_some_and(|p| p.try_merge_map(at, src, len)) {
                                 flush(&mut pending, &mut ok, &mut dispatched_calls, &mut map);
                                 pending = Some(PendingPageOp::Map { dst: at, src, len });
                             }
@@ -1654,7 +1685,7 @@ fn apply_page_batches(
                     }
                 }
                 1 if inside(1) => {
-                    if r.count == 1 {
+                    if coalesce && r.count == 1 {
                         if let Some(src) = source.filter(|s| s.checked_add(PAGE).is_some() && at.checked_add(PAGE).is_some()) {
                             requested_ops += 1;
                             if !pending.as_mut().is_some_and(|p| p.try_merge_map(at, src, PAGE)) {
@@ -1665,7 +1696,7 @@ fn apply_page_batches(
                             flush(&mut pending, &mut ok, &mut dispatched_calls, &mut map);
                             ok = false;
                         }
-                    } else if r.count > 1 {
+                    } else if r.count > 0 {
                         flush(&mut pending, &mut ok, &mut dispatched_calls, &mut map);
                         if let Some(src) = source.filter(|s| s.checked_add(PAGE).is_some() && at.checked_add(len).is_some()) {
                             requested_ops += u64::from(r.count);
@@ -1682,7 +1713,10 @@ fn apply_page_batches(
                     if r.count > 0 {
                         if at.checked_add(len).is_some() {
                             requested_ops += 1;
-                            if !pending.as_mut().is_some_and(|p| p.try_merge_unmap(at, len)) {
+                            if !coalesce {
+                                dispatched_calls += 1;
+                                ok &= map(at, 0, len);
+                            } else if !pending.as_mut().is_some_and(|p| p.try_merge_unmap(at, len)) {
                                 flush(&mut pending, &mut ok, &mut dispatched_calls, &mut map);
                                 pending = Some(PendingPageOp::Unmap { dst: at, len });
                             }
@@ -1703,6 +1737,16 @@ fn apply_page_batches(
     }
     flush(&mut pending, &mut ok, &mut dispatched_calls, &mut map);
     (ok, requested_ops, dispatched_calls)
+}
+
+#[cfg(test)]
+fn apply_page_batches(
+    batches: &[PageBatch],
+    pool: u64,
+    pool_pages: u32,
+    map: impl FnMut(u64, u64, u64) -> bool,
+) -> (bool, u64, u64) {
+    apply_page_batches_with(batches, pool, pool_pages, true, map)
 }
 
 /// `CopyPageMappingsBatchX(count, batches, pool, pool pages, flags)`: maps
@@ -1731,7 +1775,8 @@ extern "system" fn copy_page_mappings(
     } else {
         &[]
     };
-    let (ok, requested, dispatched) = apply_page_batches(batches, pool, pool_pages, map);
+    let (ok, requested, dispatched) =
+        apply_page_batches_with(batches, pool, pool_pages, remap_coalesce(), map);
     #[cfg(windows)]
     if requested > 0 || dispatched > 0 {
         crate::framelog::add(crate::framelog::T::RemapBatchOps, requested);
@@ -2075,6 +2120,54 @@ mod tests {
             vec![
                 (DST, POOL, 2 * PAGE),
                 (DST + 4 * PAGE, POOL + 3 * PAGE, PAGE),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_remap_coalesce_defaults_on_and_disables_on_zero() {
+        use std::ffi::OsStr;
+        assert!(parse_remap_coalesce(None));
+        for on in ["", "1", "true", "on", "2"] {
+            assert!(parse_remap_coalesce(Some(OsStr::new(on))), "{on:?}");
+        }
+        for off in ["0", " 0 ", "0\n"] {
+            assert!(!parse_remap_coalesce(Some(OsStr::new(off))), "{off:?}");
+        }
+    }
+
+    #[test]
+    fn copy_page_mappings_uncoalesced_dispatches_each_range_individually() {
+        const POOL: u64 = 0x2_0000_0000;
+        const DST: u64 = 0x4_0000_0000;
+        let b0_ranges = [
+            PageRange { kind: 1, start: 10, count: 1 },
+            PageRange { kind: 1, start: 11, count: 1 },
+            PageRange { kind: 0, start: 12, count: 2 },
+            PageRange { kind: 2, start: 0, count: 1 },
+        ];
+        let b1_ranges = [PageRange { kind: 2, start: 0, count: 2 }];
+        let batches = [
+            PageBatch { destination: DST, count: b0_ranges.len() as u32, ranges: b0_ranges.as_ptr() },
+            PageBatch { destination: DST + 5 * PAGE, count: 1, ranges: b1_ranges.as_ptr() },
+        ];
+        let mut calls = Vec::new();
+        let (ok, requested, dispatched) =
+            apply_page_batches_with(&batches, POOL, 64, false, |dst, src, len| {
+                calls.push((dst, src, len));
+                true
+            });
+        assert!(ok);
+        assert_eq!(requested, 5);
+        assert_eq!(dispatched, 5);
+        assert_eq!(
+            calls,
+            vec![
+                (DST, POOL + 10 * PAGE, PAGE),
+                (DST + PAGE, POOL + 11 * PAGE, PAGE),
+                (DST + 2 * PAGE, POOL + 12 * PAGE, 2 * PAGE),
+                (DST + 4 * PAGE, 0, PAGE),
+                (DST + 5 * PAGE, 0, 2 * PAGE),
             ]
         );
     }

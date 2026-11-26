@@ -80,6 +80,7 @@ mod texture;
 #[cfg(windows)]
 mod watch;
 
+pub use queue::remap_coalesce;
 #[cfg(windows)]
 pub use host::on_failure;
 #[cfg(windows)]
