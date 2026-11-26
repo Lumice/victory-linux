@@ -72,6 +72,14 @@ thread_local! {
     static PASS_BUDGET: std::cell::Cell<Option<(u64, u64)>> = const { std::cell::Cell::new(None) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Fault-injection mask for [`State::bind_heaps`] tests:
+    /// bit 0: title view heap fails, bit 1: title sampler heap fails,
+    /// bit 2: `memory::heap()` fails, bit 3: `fallback_samplers()` fails.
+    static FAIL_BIND_HEAPS: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
 /// The milliseconds of every frame the pass that uploads textures picked
 /// by index takes before a shader that picks by index has asked for it
 /// (`VICTORY_EARLY_TEXTURES_MS`, 12; 0: never, as before), and the
@@ -1151,44 +1159,74 @@ impl State {
     }
 
     /// Gives the host list the title's heaps (or our fallbacks) when they differ.
-    fn bind_heaps(&mut self, list: &HostList, memory_heap: bool) {
+    /// Returns `false` (dropping the draw/dispatch before binding a root
+    /// signature) if either required shader-visible heap kind cannot be obtained.
+    fn bind_heaps(&mut self, list: &HostList, memory_heap: bool) -> bool {
         let want = Self::wanted(self.heaps, memory_heap);
-        if self.host_heaps != Some(want) {
-            let mut heaps: Vec<Option<ID3D12DescriptorHeap>> = self
-                .heaps
-                .iter()
-                .filter(|&&h| h != 0 && h != SAMPLERS_OURS)
-                .filter_map(|&h| crate::descriptor::heap(h as This).host())
-                .map(|h| Some(h.heap.clone()))
-                .collect();
-            if want[0] == MEMORY_HEAP {
-                match crate::memory::heap() {
-                    Some(h) => {
-                        tracing::debug!("the title binds no view heap: binding ours");
-                        heaps.insert(0, Some(h.heap.clone()));
-                    }
-                    None => {
-                        once!("no view heap of ours to bind");
-                    }
-                }
-            }
-            if want[1] == SAMPLERS_OURS {
-                match crate::descriptor::fallback_samplers() {
-                    Some(h) => {
-                        tracing::debug!("the title binds no sampler heap: binding ours");
-                        heaps.push(Some(h.heap.clone()));
-                    }
-                    None => {
-                        once!("no sampler heap of ours to bind");
-                    }
-                }
-            }
-            heaps.iter().flatten().for_each(|h| list.keep(h));
-            // SAFETY: an open list and shader-visible heaps.
-            unsafe { list.list.SetDescriptorHeaps(&heaps) };
-            self.host_heaps = Some(want);
-            self.host_roots = [0; 2];
+        if self.host_heaps == Some(want) {
+            return true;
         }
+        #[cfg(test)]
+        let fail_mask = FAIL_BIND_HEAPS.with(std::cell::Cell::get);
+        #[cfg(not(test))]
+        let fail_mask = 0u8;
+
+        let view_host = if want[0] == MEMORY_HEAP {
+            if fail_mask & (1 << 2) != 0 {
+                None
+            } else {
+                crate::memory::heap()
+            }
+        } else if want[0] != 0 && fail_mask & (1 << 0) == 0 {
+            let heap = crate::descriptor::heap(want[0] as This);
+            (!heap.samplers()).then(|| heap.host()).flatten()
+        } else {
+            None
+        };
+        let Some(view_host) = view_host else {
+            if want[0] == MEMORY_HEAP {
+                once!("no view heap of ours to bind");
+            } else {
+                once!("a title view heap has no host heap: the draw is dropped");
+            }
+            return false;
+        };
+
+        let sampler_host = if want[1] == SAMPLERS_OURS {
+            if fail_mask & (1 << 3) != 0 {
+                None
+            } else {
+                crate::descriptor::fallback_samplers()
+            }
+        } else if want[1] != 0 && fail_mask & (1 << 1) == 0 {
+            let heap = crate::descriptor::heap(want[1] as This);
+            heap.samplers().then(|| heap.host()).flatten()
+        } else {
+            None
+        };
+        let Some(sampler_host) = sampler_host else {
+            if want[1] == SAMPLERS_OURS {
+                once!("no sampler heap of ours to bind");
+            } else {
+                once!("a title sampler heap has no host heap: the draw is dropped");
+            }
+            return false;
+        };
+
+        if want[0] == MEMORY_HEAP {
+            tracing::debug!("the title binds no view heap: binding ours");
+        }
+        if want[1] == SAMPLERS_OURS {
+            tracing::debug!("the title binds no sampler heap: binding ours");
+        }
+        list.keep(&view_host.heap);
+        list.keep(&sampler_host.heap);
+        let heaps = [Some(view_host.heap.clone()), Some(sampler_host.heap.clone())];
+        // SAFETY: an open list with one view and one sampler shader-visible heap.
+        unsafe { list.list.SetDescriptorHeaps(&heaps) };
+        self.host_heaps = Some(want);
+        self.host_roots = [0; 2];
+        true
     }
 
     /// A descriptor a shader reads through a table: its host slot made if
@@ -1207,7 +1245,9 @@ impl State {
         }
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them.
-        self.bind_heaps(list, self.heaps[0] == 0);
+        if !self.bind_heaps(list, self.heaps[0] == 0) {
+            return false;
+        }
         // The depth target a draw only tests, for the views of it that the
         // draw's shaders read (`readable`).
         let tested = if !compute && self.depth_state == DEPTH_READ {
@@ -1813,7 +1853,7 @@ impl State {
         }
         let ranges = heaps.entry(std::ptr::from_ref(host) as usize).or_insert_with(|| Marked::new(false));
         let changed = host.buffer_changes();
-        let record = |index: u32| heap.handle(index).map(crate::descriptor::record_at);
+        let record = |index: u32| heap.handle(index).and_then(crate::descriptor::try_record_at);
         let slots = ranges.plan(changed, || host.buffer_slots(), record, crate::descriptor::record_entry);
         // Whether the device was there before the pass: a view that removes
         // it is named below.
@@ -1828,8 +1868,13 @@ impl State {
                 ranges.forget(index);
                 continue;
             };
-            // Read before the slot is made: a write after it is seen next pass.
-            let record = crate::descriptor::record_at(handle);
+            // Read fault-safely before the slot is made: a placed descriptor page
+            // unmapped since the last pass forgets the slot and clears its host copy.
+            let Some(record) = crate::descriptor::try_record_at(handle) else {
+                ranges.forget(index);
+                let _ = host.mirror(index, handle, true);
+                continue;
+            };
             let entry = crate::descriptor::record_entry(record);
             same += u64::from(ranges.record_of(index) == Some(record));
             ranges.forget(index);
@@ -4034,5 +4079,447 @@ mod tests {
         assert_eq!(jump_window(remembered, (7, 0, 12), 1 << 20), None);
         assert_eq!(jump_window(remembered, (7, 10, 16), 1 << 20), None);
         assert_eq!(jump_window(None, (7, 10, 12), 1 << 20), None);
+    }
+
+    #[test]
+    fn marked_heap_pass_handles_placed_unmap_raw_sync_and_pass_256() {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS;
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
+            VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        const PAGE: usize = crate::watch::PAGE;
+        const SLOTS_PER_PAGE: usize = PAGE / 32;
+        const HEAP_SLOTS: u32 = (2 * SLOTS_PER_PAGE) as u32;
+        const READ_SLOTS: &str = r#"
+#define RS "DescriptorTable(SRV(t0)), DescriptorTable(SRV(t1)), UAV(u0)"
+ByteAddressBuffer src0 : register(t0);
+ByteAddressBuffer src1 : register(t1);
+RWByteAddressBuffer dst : register(u0);
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void main() {
+    dst.Store(0, src0.Load(0));
+    dst.Store(4, src1.Load(0));
+}
+"#;
+        struct MarkedReset;
+        impl Drop for MarkedReset {
+            fn drop(&mut self) {
+                crate::heap_pass::TEST_FORCE_MARKED.store(0, Ordering::Relaxed);
+            }
+        }
+        let _reset = MarkedReset;
+
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+
+        // 2-page placed view heap (`2 * PAGE`: slot `SLOTS_PER_PAGE` starts page 2).
+        // SAFETY: private write-watched allocation freed at the end of the test.
+        let heap_mem = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                2 * PAGE,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        } as *mut u8;
+        assert!(!heap_mem.is_null());
+        let h = crate::descriptor::test_create_heap(0, HEAP_SLOTS, heap_mem as u64, (2 * PAGE) as u64);
+        assert_eq!(crate::descriptor::heap(h).index(heap_mem as u64), Some(0));
+        let host_heap = crate::descriptor::heap(h).host().expect("host view heap");
+        let host_heap_ptr = std::ptr::from_ref(host_heap) as usize;
+
+        // Two private title buffers plus an orphan buffer registered mid-test.
+        // SAFETY: private write-watched allocations freed at the end of the test.
+        let buf_a = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                PAGE,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        } as *mut u8;
+        let buf_b = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                PAGE,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        } as *mut u8;
+        let buf_orphan = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                PAGE,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        } as *mut u8;
+        assert!(!buf_a.is_null() && !buf_b.is_null() && !buf_orphan.is_null());
+        crate::shadow::register_buffer(buf_a as usize, buf_a as u64, PAGE as u64, false);
+        crate::shadow::register_buffer(buf_b as usize, buf_b as u64, PAGE as u64, false);
+
+        // Tabled resource + SRV in slot 2 so `descriptor::forget` invalidation is exercised.
+        let mut tabled_res: This = std::ptr::null();
+        let tabled_heap_props = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let tabled_res_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: PAGE as u64,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let tabled_srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    FirstElement: 0,
+                    NumElements: (PAGE / 4) as u32,
+                    StructureByteStride: 0,
+                    Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                },
+            },
+        };
+        let srv_words: [u32; 10] = unsafe {
+            std::ptr::from_ref(&tabled_srv_desc)
+                .cast::<[u32; 10]>()
+                .read_unaligned()
+        };
+        let hr = crate::resource::create_committed(
+            std::ptr::null(),
+            std::ptr::from_ref(&tabled_heap_props).cast(),
+            0,
+            std::ptr::from_ref(&tabled_res_desc).cast(),
+            0,
+            std::ptr::null(),
+            std::ptr::from_ref(&ID3D12Resource::IID).cast(),
+            &mut tabled_res,
+        );
+        assert_eq!(hr, crate::object::S_OK);
+
+        let placed_res_desc = {
+            let mut r = [0u32; 14];
+            r[0] = 1;
+            r[4] = PAGE as u32;
+            r[6] = 1;
+            r[7] = 1 | (1 << 16);
+            r[11] = 1;
+            r
+        };
+        let placed_desc_for = |va: u64| {
+            let mut d = [0u32; 16];
+            d[..10].copy_from_slice(&srv_words);
+            d[10] = va as u32;
+            d[11] = (va >> 32) as u32;
+            d
+        };
+
+        let slot_handle = |slot: usize| heap_mem as u64 + (slot * 32) as u64;
+        let desc_a = placed_desc_for(buf_a as u64);
+        crate::descriptor::create_placed_srv(std::ptr::null(), &placed_res_desc, &desc_a, slot_handle(0));
+        let mut scratch = [0u8; 32];
+        let desc_b = placed_desc_for(buf_b as u64);
+        crate::descriptor::create_placed_srv(
+            std::ptr::null(),
+            &placed_res_desc,
+            &desc_b,
+            scratch.as_mut_ptr() as u64,
+        );
+        // Raw byte copy into `SLOTS_PER_PAGE` (start of page 2), mirrored via `sync_heaps`.
+        // SAFETY: both `scratch` and page 2 start hold 32 bytes inside committed memory.
+        unsafe {
+            std::ptr::copy_nonoverlapping(scratch.as_ptr(), heap_mem.add(PAGE), 32);
+        }
+        crate::descriptor::create_srv(std::ptr::null(), tabled_res, &srv_words, slot_handle(2));
+        crate::descriptor::sync_heaps();
+
+        let code = crate::host::compile_hlsl(READ_SLOTS, "marked_heap_read", "main", "cs_5_1")
+            .expect("HLSL compute shader");
+        let uav_heap_props = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let uav_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 16,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut uav_out: Option<ID3D12Resource> = None;
+        // SAFETY: live device creating default UAV buffer.
+        let (root, pso): (ID3D12RootSignature, ID3D12PipelineState) = unsafe {
+            let root: ID3D12RootSignature =
+                host.device.CreateRootSignature(0, &code).expect("root signature");
+            let pso = host
+                .device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: code.as_ptr().cast(),
+                        BytecodeLength: code.len(),
+                    },
+                    ..Default::default()
+                })
+                .expect("compute pso");
+            host.device
+                .CreateCommittedResource(
+                    &uav_heap_props,
+                    D3D12_HEAP_FLAG_NONE,
+                    &uav_desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut uav_out,
+                )
+                .expect("uav_out");
+            (root, pso)
+        };
+        let uav_out = uav_out.unwrap();
+        let readback = host.read_back_buffer(16).unwrap();
+
+        let mut state = State::default();
+        state.set_heaps(&[h]);
+
+        let run_pass_and_read = |mode: u8, val_a: u32, val_b: u32, pass_only: bool| -> [u32; 2] {
+            crate::heap_pass::TEST_FORCE_MARKED.store(mode, Ordering::Relaxed);
+            // SAFETY: writing within private committed buffers `buf_a` and `buf_b`.
+            unsafe {
+                buf_a.cast::<u32>().write_volatile(val_a);
+                buf_b.cast::<u32>().write_volatile(val_b);
+            }
+            crate::frame::bump_for_test();
+            let list = host.new_list().unwrap();
+            assert!(state.heap_buffers(&list).is_some());
+            if !pass_only {
+                let heaps = [Some(host_heap.heap.clone())];
+                // SAFETY: open list, live heap, root signature, PSO, and UAV output buffer.
+                unsafe {
+                    list.list.SetDescriptorHeaps(&heaps);
+                    list.list.SetComputeRootSignature(&root);
+                    list.list.SetPipelineState(&pso);
+                    list.list.SetComputeRootDescriptorTable(0, host_heap.gpu_handle(0));
+                    list.list.SetComputeRootDescriptorTable(1, host_heap.gpu_handle(SLOTS_PER_PAGE as u32));
+                    list.list.SetComputeRootUnorderedAccessView(2, uav_out.GetGPUVirtualAddress());
+                    list.list.Dispatch(1, 1, 1);
+                }
+            }
+            list.close();
+            host.execute(&[&list]);
+            assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+            if pass_only {
+                return [0, 0];
+            }
+            let copy_list = host.new_list().unwrap();
+            // SAFETY: previous execute decayed `uav_out` back to COMMON for readback.
+            unsafe {
+                copy_list.list.CopyBufferRegion(&readback, 0, &uav_out, 0, 8);
+            }
+            copy_list.close();
+            host.execute(&[&copy_list]);
+            let mut mapped = std::ptr::null_mut();
+            // SAFETY: 16-byte readback completed and fenced.
+            unsafe {
+                readback.Map(0, None, Some(&mut mapped)).unwrap();
+                let words = mapped.cast::<[u32; 2]>().read_unaligned();
+                readback.Unmap(0, None);
+                words
+            }
+        };
+
+        // Parity between marked (`2`) and unmarked (`1`) passes.
+        assert_eq!(run_pass_and_read(2, 0x1111_0001, 0x2222_0002, false), [0x1111_0001, 0x2222_0002]);
+        assert!(host_heap.made(0));
+        assert!(host_heap.made(SLOTS_PER_PAGE as u32));
+        assert_eq!(run_pass_and_read(1, 0x3333_0003, 0x4444_0004, false), [0x3333_0003, 0x4444_0004]);
+        assert_eq!(run_pass_and_read(2, 0x5555_0005, 0x6666_0006, false), [0x5555_0005, 0x6666_0006]);
+
+        // Releasing tabled resource triggers `descriptor::forget` -> next marked pass unmakes slot 2.
+        crate::heap_pass::TEST_FORCE_MARKED.store(2, Ordering::Relaxed);
+        crate::object::slot::<extern "system" fn(This) -> u32>(tabled_res, 0x10)(tabled_res);
+        run_pass_and_read(2, 0x5555_0005, 0x6666_0006, true);
+        assert!(!host_heap.made(2), "released tabled SRV must be cleared in marked pass");
+
+        // Decommit page 2 (slot `SLOTS_PER_PAGE`) and advance through `FULL_EVERY` (256) passes without fault.
+        // SAFETY: decommits second page of our private heap allocation.
+        unsafe {
+            assert_ne!(VirtualFree(heap_mem.add(PAGE).cast(), PAGE, MEM_DECOMMIT), 0);
+        }
+        for _ in 0..257 {
+            let list = host.new_list().unwrap();
+            crate::frame::bump_for_test();
+            assert!(state.heap_buffers(&list).is_some());
+            list.close();
+        }
+        let after_decommit = run_pass_and_read(2, 0x7777_0007, 0x8888_0008, false);
+        assert!(host_heap.made(0));
+        assert!(!host_heap.made(SLOTS_PER_PAGE as u32), "decommitted page 2 slot must be cleared without fault");
+        assert_eq!(after_decommit, [0x7777_0007, 0], "decommitted page 2 slot reads zero");
+
+        // Place orphan buffer view in slot 1 before registering `buf_orphan`, recommit page 2,
+        // rewrite slot `SLOTS_PER_PAGE` via raw copy of a fresh placed view + `sync_heaps`,
+        // then advance across `ORPHANS_EVERY` (16).
+        let desc_orphan = placed_desc_for(buf_orphan as u64);
+        crate::descriptor::create_placed_srv(std::ptr::null(), &placed_res_desc, &desc_orphan, slot_handle(1));
+        run_pass_and_read(2, 0x7777_0007, 0x8888_0008, true);
+        crate::shadow::register_buffer(buf_orphan as usize, buf_orphan as u64, PAGE as u64, false);
+        let srv_offset = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    FirstElement: 4,
+                    NumElements: ((PAGE - 16) / 4) as u32,
+                    StructureByteStride: 0,
+                    Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                },
+            },
+        };
+        let mut desc_b2 = [0u32; 16];
+        // SAFETY: `D3D12_SHADER_RESOURCE_VIEW_DESC` fits in 40 bytes (`[u32; 10]`).
+        desc_b2[..10].copy_from_slice(&unsafe {
+            std::ptr::from_ref(&srv_offset).cast::<[u32; 10]>().read_unaligned()
+        });
+        desc_b2[10] = buf_b as u64 as u32;
+        desc_b2[11] = ((buf_b as u64) >> 32) as u32;
+        let mut scratch2 = [0u8; 32];
+        crate::descriptor::create_placed_srv(
+            std::ptr::null(),
+            &placed_res_desc,
+            &desc_b2,
+            scratch2.as_mut_ptr() as u64,
+        );
+        // SAFETY: recommits within our private 2-page region and writes `buf_b + 16`.
+        unsafe {
+            let recommitted = VirtualAlloc(heap_mem.add(PAGE).cast(), PAGE, MEM_COMMIT, PAGE_READWRITE);
+            assert!(!recommitted.is_null());
+            std::ptr::copy_nonoverlapping(scratch2.as_ptr(), heap_mem.add(PAGE), 32);
+            buf_b.add(16).cast::<u32>().write_volatile(0xBBBB_000B);
+        }
+        crate::descriptor::sync_heaps();
+        for _ in 0..17 {
+            let list = host.new_list().unwrap();
+            crate::frame::bump_for_test();
+            assert!(state.heap_buffers(&list).is_some());
+            list.close();
+        }
+        assert!(host_heap.made(1), "orphan slot must be picked up by pass 16");
+        assert!(host_heap.made(SLOTS_PER_PAGE as u32), "recommitted page 2 slot must recover after sync_heaps");
+        assert_eq!(run_pass_and_read(2, 0x9999_0009, 0xAAAA_000A, false), [0x9999_0009, 0xBBBB_000B]);
+
+        // Clean up static test state, shadow entries, descriptor heap, and allocations.
+        if let Some(map) = MARKED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            map.remove(&host_heap_ptr);
+        }
+        if let Some(map) = RANGES.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            map.remove(&host_heap_ptr);
+        }
+        crate::shadow::unregister(buf_a as usize, buf_a as u64);
+        crate::shadow::unregister(buf_b as usize, buf_b as u64);
+        crate::shadow::unregister(buf_orphan as usize, buf_orphan as u64);
+        crate::descriptor::test_release_heap(h);
+        // SAFETY: all lists executed and heap/buffers unregistered.
+        unsafe {
+            VirtualFree(heap_mem.cast(), 0, MEM_RELEASE);
+            VirtualFree(buf_a.cast(), 0, MEM_RELEASE);
+            VirtualFree(buf_b.cast(), 0, MEM_RELEASE);
+            VirtualFree(buf_orphan.cast(), 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn bind_heaps_covers_all_combinations_cuts_and_allocation_failures() {
+        struct FailMaskReset;
+        impl Drop for FailMaskReset {
+            fn drop(&mut self) {
+                FAIL_BIND_HEAPS.with(|c| c.set(0));
+            }
+        }
+        let _reset = FailMaskReset;
+
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let vh = crate::descriptor::test_create_heap(0, 64, 0, 0);
+        let sh = crate::descriptor::test_create_heap(1, 16, 0, 0);
+        let gfx = crate::pipeline::host::tests::test_pipeline(false).expect("test graphics pipeline");
+        let cs = crate::pipeline::host::tests::test_pipeline(true).expect("test compute pipeline");
+
+        // All 4 heap combinations across both graphics and compute plus command-list cuts.
+        let combos: &[(&[This], [usize; 2])] = &[
+            (&[], [MEMORY_HEAP, SAMPLERS_OURS]),
+            (&[vh], [vh as usize, SAMPLERS_OURS]),
+            (&[sh], [MEMORY_HEAP, sh as usize]),
+            (&[vh, sh], [vh as usize, sh as usize]),
+        ];
+        for (heaps, expected) in combos {
+            for (pipe, compute) in [(&gfx, false), (&cs, true)] {
+                let mut state = State::default();
+                state.set_heaps(heaps);
+                let list = host.new_list().unwrap();
+                assert!(state.bind(&list, pipe, compute), "combo {expected:#x?} compute={compute}");
+                assert_eq!(state.host_heaps, Some(*expected));
+                // Simulate a command-list cut (`host_state_lost`) and rebind.
+                state.host_state_lost();
+                assert_eq!(state.host_heaps, None);
+                assert_eq!(state.host_roots, [0, 0]);
+                assert!(state.bind(&list, pipe, compute), "rebind after cut");
+                assert_eq!(state.host_heaps, Some(*expected));
+                list.close();
+                host.execute(&[&list]);
+                // SAFETY: live device query.
+                assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+            }
+        }
+
+        // All 4 `FAIL_BIND_HEAPS` fault-injection bits drop cleanly before root sig/pso or caching.
+        let fault_cases: &[(u8, &[This])] = &[
+            (1 << 0, &[vh, sh]),
+            (1 << 1, &[vh, sh]),
+            (1 << 2, &[]),
+            (1 << 3, &[vh]),
+        ];
+        for &(mask, heaps) in fault_cases {
+            let mut state = State::default();
+            state.set_heaps(heaps);
+            let list = host.new_list().unwrap();
+            FAIL_BIND_HEAPS.with(|c| c.set(mask));
+            assert!(
+                !state.bind(&list, &cs, true),
+                "mask {mask:#x} must fail State::bind cleanly"
+            );
+            assert_eq!(state.host_heaps, None, "failed bind must not cache heaps");
+            assert_eq!(state.host_roots, [0, 0], "failed bind must not bind root signature");
+            FAIL_BIND_HEAPS.with(|c| c.set(0));
+            assert!(state.bind(&list, &cs, true), "recovery bind must succeed");
+            list.close();
+            host.execute(&[&list]);
+            // SAFETY: live device query.
+            assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+        }
+
+        crate::descriptor::test_release_heap(vh);
+        crate::descriptor::test_release_heap(sh);
     }
 }

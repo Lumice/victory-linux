@@ -73,6 +73,36 @@ pub(crate) fn heap<'a>(this: This) -> &'a Heap {
     unsafe { &*this.cast::<Heap>() }
 }
 
+/// Creates a shader-visible descriptor heap for unit/GPU tests (`size > 0`
+/// for a placed heap at `address`, `0` for an owned heap) and returns its
+/// handle.
+#[cfg(all(windows, test))]
+pub(crate) fn test_create_heap(kind: u32, count: u32, address: u64, size: u64) -> This {
+    #[repr(C)]
+    struct Extended(HeapDesc, Placement);
+    let extended = Extended(
+        HeapDesc {
+            kind,
+            count,
+            flags: SHADER_VISIBLE,
+            nodes: 1,
+        },
+        Placement { address, size },
+    );
+    let mut h: This = std::ptr::null();
+    let hr = create_heap(std::ptr::null(), &extended.0, &HEAP_IIDS[0], &mut h);
+    assert_eq!(hr, crate::object::S_OK, "test_create_heap failed: {hr:#x}");
+    h
+}
+
+/// Releases a heap created by [`test_create_heap`].
+#[cfg(all(windows, test))]
+pub(crate) fn test_release_heap(h: This) {
+    if !h.is_null() {
+        crate::object::slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
+    }
+}
+
 impl Heap {
     /// Whether this is a sampler heap.
     pub(crate) fn samplers(&self) -> bool {
@@ -935,11 +965,35 @@ pub(crate) fn take_forgotten() -> Option<Vec<u32>> {
 }
 
 /// The record at `handle` (a descriptor slot in title memory): its tag and
-/// two words, read as they are.
+/// two words, read through a fault-safe copy (`None` if `handle` is 0 or
+/// points into unmapped/inaccessible memory).
+pub(crate) fn try_record_at(handle: u64) -> Option<[u32; 3]> {
+    if handle == 0 {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        let mut bytes = [0u8; 12];
+        if !crate::host::read_into_now(handle as *const u8, &mut bytes) {
+            return None;
+        }
+        Some([
+            u32::from_le_bytes(bytes[0..4].try_into().unwrap()),
+            u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
+            u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
+        ])
+    }
+    #[cfg(not(windows))]
+    {
+        // SAFETY: on non-Windows unit targets test handles point to live slices.
+        Some(unsafe { (handle as *const [u32; 3]).read_unaligned() })
+    }
+}
+
+/// The record at `handle` (a descriptor slot in title memory): its tag and
+/// two words, or `[0; 3]` if `handle` is 0 or unreadable.
 pub(crate) fn record_at(handle: u64) -> [u32; 3] {
-    // SAFETY: the handle is a descriptor slot in title memory, at least 16
-    // bytes.
-    unsafe { (handle as *const [u32; 3]).read_unaligned() }
+    try_record_at(handle).unwrap_or([0; 3])
 }
 
 /// The view table entry a record names, if it names one (not a view named
@@ -966,11 +1020,7 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
 
 /// The view recorded at `handle`, if one is (and its resource is alive).
 pub(crate) fn view(handle: u64) -> Option<View> {
-    if handle == 0 {
-        return None;
-    }
-    // SAFETY: the handle is a descriptor slot the title passes back.
-    let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+    let [tag, i, generation] = try_record_at(handle)?;
     if tag != VIEW_TAG {
         return None;
     }

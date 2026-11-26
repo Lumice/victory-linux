@@ -31,12 +31,18 @@ pub(crate) struct Pending {
     made: OnceLock<Option<HostPipeline>>,
     /// When a worker claimed it ([`crate::host::now_us`]); 0 until then.
     claimed_us: AtomicU64,
+    /// Number of abandoned claims recovered so far (`>= 1` stops requeueing).
+    abandoned_count: AtomicU8,
     /// Whether this pipeline is currently counted in [`WAITING`].
     in_waiting: AtomicBool,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
     key: String,
     used: AtomicBool,
+    #[cfg(test)]
+    test_attempts: AtomicU8,
+    #[cfg(test)]
+    make_hook: Option<Arc<dyn Fn(u8) + Send + Sync>>,
 }
 
 /// Time in microseconds before a `MAKING` claim is treated as abandoned.
@@ -62,15 +68,31 @@ impl Pending {
             queue_state: AtomicU8::new(NOT_QUEUED),
             made: OnceLock::new(),
             claimed_us: AtomicU64::new(0),
+            abandoned_count: AtomicU8::new(0),
             in_waiting: AtomicBool::new(false),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
+            #[cfg(test)]
+            test_attempts: AtomicU8::new(0),
+            #[cfg(test)]
+            make_hook: None,
         }
     }
 
     fn make(&self) {
-        self.made
-            .get_or_init(|| HostPipeline::new(&self.shaders, self.graphics.as_deref()));
+        // Build outside `OnceLock` so a replacement worker after an abandoned
+        // claim does not block on the stuck initializer inside `get_or_init`.
+        if self.made.get().is_none() {
+            #[cfg(test)]
+            if let Some(hook) = &self.make_hook {
+                let attempt = self.test_attempts.fetch_add(1, Ordering::AcqRel);
+                hook(attempt);
+            }
+            if self.made.get().is_none() {
+                let built = HostPipeline::new(&self.shaders, self.graphics.as_deref());
+                let _ = self.made.set(built);
+            }
+        }
         let (lock, done) = &DONE;
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
         done.notify_all();
@@ -136,8 +158,9 @@ pub(crate) fn waiting() -> u64 {
     WAITING.load(Ordering::Relaxed)
 }
 
-/// Requeues a `MAKING` claim older than [`ABANDONED_US`] once so frames
-/// stop stalling on a dead worker, preserving `WAITING` accounting.
+/// Requeues a `MAKING` claim older than [`ABANDONED_US`] at most once so
+/// frames stop stalling on a dead or hung worker without consuming all workers
+/// on a deterministic hang.
 fn recover_abandoned(p: &Arc<Pending>, now_us: u64) -> bool {
     if p.made.get().is_some() {
         return false;
@@ -155,11 +178,18 @@ fn recover_abandoned(p: &Arc<Pending>, now_us: u64) -> bool {
             )
             .is_ok()
         {
-            p.make();
-            return true;
+            if p.abandoned_count.fetch_add(1, Ordering::AcqRel) == 0 {
+                p.make();
+                return true;
+            }
+            let _ = p.made.set(None);
+            let (lock, done) = &DONE;
+            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            done.notify_all();
         }
         return false;
     }
+    let mut resolve_none = false;
     let requeued = {
         let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         if p.made.get().is_some()
@@ -167,7 +197,7 @@ fn recover_abandoned(p: &Arc<Pending>, now_us: u64) -> bool {
             || p.claimed_us.load(Ordering::Relaxed) != claimed
         {
             false
-        } else {
+        } else if p.abandoned_count.fetch_add(1, Ordering::AcqRel) == 0 {
             p.claimed_us.store(0, Ordering::Relaxed);
             p.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
             if queue.push(p, REQUESTED).is_some() {
@@ -182,9 +212,29 @@ fn recover_abandoned(p: &Arc<Pending>, now_us: u64) -> bool {
             } else {
                 false
             }
+        } else {
+            // Replacement worker also timed out: stop burning worker threads and
+            // answer `None` so frames drop draws instead of stalling further.
+            p.claimed_us.store(0, Ordering::Relaxed);
+            let _ = p.made.set(None);
+            if p.in_waiting.swap(false, Ordering::Relaxed)
+                && WAITING.fetch_sub(1, Ordering::Relaxed) == 1
+            {
+                drained();
+            }
+            resolve_none = true;
+            false
         }
     };
-    if requeued {
+    if resolve_none {
+        let (lock, done) = &DONE;
+        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        done.notify_all();
+        tracing::error!(
+            key = %p.key,
+            "a pipeline hung two workers past the timeout; answered none"
+        );
+    } else if requeued {
         tracing::warn!(
             key = %p.key,
             "a pipeline claimed by a worker that never answered is queued again"
@@ -587,5 +637,120 @@ mod tests {
         }
         assert!(matches!(p.made.get(), Some(None)));
         assert!(!p.in_waiting.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn stuck_initializer_does_not_block_replacement_or_other_jobs() {
+        use std::sync::atomic::AtomicUsize;
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let entered0 = Arc::new(AtomicBool::new(false));
+        let gate1 = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let mut p1 = Pending::new(Vec::new(), None);
+        p1.key = "stuck-init-test-1".to_owned();
+        p1.make_hook = Some({
+            let active = active.clone();
+            let entered0 = entered0.clone();
+            let gate = gate1.clone();
+            Arc::new(move |attempt| {
+                if attempt == 0 {
+                    active.fetch_add(1, Ordering::AcqRel);
+                    entered0.store(true, Ordering::Release);
+                    let (lock, cv) = &*gate;
+                    let mut release = lock.lock().unwrap();
+                    let deadline = Instant::now();
+                    while !*release && deadline.elapsed() < Duration::from_secs(10) {
+                        release = cv.wait_timeout(release, Duration::from_secs(1)).unwrap().0;
+                    }
+                    active.fetch_sub(1, Ordering::AcqRel);
+                }
+            })
+        });
+        let p1 = Arc::new(p1);
+        start(&p1, REQUESTED);
+
+        let started = Instant::now();
+        while (!entered0.load(Ordering::Acquire) || p1.claimed_us.load(Ordering::Acquire) == 0)
+            && started.elapsed() < Duration::from_secs(10)
+        {
+            std::thread::yield_now();
+        }
+        assert!(entered0.load(Ordering::Acquire));
+
+        let c0 = p1.claimed_us.load(Ordering::Acquire);
+        assert!(recover_abandoned(&p1, c0 + ABANDONED_US + 1));
+
+        // While worker 0 is STILL blocked on attempt 0, the replacement worker
+        // resolves `p1` without blocking on OnceLock AND another job finishes.
+        let other = Arc::new(Pending::new(Vec::new(), None));
+        start(&other, REQUESTED);
+        let wait_start = Instant::now();
+        while (p1.made.get().is_none() || other.made.get().is_none())
+            && wait_start.elapsed() < Duration::from_secs(10)
+        {
+            std::thread::yield_now();
+        }
+        assert!(matches!(p1.made.get(), Some(None)));
+        assert!(matches!(other.made.get(), Some(None)));
+        assert!(p1.test_attempts.load(Ordering::Acquire) >= 2);
+
+        *gate1.0.lock().unwrap() = true;
+        gate1.1.notify_all();
+        while active.load(Ordering::Acquire) > 0 && started.elapsed() < Duration::from_secs(10) {
+            std::thread::yield_now();
+        }
+
+        // Second abandonment caps retries and resolves `None` without spawning a 3rd attempt.
+        let entered_both = Arc::new([AtomicBool::new(false), AtomicBool::new(false)]);
+        let gate2 = Arc::new((Mutex::new(false), Condvar::new()));
+        let mut p2 = Pending::new(Vec::new(), None);
+        p2.key = "stuck-init-test-2".to_owned();
+        p2.make_hook = Some({
+            let active = active.clone();
+            let entered_both = entered_both.clone();
+            let gate = gate2.clone();
+            Arc::new(move |attempt| {
+                active.fetch_add(1, Ordering::AcqRel);
+                if let Some(flag) = entered_both.get(usize::from(attempt)) {
+                    flag.store(true, Ordering::Release);
+                }
+                let (lock, cv) = &*gate;
+                let mut release = lock.lock().unwrap();
+                let deadline = Instant::now();
+                while !*release && deadline.elapsed() < Duration::from_secs(10) {
+                    release = cv.wait_timeout(release, Duration::from_secs(1)).unwrap().0;
+                }
+                active.fetch_sub(1, Ordering::AcqRel);
+            })
+        });
+        let p2 = Arc::new(p2);
+        start(&p2, REQUESTED);
+        while (!entered_both[0].load(Ordering::Acquire)
+            || p2.claimed_us.load(Ordering::Acquire) == 0)
+            && started.elapsed() < Duration::from_secs(10)
+        {
+            std::thread::yield_now();
+        }
+        let c0 = p2.claimed_us.load(Ordering::Acquire);
+        assert!(recover_abandoned(&p2, c0 + ABANDONED_US + 1));
+
+        while (!entered_both[1].load(Ordering::Acquire)
+            || p2.claimed_us.load(Ordering::Acquire) == 0)
+            && started.elapsed() < Duration::from_secs(10)
+        {
+            std::thread::yield_now();
+        }
+        let c1 = p2.claimed_us.load(Ordering::Acquire);
+        assert!(!recover_abandoned(&p2, c1 + ABANDONED_US + 1));
+        assert!(matches!(p2.made.get(), Some(None)));
+        assert!(!p2.in_waiting.load(Ordering::Relaxed));
+        assert_eq!(p2.test_attempts.load(Ordering::Acquire), 2);
+
+        *gate2.0.lock().unwrap() = true;
+        gate2.1.notify_all();
+        while active.load(Ordering::Acquire) > 0 && started.elapsed() < Duration::from_secs(10) {
+            std::thread::yield_now();
+        }
     }
 }

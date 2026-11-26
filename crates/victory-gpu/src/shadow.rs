@@ -197,7 +197,7 @@ fn cards_which() -> u8 {
 /// Whether a buffer of aligned `size` bytes is eligible for card placement
 /// given `min_bytes` (`card_limits().0`), `most_bytes` (`card_buffer_most()`),
 /// `which` (`cards_which()`), and `unordered` (`ALLOW_UNORDERED_ACCESS`).
-fn card_buffer_eligible(
+pub(crate) fn card_buffer_eligible(
     cards_on: bool,
     size: u64,
     min_bytes: u64,

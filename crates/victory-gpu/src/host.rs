@@ -894,7 +894,9 @@ mod tests {
 
     use super::*;
 
-    /// Run once with VICTORY_CARD_SYNC_BATCH=0 and once with it set to 1.
+    /// Run once with VICTORY_CARD_SYNC_BATCH=0, once with 1, once with alt,
+    /// and once with VICTORY_CARD_BUFFER_MOST_MB=128 VICTORY_CARD_BUFFERS_RO=2
+    /// VICTORY_CARD_SYNC_BATCH=1.
     #[test]
     #[ignore = "requires a D3D12 adapter and the card hash pipeline; run alone"]
     fn two_dirty_card_buffers_reach_readback_in_the_same_submission() {
@@ -904,8 +906,37 @@ mod tests {
         const MEM_WRITE_WATCH: u32 = 0x20_0000;
         const MIB: usize = 1 << 20;
         const PIECE: usize = 64 << 10;
+        const WRITE_U32: &str = r#"
+#define RS "RootConstants(num32BitConstants=2, b0), UAV(u0)"
+cbuffer What : register(b0) { uint offset; uint value; };
+RWByteAddressBuffer dst : register(u0);
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void main() {
+    dst.Store(offset, value);
+}
+"#;
         let host = super::host().expect("a D3D12 device");
         assert!(host.card_ready(), "the card hash pipeline must be available");
+        let code = super::compile_hlsl(WRITE_U32, "sync_batch_write", "main", "cs_5_1")
+            .expect("test HLSL compute shader must compile");
+        // SAFETY: valid root signature and compute pipeline description on a live device.
+        let (root, pso): (ID3D12RootSignature, ID3D12PipelineState) = unsafe {
+            let root: ID3D12RootSignature =
+                host.device.CreateRootSignature(0, &code).expect("root signature");
+            let pso = host
+                .device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: code.as_ptr().cast(),
+                        BytecodeLength: code.len(),
+                    },
+                    ..Default::default()
+                })
+                .expect("compute pso");
+            (root, pso)
+        };
         // SAFETY: a private allocation held through the fenced submissions.
         let allocation = unsafe {
             VirtualAlloc(
@@ -918,64 +949,123 @@ mod tests {
         assert!(!allocation.is_null());
         let bases = [allocation as usize, allocation as usize + MIB];
         let shadows = bases.map(|base| {
-            crate::shadow::register(base, base as u64, MIB as u64);
+            crate::shadow::register_buffer(base, base as u64, MIB as u64, true);
             let copy = crate::shadow::find(base as u64, MIB as u64).unwrap();
             assert!(copy.carded(), "both title buffers must have a card copy");
             copy
         });
-        let readback = host.read_back_buffer(16).unwrap();
+        let readback = host.read_back_buffer(32).unwrap();
         let hash_readback = host.read_back_buffer(64).unwrap();
+        let alt_mode = std::env::var("VICTORY_CARD_SYNC_BATCH").as_deref() == Ok("alt");
         let mut previous = [0u128; 4];
-        for round in [0x11u32, 0x55] {
+        let mut last_cpu = [[0u32; 2]; 2];
+        let mut last_gpu = [[0u32; 2]; 2];
+
+        for (round_idx, &round) in [0x11u32, 0x55].iter().enumerate() {
+            if alt_mode {
+                super::TEST_SYNC_BATCH_ALT_PHASE
+                    .store(if round_idx == 0 { 2 } else { 1 }, Ordering::Relaxed);
+            }
             let list = host.new_list().unwrap();
-            let mut expected = [0u32; 4];
+            let mut expected_card = [0u32; 8];
             for (i, (shadow, &base)) in shadows.iter().zip(&bases).enumerate() {
-                for (j, offset) in [32, PIECE + 20].into_iter().enumerate() {
-                    let k = 2 * i + j;
-                    expected[k] = round * 0x0101_0101 + k as u32;
-                    // SAFETY: aligned dword in the private allocation.
-                    unsafe {
-                        ((base + offset) as *mut u32).write_volatile(expected[k]);
-                    }
-                    shadow.refresh(&list, (base + offset) as u64, 4);
-                    // Request the before-hash for each of the two distinct pieces.
-                    shadow.gpu_writes(&list, (base + offset) as u64, 4);
-                    // SAFETY: the readback and the copy outlive this fenced list.
-                    unsafe {
-                        list.list.CopyBufferRegion(
-                            &readback,
-                            (k * 4) as u64,
-                            &shadow.buffer,
-                            offset as u64,
-                            4,
-                        );
-                    }
+                let cpu0 = round * 0x0101_0101 + (2 * i) as u32;
+                let cpu1 = round * 0x0101_0101 + (2 * i + 1) as u32;
+                let gpu0 = 0xA000_0000 | (round << 16) | i as u32;
+                let gpu2 = 0xB000_0000 | (round << 16) | i as u32;
+                last_cpu[i] = [cpu0, cpu1];
+                last_gpu[i] = [gpu0, gpu2];
+                expected_card[4 * i] = cpu0;
+                expected_card[4 * i + 1] = gpu0;
+                expected_card[4 * i + 2] = cpu1;
+                expected_card[4 * i + 3] = gpu2;
+
+                // SAFETY: aligned dwords in the private write-watched allocation.
+                unsafe {
+                    ((base + 32) as *mut u32).write_volatile(cpu0);
+                    ((base + PIECE + 20) as *mut u32).write_volatile(cpu1);
+                }
+                shadow.refresh(&list, (base + 32) as u64, 4);
+                shadow.refresh(&list, (base + PIECE + 20) as u64, 4);
+                shadow.gpu_writes(&list, base as u64, 64);
+                shadow.gpu_writes(&list, (base + PIECE + 20) as u64, 4);
+                shadow.gpu_writes(&list, (base + 2 * PIECE + 16) as u64, 4);
+
+                // SAFETY: open command list, live compute pipeline, and card UAV buffer.
+                unsafe {
+                    list.list.SetComputeRootSignature(&root);
+                    list.list.SetPipelineState(&pso);
+                    list.list.SetComputeRootUnorderedAccessView(1, shadow.buffer.GetGPUVirtualAddress());
+                    let overlapping = [48u32, gpu0];
+                    list.list.SetComputeRoot32BitConstants(0, 2, overlapping.as_ptr().cast(), 0);
+                    list.list.Dispatch(1, 1, 1);
+                    let disjoint = [(2 * PIECE + 16) as u32, gpu2];
+                    list.list.SetComputeRoot32BitConstants(0, 2, disjoint.as_ptr().cast(), 0);
+                    list.list.Dispatch(1, 1, 1);
                 }
             }
             list.close();
             host.execute(&[&list]);
-            let mut mapped = std::ptr::null_mut();
-            // SAFETY: execute waited for all four writes, and the buffer holds 16 bytes.
-            let got = unsafe {
-                readback.Map(0, None, Some(&mut mapped)).unwrap();
-                let got = mapped.cast::<[u32; 4]>().read_unaligned();
-                readback.Unmap(0, None);
-                got
-            };
-            assert_eq!(got, expected, "both copied pieces of each buffer");
-            let hash_list = host.new_list().unwrap();
+            // SAFETY: live device query after fenced execute + CHECK decay boundary.
+            assert!(
+                unsafe { host.device.GetDeviceRemovedReason() }.is_ok(),
+                "round {round_idx}: device must stay healthy after CHECK execute"
+            );
+
+            for (i, &base) in bases.iter().enumerate() {
+                // SAFETY: all reads are within our private committed allocation.
+                let (got_cpu0, got_gpu0, got_cpu1, got_gpu2) = unsafe {
+                    (
+                        ((base + 32) as *const u32).read_volatile(),
+                        ((base + 48) as *const u32).read_volatile(),
+                        ((base + PIECE + 20) as *const u32).read_volatile(),
+                        ((base + 2 * PIECE + 16) as *const u32).read_volatile(),
+                    )
+                };
+                assert_eq!(got_cpu0, last_cpu[i][0], "buffer {i} CPU dword in shared page 0");
+                assert_eq!(got_gpu0, last_gpu[i][0], "buffer {i} GPU write-back in shared piece 0");
+                assert_eq!(got_cpu1, last_cpu[i][1], "buffer {i} CPU dword in piece 1");
+                assert_eq!(got_gpu2, last_gpu[i][1], "buffer {i} disjoint GPU write-back in piece 2");
+            }
+
+            let verify_list = host.new_list().unwrap();
             for (i, shadow) in shadows.iter().enumerate() {
                 let hashes = shadow.card_sides().unwrap().1.expect("before-hashes were made");
-                // SAFETY: two consecutive 16-byte piece hashes from each live buffer.
+                // SAFETY: copying 4 distinct dwords per buffer and 2 consecutive 16-byte hashes.
                 unsafe {
-                    hash_list
+                    verify_list.list.CopyBufferRegion(&readback, (i * 16) as u64, &shadow.buffer, 32, 4);
+                    verify_list.list.CopyBufferRegion(&readback, (i * 16 + 4) as u64, &shadow.buffer, 48, 4);
+                    verify_list.list.CopyBufferRegion(
+                        &readback,
+                        (i * 16 + 8) as u64,
+                        &shadow.buffer,
+                        (PIECE + 20) as u64,
+                        4,
+                    );
+                    verify_list.list.CopyBufferRegion(
+                        &readback,
+                        (i * 16 + 12) as u64,
+                        &shadow.buffer,
+                        (2 * PIECE + 16) as u64,
+                        4,
+                    );
+                    verify_list
                         .list
                         .CopyBufferRegion(&hash_readback, (32 * i) as u64, &hashes, 0, 32);
                 }
             }
-            hash_list.close();
-            host.execute(&[&hash_list]);
-            // SAFETY: all 64 bytes of the readback were written and fenced.
+            verify_list.close();
+            host.execute(&[&verify_list]);
+            let mut mapped = std::ptr::null_mut();
+            // SAFETY: execute waited for all copies into the 32-byte readback buffer.
+            let got_card = unsafe {
+                readback.Map(0, None, Some(&mut mapped)).unwrap();
+                let words = mapped.cast::<[u32; 8]>().read_unaligned();
+                readback.Unmap(0, None);
+                words
+            };
+            assert_eq!(got_card, expected_card, "card copy must preserve CPU + GPU writes");
+            // SAFETY: all 64 bytes of hash_readback were written and fenced.
             let current = unsafe {
                 hash_readback.Map(0, None, Some(&mut mapped)).unwrap();
                 let words = mapped.cast::<[u128; 4]>().read_unaligned();
@@ -988,11 +1078,176 @@ mod tests {
             }
             previous = current;
         }
+
+        // Empty dirty range submission (`dirty.is_empty()`): GPU-only UAV write to piece 3.
+        if alt_mode {
+            super::TEST_SYNC_BATCH_ALT_PHASE.store(2, Ordering::Relaxed);
+        }
+        let empty_dirty_list = host.new_list().unwrap();
+        for (i, (shadow, &base)) in shadows.iter().zip(&bases).enumerate() {
+            shadow.gpu_writes(&empty_dirty_list, (base + 3 * PIECE + 16) as u64, 4);
+            let gpu3 = 0x7700_0000 + i as u32;
+            // SAFETY: open list, live compute shader, and card UAV buffer.
+            unsafe {
+                empty_dirty_list.list.SetComputeRootSignature(&root);
+                empty_dirty_list.list.SetPipelineState(&pso);
+                empty_dirty_list
+                    .list
+                    .SetComputeRootUnorderedAccessView(1, shadow.buffer.GetGPUVirtualAddress());
+                let c = [(3 * PIECE + 16) as u32, gpu3];
+                empty_dirty_list
+                    .list
+                    .SetComputeRoot32BitConstants(0, 2, c.as_ptr().cast(), 0);
+                empty_dirty_list.list.Dispatch(1, 1, 1);
+            }
+        }
+        empty_dirty_list.close();
+        host.execute(&[&empty_dirty_list]);
+        // SAFETY: live device query.
+        assert!(
+            unsafe { host.device.GetDeviceRemovedReason() }.is_ok(),
+            "device must stay healthy after empty-dirty-range submission"
+        );
+        for (i, &base) in bases.iter().enumerate() {
+            // SAFETY: reads within private committed allocation.
+            let (got_gpu3, got_cpu0, got_gpu0, got_cpu1, got_gpu2) = unsafe {
+                (
+                    ((base + 3 * PIECE + 16) as *const u32).read_volatile(),
+                    ((base + 32) as *const u32).read_volatile(),
+                    ((base + 48) as *const u32).read_volatile(),
+                    ((base + PIECE + 20) as *const u32).read_volatile(),
+                    ((base + 2 * PIECE + 16) as *const u32).read_volatile(),
+                )
+            };
+            assert_eq!(got_gpu3, 0x7700_0000 + i as u32, "buffer {i} empty-dirty GPU write-back");
+            assert_eq!(got_cpu0, last_cpu[i][0], "buffer {i} prior CPU write preserved");
+            assert_eq!(got_gpu0, last_gpu[i][0], "buffer {i} prior shared-piece GPU write preserved");
+            assert_eq!(got_cpu1, last_cpu[i][1], "buffer {i} prior piece-1 CPU write preserved");
+            assert_eq!(got_gpu2, last_gpu[i][1], "buffer {i} prior piece-2 GPU write preserved");
+        }
+        super::TEST_SYNC_BATCH_ALT_PHASE.store(0, Ordering::Relaxed);
+
         for base in bases {
             crate::shadow::unregister(base, base as u64);
         }
         drop(shadows);
         // SAFETY: the lists completed and the copies were unregistered.
+        unsafe {
+            VirtualFree(allocation, 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 adapter and card buffer support; run alone"]
+    fn card_buffer_d2_boundary_and_ro_modes_roundtrip_on_card() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        const MIB: u64 = 1 << 20;
+        const MOST: u64 = 128 << 20;
+        const WRITE_U32: &str = r#"
+#define RS "RootConstants(num32BitConstants=2, b0), UAV(u0)"
+cbuffer What : register(b0) { uint offset; uint value; };
+RWByteAddressBuffer dst : register(u0);
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void main() {
+    dst.Store(offset, value);
+}
+"#;
+        // Boundary checks for 128 MiB cap (`MOST`) and `RO` mode (0, 1, 2).
+        assert!(crate::shadow::card_buffer_eligible(true, MOST, MIB, MOST, 0, false));
+        assert!(crate::shadow::card_buffer_eligible(true, MOST, MIB, MOST, 0, true));
+        assert!(!crate::shadow::card_buffer_eligible(true, MOST + 4096, MIB, MOST, 0, true));
+        assert!(!crate::shadow::card_buffer_eligible(true, MOST + 4096, MIB, MOST, 2, true));
+        assert!(crate::shadow::card_buffer_eligible(true, MOST, MIB, MOST, 2, true));
+        assert!(!crate::shadow::card_buffer_eligible(true, MOST, MIB, MOST, 2, false));
+        assert!(crate::shadow::card_buffer_eligible(true, MOST, MIB, MOST, 1, false));
+        assert!(!crate::shadow::card_buffer_eligible(true, MOST, MIB, MOST, 1, true));
+
+        let host = super::host().expect("a D3D12 device");
+        assert!(host.card_ready(), "the card hash pipeline must be available");
+        let code = super::compile_hlsl(WRITE_U32, "ro2_write", "main", "cs_5_1")
+            .expect("HLSL compute shader");
+        // SAFETY: live device, root signature, and compute pipeline.
+        let (root, pso): (ID3D12RootSignature, ID3D12PipelineState) = unsafe {
+            let root: ID3D12RootSignature =
+                host.device.CreateRootSignature(0, &code).expect("root signature");
+            let pso = host
+                .device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: code.as_ptr().cast(),
+                        BytecodeLength: code.len(),
+                    },
+                    ..Default::default()
+                })
+                .expect("compute pso");
+            (root, pso)
+        };
+
+        // SAFETY: private write-watched buffer allocation freed at end of test.
+        let allocation = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                (2 * MIB) as usize,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        };
+        assert!(!allocation.is_null());
+        let a_base = allocation as usize;
+        let b_base = allocation as usize + MIB as usize;
+        crate::shadow::register_buffer(a_base, a_base as u64, MIB, true);
+        crate::shadow::register_buffer(b_base, b_base as u64, MIB, false);
+        let a_shadow = crate::shadow::find(a_base as u64, MIB).unwrap();
+        let b_shadow = crate::shadow::find(b_base as u64, MIB).unwrap();
+        assert!(a_shadow.carded(), "unordered=true buffer must be carded");
+        if std::env::var("VICTORY_CARD_BUFFERS_RO").as_deref() == Ok("2") {
+            assert!(!b_shadow.carded(), "RO=2 must keep unordered=false uncarded");
+        }
+
+        // Carded UAV roundtrip on buffer A + uncarded SRV readback on buffer B.
+        let readback = host.read_back_buffer(16).unwrap();
+        // SAFETY: aligned write within buffer B.
+        unsafe { ((b_base + 128) as *mut u32).write_volatile(0xD200_CAFE) };
+        let list = host.new_list().unwrap();
+        a_shadow.refresh(&list, a_base as u64, 128);
+        b_shadow.refresh(&list, (b_base + 128) as u64, 4);
+        a_shadow.gpu_writes(&list, (a_base + 64) as u64, 4);
+        // SAFETY: open list with live PSO/root signature and live host buffers.
+        unsafe {
+            list.list.SetComputeRootSignature(&root);
+            list.list.SetPipelineState(&pso);
+            list.list.SetComputeRootUnorderedAccessView(1, a_shadow.buffer.GetGPUVirtualAddress());
+            let c = [64u32, 0xD200_BEEFu32];
+            list.list.SetComputeRoot32BitConstants(0, 2, c.as_ptr().cast(), 0);
+            list.list.Dispatch(1, 1, 1);
+            list.list.CopyBufferRegion(&readback, 0, &b_shadow.buffer, 128, 4);
+        }
+        list.close();
+        host.execute(&[&list]);
+        // SAFETY: live device query and committed buffers.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+        let got_a = unsafe { ((a_base + 64) as *const u32).read_volatile() };
+        assert_eq!(got_a, 0xD200_BEEF, "unordered=true carded UAV write-back");
+        let mut mapped = std::ptr::null_mut();
+        // SAFETY: readback has 16 bytes; execute completed.
+        let got_b = unsafe {
+            readback.Map(0, None, Some(&mut mapped)).unwrap();
+            let val = mapped.cast::<u32>().read_unaligned();
+            readback.Unmap(0, None);
+            val
+        };
+        assert_eq!(got_b, 0xD200_CAFE, "unordered=false buffer readback");
+
+        crate::shadow::unregister(a_base, a_base as u64);
+        crate::shadow::unregister(b_base, b_base as u64);
+        drop(a_shadow);
+        drop(b_shadow);
+        // SAFETY: all lists executed and shadows unregistered.
         unsafe {
             VirtualFree(allocation, 0, MEM_RELEASE);
         }
@@ -3627,6 +3882,9 @@ pub(crate) fn parse_sync_batch_mode(val: Option<&str>) -> u8 {
 /// up and 600 pieces hashed. The same work in three steps took 5.3 to 5.7.
 /// Nothing a hash pass reads is written by a later copy of the list: each
 /// copy's ranges and pieces are its own buffer's.
+#[cfg(test)]
+static TEST_SYNC_BATCH_ALT_PHASE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
 fn sync_batched() -> bool {
     /// 0 off, 1 on, 2 in turn.
     static MODE: OnceLock<u8> = OnceLock::new();
@@ -3634,8 +3892,18 @@ fn sync_batched() -> bool {
         0 => false,
         1 => true,
         _ => {
-            static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
-            let on = (EPOCH.get_or_init(std::time::Instant::now).elapsed().as_secs() / 20) % 2 == 1;
+            #[cfg(test)]
+            let forced = TEST_SYNC_BATCH_ALT_PHASE.load(Ordering::Relaxed);
+            #[cfg(not(test))]
+            let forced = 0u8;
+            let on = match forced {
+                1 => false,
+                2 => true,
+                _ => {
+                    static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+                    (EPOCH.get_or_init(std::time::Instant::now).elapsed().as_secs() / 20) % 2 == 1
+                }
+            };
             static LAST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
             if LAST.swap(u8::from(on), Ordering::Relaxed) != u8::from(on) {
                 tracing::info!(
@@ -6079,15 +6347,22 @@ impl Host {
             settled += settling.elapsed();
         }
         let card = self.card_before(runs, flown, *submitted);
-        if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
-            lists.push(Some(check));
-        }
+        let check = card.as_ref().and_then(|c| c.check.clone());
         let prepared = std::time::Instant::now();
         if late {
             *submitted += 1;
-            // SAFETY: closed lists; the fence is ours.
+            // SAFETY: closed lists; the fence is ours. Execute title lists and
+            // `CHECK` in separate `ExecuteCommandLists` calls so any COMMON
+            // card buffer promoted to `UNORDERED_ACCESS` by title shaders decays
+            // back to `COMMON` before `CHECK` reads it as an SRV.
             let signalled = unsafe {
-                self.queue.ExecuteCommandLists(&lists);
+                if !lists.is_empty() {
+                    self.queue.ExecuteCommandLists(&lists);
+                }
+                if let Some(check) = &check {
+                    let check_lists = [Some(check.clone())];
+                    self.queue.ExecuteCommandLists(&check_lists);
+                }
                 self.queue.Signal(&self.fence, *submitted)
             };
             self.card_sent();
@@ -6126,9 +6401,19 @@ impl Host {
         for (i, group) in groups.iter().enumerate() {
             *submitted += 1;
             let started = std::time::Instant::now();
-            // SAFETY: closed lists; the fence and event are ours.
+            // SAFETY: closed lists; the fence and event are ours. Execute
+            // `CHECK` in its own `ExecuteCommandLists` call behind the final
+            // group so UAV-written COMMON buffers decay before `CHECK` reads.
             unsafe {
-                self.queue.ExecuteCommandLists(group);
+                if !group.is_empty() {
+                    self.queue.ExecuteCommandLists(group);
+                }
+                if i + 1 == groups.len()
+                    && let Some(check) = &check
+                {
+                    let check_lists = [Some(check.clone())];
+                    self.queue.ExecuteCommandLists(&check_lists);
+                }
                 self.card_sent();
                 let waited = self
                     .queue

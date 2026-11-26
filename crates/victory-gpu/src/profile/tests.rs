@@ -1047,3 +1047,72 @@ fn demangle_rust_symbol_handles_v0_and_legacy() {
         "std::thread::sleep"
     );
 }
+
+#[test]
+fn pe_exports_of_module_tolerates_unmapped_and_malformed_images() {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
+        VirtualFree,
+    };
+    const PAGE: usize = 4096;
+    const IMG_SIZE: usize = 2 * PAGE;
+    // SAFETY: private allocation freed before return.
+    let base = unsafe { VirtualAlloc(null_mut(), IMG_SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }
+        as *mut u8;
+    assert!(!base.is_null());
+
+    // Valid DOS + PE64 header pointing to an export table on page 2, which we
+    // then decommit to simulate a concurrently unmapped/inaccessible page.
+    let mut img = vec![0u8; IMG_SIZE];
+    img[0..2].copy_from_slice(b"MZ");
+    img[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+    img[0x80..0x84].copy_from_slice(b"PE\0\0");
+    let opt = 0x80 + 24;
+    img[opt..opt + 2].copy_from_slice(&0x20bu16.to_le_bytes());
+    img[opt + 108..opt + 112].copy_from_slice(&1u32.to_le_bytes());
+    img[opt + 112..opt + 116].copy_from_slice(&(PAGE as u32).to_le_bytes());
+    img[opt + 116..opt + 120].copy_from_slice(&0x100u32.to_le_bytes());
+    // Unterminated export name flush against end of image when page 2 is valid.
+    let ed = PAGE;
+    img[ed + 20..ed + 24].copy_from_slice(&1u32.to_le_bytes());
+    img[ed + 24..ed + 28].copy_from_slice(&1u32.to_le_bytes());
+    img[ed + 28..ed + 32].copy_from_slice(&((ed + 40) as u32).to_le_bytes());
+    img[ed + 32..ed + 36].copy_from_slice(&((ed + 44) as u32).to_le_bytes());
+    img[ed + 36..ed + 40].copy_from_slice(&((ed + 48) as u32).to_le_bytes());
+    img[ed + 40..ed + 44].copy_from_slice(&0x200u32.to_le_bytes());
+    img[ed + 44..ed + 48].copy_from_slice(&((IMG_SIZE - 4) as u32).to_le_bytes());
+    img[ed + 48..ed + 50].copy_from_slice(&0u16.to_le_bytes());
+    img[IMG_SIZE - 4..IMG_SIZE].copy_from_slice(b"Test");
+
+    // SAFETY: writing within the 2-page committed buffer.
+    unsafe {
+        std::ptr::copy_nonoverlapping(img.as_ptr(), base, IMG_SIZE);
+    }
+    let parsed = pe_exports_of_module(base as u64, IMG_SIZE as u32);
+    assert_eq!(parsed, vec![(0x200, "Test".to_owned())]);
+
+    // Decommit page 2 and ensure guarded reads return empty without faulting.
+    // SAFETY: decommits the second page of our private allocation.
+    unsafe {
+        assert_ne!(VirtualFree(base.add(PAGE).cast(), PAGE, MEM_DECOMMIT), 0);
+    }
+    assert!(pe_exports_of_module(base as u64, IMG_SIZE as u32).is_empty());
+
+    // Recommit page 2 with malformed u32::MAX export offsets and truncated size.
+    // SAFETY: recommits within the reserved 2-page region.
+    unsafe {
+        let ok = VirtualAlloc(base.add(PAGE).cast(), PAGE, MEM_COMMIT, PAGE_READWRITE);
+        assert!(!ok.is_null());
+        std::ptr::copy_nonoverlapping(img.as_ptr(), base, IMG_SIZE);
+        base.add(ed + 32).cast::<u32>().write_unaligned(u32::MAX - 2);
+        base.add(ed + 36).cast::<u32>().write_unaligned(u32::MAX - 2);
+    }
+    assert!(pe_exports_of_module(base as u64, IMG_SIZE as u32).is_empty());
+    assert!(pe_exports_of_module(base as u64, 0x10).is_empty());
+    assert!(pe_exports_of_module(0, IMG_SIZE as u32).is_empty());
+
+    // SAFETY: frees the whole reserved test region.
+    unsafe {
+        VirtualFree(base.cast(), 0, MEM_RELEASE);
+    }
+}

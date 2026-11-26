@@ -37,6 +37,11 @@ fn parse_mode(raw: Option<&str>) -> u8 {
     }
 }
 
+/// Test override for [`marked`] (`0` env/default, `1` force off, `2` force on).
+#[cfg(test)]
+pub(crate) static TEST_FORCE_MARKED: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+
 /// What `VICTORY_HEAP_PASS_MARKED` says: 0 unset (off), 1 on, 2 in turn.
 fn mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
@@ -47,6 +52,10 @@ fn mode() -> u8 {
 /// are then noted for the pass (`descriptor::forget`), in both phases of
 /// `alt`.
 pub(crate) fn marked_set() -> bool {
+    #[cfg(test)]
+    if TEST_FORCE_MARKED.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+        return true;
+    }
     mode() != 0
 }
 
@@ -73,6 +82,12 @@ pub(crate) fn marked_paused() -> bool {
 /// in turn, each change said in the log; the first pass of each turn looks
 /// at every slot.
 pub(crate) fn marked() -> bool {
+    #[cfg(test)]
+    match TEST_FORCE_MARKED.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
     match mode() {
         0 => false,
         1 => true,

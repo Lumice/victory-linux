@@ -45,7 +45,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Re
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, HMODULE, LocalFree,
+    CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, FreeLibrary, HANDLE, HMODULE, LocalFree,
 };
 use windows_sys::Win32::System::Diagnostics::Debug::{
     CONTEXT, CONTEXT_CONTROL_AMD64, CONTEXT_INTEGER_AMD64, GetThreadContext, IMAGEHLP_LINEW64,
@@ -53,8 +53,8 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
     UNW_FLAG_NHANDLER,
 };
 use windows_sys::Win32::System::LibraryLoader::{
-    GetModuleFileNameW, GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32,
-    LoadLibraryExA,
+    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GetModuleFileNameW, GetModuleHandleExW,
+    GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExA,
 };
 use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
 use windows_sys::Win32::System::ProcessStatus::{
@@ -1675,49 +1675,65 @@ fn demangle_rust_symbol(raw: &str) -> String {
     raw.strip_prefix('_').unwrap_or(raw).to_owned()
 }
 
-/// Reads sorted `(rva, name)` exports from a loaded 64-bit PE module image.
+fn read_pe_bytes(base: u64, size: usize, offset: usize, dst: &mut [u8]) -> bool {
+    let Some(end) = offset.checked_add(dst.len()) else {
+        return false;
+    };
+    let Some(addr) = base.checked_add(offset as u64) else {
+        return false;
+    };
+    end <= size && crate::host::read_into_now(addr as *const u8, dst)
+}
+
+/// Reads sorted `(rva, name)` exports from a loaded 64-bit PE module image
+/// through fault-safe reads (`read_into_now`) rather than a raw slice.
 fn pe_exports_of_module(base: u64, size: u32) -> Vec<(u32, String)> {
     let size = size as usize;
     if base == 0 || size < 0x200 {
         return Vec::new();
     }
-    // SAFETY: `base..base + size` was returned by `K32GetModuleInformation` for a
-    // loaded module in this process, and every read below is bounds-checked.
-    let img = unsafe { std::slice::from_raw_parts(base as *const u8, size) };
     let u16_at = |o: usize| -> Option<u16> {
-        img.get(o..o + 2).map(|s| u16::from_le_bytes([s[0], s[1]]))
+        let mut b = [0u8; 2];
+        read_pe_bytes(base, size, o, &mut b).then(|| u16::from_le_bytes(b))
     };
     let u32_at = |o: usize| -> Option<u32> {
-        img.get(o..o + 4)
-            .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+        let mut b = [0u8; 4];
+        read_pe_bytes(base, size, o, &mut b).then(|| u32::from_le_bytes(b))
     };
-    if img.get(0..2) != Some(b"MZ") {
+    let mut mz = [0u8; 2];
+    if !read_pe_bytes(base, size, 0, &mut mz) || &mz != b"MZ" {
         return Vec::new();
     }
     let Some(pe) = u32_at(0x3c).map(|v| v as usize) else {
         return Vec::new();
     };
-    if img.get(pe..pe + 4) != Some(b"PE\0\0") {
+    let mut pe_sig = [0u8; 4];
+    if !read_pe_bytes(base, size, pe, &mut pe_sig) || &pe_sig != b"PE\0\0" {
         return Vec::new();
     }
-    let opt = pe + 24;
+    let Some(opt) = pe.checked_add(24) else {
+        return Vec::new();
+    };
     if u16_at(opt) != Some(0x20b) {
         return Vec::new();
     }
-    let Some(dirs) = u32_at(opt + 108) else {
+    let Some(dirs) = opt.checked_add(108).and_then(u32_at) else {
         return Vec::new();
     };
     if dirs < 1 {
         return Vec::new();
     }
-    let (Some(exp_rva), Some(exp_sz)) = (u32_at(opt + 112), u32_at(opt + 116)) else {
+    let (Some(exp_rva), Some(exp_sz)) = (
+        opt.checked_add(112).and_then(u32_at),
+        opt.checked_add(116).and_then(u32_at),
+    ) else {
         return Vec::new();
     };
     if exp_rva == 0 || exp_sz < 40 {
         return Vec::new();
     }
     let ed = exp_rva as usize;
-    if ed.saturating_add(40) > img.len() {
+    if ed.checked_add(40).is_none_or(|end| end > size) {
         return Vec::new();
     }
     let (Some(n_funcs), Some(n_names), Some(funcs_rva), Some(names_rva), Some(ords_rva)) = (
@@ -1729,25 +1745,43 @@ fn pe_exports_of_module(base: u64, size: u32) -> Vec<(u32, String)> {
     ) else {
         return Vec::new();
     };
-    let mut out = Vec::with_capacity(n_names.min(16_384) as usize);
+    let max_names = (n_names as usize).min(65_536);
+    let mut out = Vec::with_capacity(max_names.min(16_384));
     let exp_end = exp_rva.saturating_add(exp_sz);
-    for i in 0..n_names as usize {
-        let Some(name_rva) = u32_at(names_rva as usize + i * 4).map(|v| v as usize) else {
+    let mut name_buf = [0u8; 256];
+    for i in 0..max_names {
+        let Some(name_slot) = i.checked_mul(4).and_then(|off| (names_rva as usize).checked_add(off)) else {
             break;
         };
-        let Some(ord) = u16_at(ords_rva as usize + i * 2) else {
+        let Some(ord_slot) = i.checked_mul(2).and_then(|off| (ords_rva as usize).checked_add(off)) else {
+            break;
+        };
+        let Some(name_rva) = u32_at(name_slot).map(|v| v as usize) else {
+            break;
+        };
+        let Some(ord) = u16_at(ord_slot) else {
             break;
         };
         if u32::from(ord) >= n_funcs {
             continue;
         }
-        let Some(func_rva) = u32_at(funcs_rva as usize + usize::from(ord) * 4) else {
+        let Some(func_slot) = usize::from(ord)
+            .checked_mul(4)
+            .and_then(|off| (funcs_rva as usize).checked_add(off))
+        else {
             continue;
         };
-        if func_rva == 0 || (exp_rva..exp_end).contains(&func_rva) || name_rva >= img.len() {
+        let Some(func_rva) = u32_at(func_slot) else {
+            continue;
+        };
+        if func_rva == 0 || (exp_rva..exp_end).contains(&func_rva) || name_rva >= size {
             continue;
         }
-        let slice = &img[name_rva..img.len().min(name_rva + 256)];
+        let avail = (size - name_rva).min(name_buf.len());
+        if !read_pe_bytes(base, size, name_rva, &mut name_buf[..avail]) {
+            continue;
+        }
+        let slice = &name_buf[..avail];
         let len = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
         if let Ok(name) = std::str::from_utf8(&slice[..len])
             && !name.is_empty()
@@ -2268,8 +2302,32 @@ impl Symbols {
             }
             handles.truncate(bytes as usize / size_of::<HMODULE>());
             let exe = GetModuleHandleW(null());
+            struct PinnedModule(HMODULE);
+            impl Drop for PinnedModule {
+                fn drop(&mut self) {
+                    // SAFETY: `self.0` was pinned via `GetModuleHandleExW` above.
+                    unsafe {
+                        FreeLibrary(self.0);
+                    }
+                }
+            }
             let mut modules = Vec::with_capacity(handles.len());
             for handle in handles {
+                // Pin the module across header and export parsing so concurrent
+                // DLL unloads cannot unmap pages underneath `pe_exports_of_module`.
+                let mut pinned: HMODULE = null_mut();
+                if GetModuleHandleExW(
+                    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                    handle as *const u16,
+                    &mut pinned,
+                ) == 0
+                {
+                    continue;
+                }
+                let _pin = PinnedModule(pinned);
+                if pinned != handle {
+                    continue;
+                }
                 let mut info = MODULEINFO {
                     lpBaseOfDll: null_mut(),
                     SizeOfImage: 0,
@@ -2285,7 +2343,7 @@ impl Symbols {
                 let path = String::from_utf16_lossy(&path[..len as usize]);
                 let file = path.rsplit(['\\', '/']).next().unwrap_or(&path).to_owned();
                 let kind = kind_of(&file.to_ascii_lowercase(), handle == exe);
-                let base = handle as u64;
+                let base = info.lpBaseOfDll as u64;
                 let exports = if self.dbghelp.is_none() && !matches!(kind, Kind::Ours | Kind::Title)
                 {
                     pe_exports_of_module(base, info.SizeOfImage)

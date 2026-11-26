@@ -1030,7 +1030,7 @@ fn root_signature(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::Ordering;
 
@@ -1113,6 +1113,71 @@ mod tests {
             super::super::library::LOADED.load(Ordering::Relaxed) > loaded,
             "the mesh pipeline was compiled again instead of loaded from the library"
         );
+    }
+
+    /// Creates a minimal direct or compute `HostPipeline` whose root signature
+    /// declares both heaps directly indexed (`draw::tests`).
+    #[cfg(test)]
+    pub(crate) fn test_pipeline(compute: bool) -> Option<HostPipeline> {
+        let host = host()?;
+        let (root, _) = root_signature(&host.device, &[], &[], compute).ok()?;
+        let pso: ID3D12PipelineState = if compute {
+            let cs = crate::host::compile_hlsl(
+                "[numthreads(1, 1, 1)] void main() {}",
+                "draw test cs",
+                "main",
+                "cs_5_1",
+            )
+            .ok()?;
+            // SAFETY: live device, root signature, and DXBC/DXIL bytecode.
+            unsafe {
+                host.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: code(&cs),
+                    ..Default::default()
+                })
+            }
+            .ok()?
+        } else {
+            let vs = crate::host::compile_hlsl(
+                "float4 main(uint id : SV_VertexID) : SV_Position { return 0; }",
+                "draw test vs",
+                "main",
+                "vs_5_1",
+            )
+            .ok()?;
+            let ps = crate::host::compile_hlsl(PS, "draw test ps", "main", "ps_5_1").ok()?;
+            let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                // SAFETY: borrowed pointer the description never releases.
+                pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+                VS: code(&vs),
+                PS: code(&ps),
+                SampleMask: u32::MAX,
+                PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                NumRenderTargets: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            };
+            desc.BlendState = GraphicsState::default().host_blend();
+            desc.RasterizerState = GraphicsState::default().rasterizer;
+            desc.DepthStencilState = GraphicsState::default().depth;
+            desc.DepthStencilState.DepthEnable = false.into();
+            desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+            // SAFETY: live device and valid graphics pipeline description.
+            unsafe { host.device.CreateGraphicsPipelineState(&desc) }.ok()?
+        };
+        Some(HostPipeline {
+            compute,
+            mesh: false,
+            pso,
+            root,
+            stages: Vec::new(),
+            slots: 0,
+            inputs: Vec::new(),
+            rects: false,
+            name: if compute { "test-compute".into() } else { "test-graphics".into() },
+            state: String::new(),
+        })
     }
 
     const VS: &str = "float4 main(uint i : SV_VertexID) : SV_Position {

@@ -2033,8 +2033,7 @@ impl HostHeap {
         if index >= self.count {
             return self.mirror_words(index, handle, [0; 3], for_draw);
         }
-        // SAFETY: the handle is a descriptor slot in title memory.
-        let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        let words = crate::descriptor::record_at(handle);
         self.mirror_words(index, handle, words, for_draw)
     }
 
