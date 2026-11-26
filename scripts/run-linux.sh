@@ -35,11 +35,23 @@ WINE="$PROTON/files/bin/wine"
 REL="$ROOT/target/x86_64-pc-windows-msvc/release"
 [ -x "$WINE" ] || { echo "Proton wine not found: $WINE (pass --proton)" >&2; exit 1; }
 [ -f "$REL/victory.exe" ] || { echo "not built: run ./scripts/setup-linux.sh first" >&2; exit 1; }
-[ -f "$REL/dxcompiler.dll" ] || { echo "dxcompiler.dll missing beside victory.exe; rerun setup with --dxc" >&2; exit 1; }
+# DXC beside victory.exe is a fallback for prefixes without a real Microsoft
+# d3dcompiler_47.dll; when it is there, the clamp's first compile falls back to
+# it and the patch appears. Say so once rather than refuse.
+if [ -f "$REL/dxcompiler.dll" ]; then
+  echo "note: dxcompiler.dll sits beside victory.exe: if your prefix has Microsoft's" >&2
+  echo "      d3dcompiler_47.dll, removing them gives the clean picture (see README," >&2
+  echo "      Troubleshooting: rectangular patches on characters)." >&2
+fi
 
 export WINEPREFIX="$PREFIX"
 export WINEDEBUG=${WINEDEBUG:--all}
-export WINEDLLOVERRIDES='d3d12=n;d3d12core=n;dxgi=n;d3d11=n'
+# `d3dcompiler_47=n` keeps Wine's stub out of the way so the prefix's real
+# Microsoft d3dcompiler_47.dll builds every shader. Without it the indirect
+# clamp falls back to DXC (a dxcompiler.dll beside victory.exe), which rendered
+# rectangular patches of a decoration atlas over characters' skin and clothes
+# (report on issue #1, confirmed against a clean prefix).
+export WINEDLLOVERRIDES='d3d12=n;d3d12core=n;dxgi=n;d3d11=n;d3dcompiler_47=n'
 export VKD3D_CONFIG=${VKD3D_CONFIG:-descriptor_heap}
 export VKD3D_DISABLE_EXTENSIONS=${VKD3D_DISABLE_EXTENSIONS:-VK_NV_raw_access_chains}
 

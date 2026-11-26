@@ -37,14 +37,19 @@ echo "== build"
 REL="$ROOT/target/x86_64-pc-windows-msvc/release"
 [ -f "$REL/victory.exe" ] || { echo "build did not produce $REL/victory.exe" >&2; exit 1; }
 
-echo "== DXC"
+echo "== DXC (fallback only)"
+# Preferred: Microsoft's d3dcompiler_47.dll in the prefix (see README). DXC is
+# used only when that compiler refuses the clamp; with a real one present the
+# fallback renders rectangular patches over characters (issue #1).
 if [ -n "$DXC" ]; then
   cp -f "$DXC/dxcompiler.dll" "$DXC/dxil.dll" "$REL/"
 fi
-[ -f "$REL/dxcompiler.dll" ] && [ -f "$REL/dxil.dll" ] || {
-  echo "dxcompiler.dll and dxil.dll must sit beside victory.exe." >&2
-  echo "Pass --dxc <folder> (Windows SDK, or any game that ships them)." >&2
-  exit 1; }
+if [ -f "$REL/dxcompiler.dll" ]; then
+  echo "dxcompiler.dll beside victory.exe: fallback for prefixes without Microsoft's d3dcompiler_47."
+else
+  echo "no dxcompiler.dll: the indirect clamp needs a working d3dcompiler_47 in the prefix."
+  echo "  Copy Microsoft's x64 d3dcompiler_47.dll into the prefix's system32, or pass --dxc <folder>."
+fi
 
 echo "== Wine prefix: $PREFIX"
 mkdir -p "$PREFIX"

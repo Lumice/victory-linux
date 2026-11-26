@@ -122,6 +122,37 @@ See [`docs/PATCHES.md`](docs/PATCHES.md). In short:
     removing the card-drain waits between them (viyourmom `a540bb8`; Neptune
     measured 179.2 → 160.1 ms a frame).
 
+## Troubleshooting
+
+### A black window, or a world that never appears
+
+The usual cause is the prefix missing Proton's `vkd3d-proton` and DXVK DLLs;
+`setup-linux.sh` copies them. Check the run log for
+`no host view heaps hold ...` or a device-removed line before anything else.
+
+### Rectangular patches of another surface over skin, hair or clothes
+
+That is the **DXC fallback** drawing the indirect clamp, not missing textures
+(reported against issue #1 and reproduced on a clean prefix). It has nothing to
+do with textures: the patches stay put while the camera holds still.
+
+Use Microsoft's compiler instead of DXC:
+
+1. Copy Microsoft's x64 `d3dcompiler_47.dll` (4,346,120 bytes, from any Windows
+   install) into `$PREFIX/drive_c/windows/system32/`.
+2. Keep `d3dcompiler_47=n` in `WINEDLLOVERRIDES` — `run-linux.sh` sets it.
+3. **Remove `dxcompiler.dll` and `dxil.dll` from beside `victory.exe`.** While
+   they are there the clamp falls back to DXC and the patches come back.
+
+With Microsoft's compiler in place, no shader is built by DXC, the clamp and the
+card-compare both build through `D3DCompile` as on Windows, and no indirect
+execution is dropped. The report also found `vcruntime140_1.dll` and
+`msvcp140.dll` worth copying by hand: winetricks' `vcrun2022` installs
+`vcruntime140` and `concrt140` but not those two.
+
+Set `MESA_SHADER_CACHE_MAX_SIZE=16G` on Mesa drivers: the default 1 GB cache is
+evicted each boot and your shaders are translated again.
+
 ## Findings
 
 [`docs/FINDINGS.md`](docs/FINDINGS.md) records the measurements, why the
