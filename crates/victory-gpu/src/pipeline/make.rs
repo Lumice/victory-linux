@@ -15,13 +15,51 @@
 //! The default budget is half a second per title frame. A pass the title
 //! runs only once and whose pipeline takes longer is lost.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
+
+/// Parses `VICTORY_WARM_BLOCK_SECS=<N>` (seconds). Unset, empty, `"0"`, or
+/// invalid values disable blocking boot warm-up.
+pub(crate) fn parse_warm_block_secs(value: Option<&str>) -> Option<u64> {
+    let raw = value?.trim();
+    if raw.is_empty() || raw == "0" {
+        return None;
+    }
+    match raw.parse::<u64>() {
+        Ok(0) => None,
+        Ok(secs) => Some(secs),
+        Err(_) => {
+            tracing::warn!(
+                value = raw,
+                "VICTORY_WARM_BLOCK_SECS expects a non-negative integer (seconds); disabled"
+            );
+            None
+        }
+    }
+}
+
+fn logical_processors() -> usize {
+    std::thread::available_parallelism().map_or(2, |n| n.get())
+}
+
+/// Normal in-game worker count: half the logical processors, 2 to 8 (6 on a
+/// 12-thread CPU).
+fn normal_worker_count(processors: usize) -> usize {
+    (processors / 2).clamp(2, 8)
+}
+
+/// Boosted worker count while boot warm-up blocks before the title starts:
+/// uses most of the CPU (leaving 2 threads for OS/vkd3d/driver work, capped at
+/// 12; 10 on a 12-thread CPU), then retires back to [`normal_worker_count`].
+fn warm_worker_count(processors: usize) -> usize {
+    let normal = normal_worker_count(processors);
+    processors.saturating_sub(2).clamp(normal, 12)
+}
 
 /// Parses comma-separated 16-hex shader container hashes (`Shader::hash`) for
 /// `VICTORY_DENY_PIPELINES`.
@@ -162,14 +200,77 @@ unsafe impl Send for Pending {}
 // SAFETY: as above.
 unsafe impl Sync for Pending {}
 
+fn pending_key(shaders: &[Arc<Shader>], graphics: Option<&GraphicsState>) -> String {
+    let mut key = blake3::Hasher::new();
+    for s in shaders {
+        key.update(s.stage.as_bytes());
+        key.update(s.hash.as_bytes());
+    }
+    key.update(graphics.map(|g| g.describe()).unwrap_or_default().as_bytes());
+    key.finalize().to_hex()[..32].to_owned()
+}
+
+fn same_pipeline(p: &Pending, shaders: &[Arc<Shader>], graphics: Option<&GraphicsState>) -> bool {
+    if p.shaders.len() != shaders.len() {
+        return false;
+    }
+    if !p
+        .shaders
+        .iter()
+        .zip(shaders)
+        .all(|(a, b)| a.stage == b.stage && Arc::ptr_eq(a, b))
+    {
+        return false;
+    }
+    match (p.graphics.as_deref(), graphics) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.describe() == b.describe(),
+        _ => false,
+    }
+}
+
+/// Pipelines already queued or compiled during boot warm-up, indexed by
+/// [`Pending::key`] so when the title later creates the same pipeline state we
+/// reuse the warmed [`Pending`] instead of compiling or queueing it again.
+static BOOT_WARMED: Mutex<Option<HashMap<String, Vec<Arc<Pending>>>>> = Mutex::new(None);
+
+fn register_boot_warmed(batch: &[Arc<Pending>]) {
+    let mut map = BOOT_WARMED.lock().unwrap_or_else(|e| e.into_inner());
+    let map = map.get_or_insert_with(HashMap::new);
+    for p in batch {
+        let entries = map.entry(p.key.clone()).or_default();
+        if !entries
+            .iter()
+            .any(|existing| same_pipeline(existing, &p.shaders, p.graphics.as_deref()))
+        {
+            entries.push(p.clone());
+        }
+    }
+}
+
+/// Returns an existing boot-warmed [`Pending`] matching `(shaders, graphics)`
+/// if one was created before title start, otherwise allocates a new one.
+pub(crate) fn pending(
+    shaders: Vec<Arc<Shader>>,
+    graphics: Option<Box<GraphicsState>>,
+) -> Arc<Pending> {
+    if !shaders.is_empty() {
+        let key = pending_key(&shaders, graphics.as_deref());
+        let map = BOOT_WARMED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = map.as_ref().and_then(|m| m.get(&key)).and_then(|list| {
+            list.iter()
+                .find(|p| same_pipeline(p, &shaders, graphics.as_deref()))
+                .cloned()
+        }) {
+            return existing;
+        }
+    }
+    Arc::new(Pending::new(shaders, graphics))
+}
+
 impl Pending {
     pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsState>>) -> Pending {
-        let mut key = blake3::Hasher::new();
-        for s in &shaders {
-            key.update(s.stage.as_bytes());
-            key.update(s.hash.as_bytes());
-        }
-        key.update(graphics.as_ref().map(|g| g.describe()).unwrap_or_default().as_bytes());
+        let key = pending_key(&shaders, graphics.as_deref());
         Pending {
             shaders,
             graphics,
@@ -181,7 +282,7 @@ impl Pending {
             abandoned_count: AtomicU8::new(0),
             in_waiting: AtomicBool::new(false),
             waited_us: AtomicU64::new(0),
-            key: key.finalize().to_hex()[..32].to_owned(),
+            key,
             used: AtomicBool::new(false),
             #[cfg(test)]
             test_attempts: AtomicU8::new(0),
@@ -190,6 +291,15 @@ impl Pending {
             #[cfg(test)]
             before_publish_hook: None,
         }
+    }
+
+    pub(crate) fn key(&self) -> &str {
+        &self.key
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shaders(&self) -> &[Arc<Shader>] {
+        &self.shaders
     }
 
     fn make(&self) {
@@ -391,6 +501,48 @@ fn try_reserve_live_worker() -> bool {
         }
     }
     false
+}
+
+/// Atomically retires one active slot in `LIVE_WORKERS` while strictly `> TARGET_WORKERS`.
+fn try_retire_surplus_worker() -> bool {
+    let target = TARGET_WORKERS.load(Ordering::Acquire);
+    let mut cur = LIVE_WORKERS.load(Ordering::Acquire);
+    while cur > target {
+        match LIVE_WORKERS.compare_exchange_weak(
+            cur,
+            cur - 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return true,
+            Err(observed) => cur = observed,
+        }
+    }
+    false
+}
+
+/// Temporarily raises `TARGET_WORKERS` during boot warm-up and restores the
+/// normal count on drop so surplus workers retire cleanly.
+struct WorkerBoost {
+    normal: usize,
+}
+
+impl WorkerBoost {
+    fn enter(normal: usize, warm: usize) -> Self {
+        if warm > normal {
+            TARGET_WORKERS.store(warm, Ordering::Release);
+            ensure_worker_capacity();
+        }
+        Self { normal }
+    }
+}
+
+impl Drop for WorkerBoost {
+    fn drop(&mut self) {
+        let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        TARGET_WORKERS.store(self.normal, Ordering::Release);
+        AVAILABLE.notify_all();
+    }
 }
 
 /// Atomically reserves a slot in `TOTAL_WORKERS` while strictly `< max_total`.
@@ -628,6 +780,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     // on the next launch, even if this run never got to use it.
     if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
         super::library::note_used(&p.key);
+        if !p.shaders.is_empty() {
+            super::warm_store::note(&p.key, &p.shaders, p.graphics.as_deref());
+        }
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
@@ -659,11 +814,260 @@ pub(crate) fn now(p: &Arc<Pending>) -> bool {
 /// run drew with it (during loading, so the world's first frames find it).
 pub(crate) fn early(p: &Arc<Pending>) {
     if !p.shaders.is_empty() && super::library::wanted_early(&p.key) {
+        if p.made.get().is_some() || p.queue_state.load(Ordering::Relaxed) >= EARLY {
+            return;
+        }
+        super::warm_store::note(&p.key, &p.shaders, p.graphics.as_deref());
         if deny_if_listed(p) {
             return;
         }
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         start(p, EARLY);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WarmSummary {
+    total: usize,
+    made: u64,
+    loaded: u64,
+    denied: usize,
+    failed: usize,
+    remaining: usize,
+    timed_out: bool,
+}
+
+/// Hands `batch` to the compile workers with boosted concurrency and blocks
+/// until every pipeline resolves or `timeout` elapses, whichever comes first.
+/// Any remaining pipelines stay queued and continue in the background at the
+/// normal worker count.
+fn warm_batch(
+    batch: Vec<Arc<Pending>>,
+    listed: usize,
+    timeout: Duration,
+    progress_every: Duration,
+) -> WarmSummary {
+    let total = batch.len();
+    let procs = logical_processors();
+    let normal = normal_worker_count(procs);
+    let warm = warm_worker_count(procs);
+    let pool_ok = workers();
+    let boost = pool_ok.then(|| WorkerBoost::enter(normal, warm));
+    let active_workers = if pool_ok {
+        LIVE_WORKERS.load(Ordering::Acquire).max(normal)
+    } else {
+        1
+    };
+
+    let made0 = super::library::MADE.load(Ordering::Relaxed);
+    let loaded0 = super::library::LOADED.load(Ordering::Relaxed);
+
+    tracing::info!(
+        pipelines = total,
+        listed,
+        timeout_secs = timeout.as_secs(),
+        workers = active_workers,
+        normal_workers = normal,
+        "boot pipeline warm-up starting"
+    );
+
+    let started = Instant::now();
+    if pool_ok {
+        for p in &batch {
+            if deny_if_listed(p) {
+                continue;
+            }
+            if p.made.get().is_none() && p.queue_state.load(Ordering::Relaxed) < EARLY {
+                super::library::EARLY.fetch_add(1, Ordering::Relaxed);
+                start(p, EARLY);
+            }
+        }
+    } else {
+        // Fallback if spawning worker threads failed: compile inline up to timeout.
+        for p in &batch {
+            if started.elapsed() >= timeout {
+                break;
+            }
+            if deny_if_listed(p) {
+                continue;
+            }
+            if p.made.get().is_none() {
+                super::library::EARLY.fetch_add(1, Ordering::Relaxed);
+                p.make();
+            }
+        }
+    }
+
+    let snapshot = || -> (u64, u64, usize, usize, usize) {
+        let mut denied_n = 0usize;
+        let mut resolved = 0usize;
+        let mut succeeded = 0usize;
+        for p in &batch {
+            match p.made.get() {
+                None => {}
+                Some(Some(_)) => {
+                    resolved += 1;
+                    succeeded += 1;
+                }
+                Some(None) => {
+                    resolved += 1;
+                    if denied(&p.shaders).is_some() {
+                        denied_n += 1;
+                    }
+                }
+            }
+        }
+        let failed = resolved.saturating_sub(succeeded).saturating_sub(denied_n);
+        let remaining = total.saturating_sub(resolved);
+        let made = super::library::MADE
+            .load(Ordering::Relaxed)
+            .saturating_sub(made0);
+        let loaded = super::library::LOADED
+            .load(Ordering::Relaxed)
+            .saturating_sub(loaded0);
+        (made, loaded, denied_n, failed, remaining)
+    };
+
+    let mut last_progress = started;
+    let mut last_sweep = started;
+    let mut next_unresolved = 0usize;
+    let sweep_every =
+        Duration::from_micros(abandoned_threshold_us().min(500_000) / 2).max(Duration::from_millis(20));
+    if pool_ok {
+        loop {
+            while next_unresolved < total && batch[next_unresolved].made.get().is_some() {
+                next_unresolved += 1;
+            }
+            if next_unresolved >= total || started.elapsed() >= timeout {
+                break;
+            }
+            if last_progress.elapsed() >= progress_every {
+                last_progress = Instant::now();
+                let (made, loaded, denied_n, failed, remaining) = snapshot();
+                tracing::info!(
+                    elapsed_s = format_args!("{:.1}", started.elapsed().as_secs_f64()),
+                    made,
+                    loaded,
+                    denied = denied_n,
+                    failed,
+                    remaining,
+                    total,
+                    "boot pipeline warm-up progress"
+                );
+            }
+            if last_sweep.elapsed() >= sweep_every {
+                last_sweep = Instant::now();
+                // Recover any pipeline that hangs past `ABANDONED_US` identically
+                // to in-game recovery so a hung shader cannot stall warm-up forever.
+                let _ = sweep_abandoned(crate::host::now_us());
+                continue;
+            }
+            let rest = timeout.saturating_sub(started.elapsed());
+            if rest.is_zero() {
+                break;
+            }
+            let until_sweep = sweep_every.saturating_sub(last_sweep.elapsed());
+            let until_progress = progress_every.saturating_sub(last_progress.elapsed());
+            let step = rest.min(until_sweep).min(until_progress).max(Duration::from_millis(1));
+            let (lock, done) = &DONE;
+            let held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if batch[next_unresolved].made.get().is_none() {
+                let _ = done
+                    .wait_timeout(held, step)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+        }
+    }
+
+    // Restore normal worker count before logging the summary and starting the title.
+    drop(boost);
+
+    let (made, loaded, denied_n, failed, remaining) = snapshot();
+    let timed_out = remaining > 0;
+    let elapsed = started.elapsed();
+    tracing::info!(
+        elapsed_s = format_args!("{:.2}", elapsed.as_secs_f64()),
+        timed_out,
+        total,
+        made,
+        loaded,
+        denied = denied_n,
+        failed,
+        remaining,
+        workers = normal,
+        "boot pipeline warm-up finished"
+    );
+
+    WarmSummary {
+        total,
+        made,
+        loaded,
+        denied: denied_n,
+        failed,
+        remaining,
+        timed_out,
+    }
+}
+
+/// Blocking boot pipeline warm-up (`VICTORY_WARM_BLOCK_SECS=<N>`): called
+/// before the title's main thread spawns so early pipelines load/compile at
+/// full CPU before the title, its watchdog, or intro movies start.
+pub(crate) fn warm_boot() {
+    let Some(secs) =
+        parse_warm_block_secs(std::env::var("VICTORY_WARM_BLOCK_SECS").ok().as_deref())
+    else {
+        return;
+    };
+    let Some(dir) = super::library::cache_dir() else {
+        tracing::info!(
+            timeout_secs = secs,
+            "boot pipeline warm-up skipped: no pipeline cache directory configured"
+        );
+        return;
+    };
+    let early_keys = super::library::early_keys();
+    if early_keys.is_empty() {
+        tracing::info!(
+            timeout_secs = secs,
+            "boot pipeline warm-up skipped: early pipeline list is empty"
+        );
+        return;
+    }
+    let loaded = super::warm_store::load_for_keys(dir, &early_keys);
+    if loaded.pipelines.is_empty() {
+        tracing::info!(
+            listed = early_keys.len(),
+            timeout_secs = secs,
+            skipped_incomplete = loaded.skipped,
+            "boot pipeline warm-up skipped: no saved pipeline descriptors on disk yet (early-descs.bin will be populated during this run for the next launch)"
+        );
+        return;
+    }
+    if loaded.skipped > 0 {
+        tracing::warn!(
+            skipped = loaded.skipped,
+            loaded = loaded.pipelines.len(),
+            "boot pipeline warm-up skipped incomplete or mismatched descriptor records"
+        );
+    }
+    if crate::host::host().is_none() {
+        tracing::warn!("boot pipeline warm-up skipped: no host D3D12 device");
+        return;
+    }
+    // Probe host view heap limit before any worker translates a shader so the
+    // shader-cache fingerprint matches the live title run.
+    crate::descriptor::host::probe_view_limit();
+    let _ = super::library::preload();
+
+    register_boot_warmed(&loaded.pipelines);
+    let summary = warm_batch(
+        loaded.pipelines,
+        early_keys.len(),
+        Duration::from_secs(secs),
+        Duration::from_secs(3),
+    );
+    if summary.made > 0 {
+        super::library::save(true);
     }
 }
 
@@ -923,6 +1327,10 @@ fn next(prev_seq: Option<u64>) -> Option<(Arc<Pending>, u64)> {
         }
     }
     loop {
+        if try_retire_surplus_worker() {
+            TOTAL_WORKERS.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
         if let Some(job) = queue.pop() {
             return Some(job);
         }
@@ -1055,7 +1463,7 @@ fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
     *RUNNING.get_or_init(|| {
         let mut running = false;
-        let workers = std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(2, 8));
+        let workers = normal_worker_count(logical_processors());
         TARGET_WORKERS.store(workers, Ordering::Release);
         tracing::info!(workers, "host pipeline workers");
         for _ in 0..workers {
@@ -1090,6 +1498,7 @@ fn drained() {
             "host pipelines all made"
         );
     }
+    super::warm_store::flush(true);
     super::library::save(false);
 }
 
@@ -1405,5 +1814,139 @@ mod tests {
             assert!(matches!(p.made.get(), Some(None)));
             assert!(p.test_attempts.load(Ordering::Acquire) <= 2);
         }
+    }
+
+    #[test]
+    fn parse_warm_block_secs_handles_off_valid_and_invalid() {
+        assert_eq!(parse_warm_block_secs(None), None);
+        assert_eq!(parse_warm_block_secs(Some("")), None);
+        assert_eq!(parse_warm_block_secs(Some("   ")), None);
+        assert_eq!(parse_warm_block_secs(Some("0")), None);
+        assert_eq!(parse_warm_block_secs(Some(" 0 ")), None);
+        assert_eq!(parse_warm_block_secs(Some("-5")), None);
+        assert_eq!(parse_warm_block_secs(Some("abc")), None);
+        assert_eq!(parse_warm_block_secs(Some("1")), Some(1));
+        assert_eq!(parse_warm_block_secs(Some(" 120 ")), Some(120));
+    }
+
+    #[test]
+    fn worker_counts_boost_for_boot_warm_and_clamp() {
+        assert_eq!((normal_worker_count(4), warm_worker_count(4)), (2, 2));
+        assert_eq!((normal_worker_count(8), warm_worker_count(8)), (4, 6));
+        assert_eq!((normal_worker_count(12), warm_worker_count(12)), (6, 10));
+        assert_eq!((normal_worker_count(16), warm_worker_count(16)), (8, 12));
+        assert_eq!((normal_worker_count(32), warm_worker_count(32)), (8, 12));
+    }
+
+    #[test]
+    fn warm_batch_blocks_until_done_respects_timeout_abandons_hang_and_reuses_pending() {
+        let _pool_guard = TEST_POOL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        // 1. Happy path: completes before timeout and retires boosted workers.
+        let fast: Vec<Arc<Pending>> = (0..6)
+            .map(|i| {
+                let mut p = Pending::new(Vec::new(), None);
+                p.key = format!("boot-warm-fast-{i:026}");
+                p.make_hook = Some(Arc::new(|_| {}));
+                Arc::new(p)
+            })
+            .collect();
+        let summary = warm_batch(
+            fast.clone(),
+            fast.len(),
+            Duration::from_secs(5),
+            Duration::from_secs(1),
+        );
+        assert!(!summary.timed_out);
+        assert_eq!(summary.total, 6);
+        assert_eq!(summary.remaining, 0);
+        assert_eq!(summary.failed, 6);
+        let normal = normal_worker_count(logical_processors());
+        let settle = Instant::now();
+        while LIVE_WORKERS.load(Ordering::Acquire) > normal
+            && settle.elapsed() < Duration::from_secs(5)
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(LIVE_WORKERS.load(Ordering::Acquire), normal);
+
+        // 2. Timeout path: returns at timeout with remaining > 0; background finishes later.
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let mut slow = Pending::new(Vec::new(), None);
+        slow.key = "boot-warm-timeout-test-000000001".to_owned();
+        slow.make_hook = Some({
+            let gate = gate.clone();
+            Arc::new(move |_| {
+                let (lock, cv) = &*gate;
+                let mut open = lock.lock().unwrap();
+                let began = Instant::now();
+                while !*open && began.elapsed() < Duration::from_secs(10) {
+                    open = cv.wait_timeout(open, Duration::from_millis(100)).unwrap().0;
+                }
+            })
+        });
+        let slow = Arc::new(slow);
+        let summary = warm_batch(
+            vec![slow.clone()],
+            1,
+            Duration::from_millis(150),
+            Duration::from_secs(1),
+        );
+        assert!(summary.timed_out);
+        assert_eq!(summary.remaining, 1);
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        let wait_bg = Instant::now();
+        while slow.made.get().is_none() && wait_bg.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(matches!(slow.made.get(), Some(None)));
+
+        // 3. Hung pipeline during warm-up is abandoned twice and resolves before timeout.
+        let hang_gate = Arc::new((Mutex::new(false), Condvar::new()));
+        struct ResetHang(Arc<(Mutex<bool>, Condvar)>);
+        impl Drop for ResetHang {
+            fn drop(&mut self) {
+                TEST_ABANDONED_US.store(0, Ordering::Release);
+                *self.0.0.lock().unwrap() = true;
+                self.0.1.notify_all();
+            }
+        }
+        let _reset = ResetHang(hang_gate.clone());
+        TEST_ABANDONED_US.store(50_000, Ordering::Release);
+        let mut hung = Pending::new(Vec::new(), None);
+        hung.key = "boot-warm-hung-test-000000000001".to_owned();
+        hung.make_hook = Some({
+            let gate = hang_gate.clone();
+            Arc::new(move |_| {
+                let (lock, cv) = &*gate;
+                let mut open = lock.lock().unwrap();
+                let began = Instant::now();
+                while !*open && began.elapsed() < Duration::from_secs(10) {
+                    open = cv.wait_timeout(open, Duration::from_millis(100)).unwrap().0;
+                }
+            })
+        });
+        let hung = Arc::new(hung);
+        let summary = warm_batch(
+            vec![hung.clone()],
+            1,
+            Duration::from_secs(5),
+            Duration::from_secs(1),
+        );
+        assert!(!summary.timed_out);
+        assert_eq!(summary.remaining, 0);
+        assert_eq!(summary.failed, 1);
+        assert!(matches!(hung.made.get(), Some(None)));
+
+        // 4. BOOT_WARMED reuse returns the exact Arc<Pending> for matching shaders + state.
+        let sh = super::super::shader("compute", b"boot-warm-reuse-test-cs");
+        let warmed = Arc::new(Pending::new(vec![sh.clone()], None));
+        register_boot_warmed(std::slice::from_ref(&warmed));
+        let reused = pending(vec![sh.clone()], None);
+        assert!(Arc::ptr_eq(&reused, &warmed));
+        let other_g = Box::new(GraphicsState::default());
+        let distinct = pending(vec![sh], Some(other_g));
+        assert!(!Arc::ptr_eq(&distinct, &warmed));
     }
 }

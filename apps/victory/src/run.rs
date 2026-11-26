@@ -180,6 +180,9 @@ pub fn run(
     victory_hle::runtime::set_title_dll_loader(Box::new(move |file| {
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
+    // Warm saved early pipelines before stallwatch and title threads start so
+    // the title's watchdog, stall dumper, and intro movies never race with it.
+    victory_hle::modules::d3d12x::warm_boot_pipelines();
     crate::stallwatch::start(&cfg);
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };

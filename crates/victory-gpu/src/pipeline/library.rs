@@ -62,6 +62,16 @@ pub fn use_pipeline_cache(dir: PathBuf) {
     let _ = DIR.set(dir);
 }
 
+/// The configured pipeline cache directory, if any.
+pub(crate) fn cache_dir() -> Option<&'static PathBuf> {
+    DIR.get()
+}
+
+/// Eagerly opens the host pipeline library before boot warm-up starts workers.
+pub(crate) fn preload() -> bool {
+    library().is_some()
+}
+
 /// Host pipelines created, loaded from the library, and title pipelines
 /// started at creation, since the start.
 pub(crate) static MADE: AtomicU64 = AtomicU64::new(0);
@@ -560,8 +570,9 @@ pub(crate) fn pipeline(
 ) -> windows::core::Result<ID3D12PipelineState> {
     let wide = HSTRING::from(name);
     let Some(library) = library() else {
+        let pso = create()?;
         MADE.fetch_add(1, Ordering::Relaxed);
-        return create();
+        return Ok(pso);
     };
     let began = std::time::Instant::now();
     let loaded = {
@@ -614,6 +625,10 @@ pub(crate) fn save(now: bool) {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
     let Some(dir) = DIR.get() else { return };
+    // Flush newly recorded early pipeline descriptors independently of library
+    // serialization (warm runs where every PSO loaded from host-pipelines.bin
+    // still need their descriptors written for future boot warm-ups).
+    super::warm_store::flush(now);
     let Some(library) = library() else {
         // The host keeps no pipeline library here (vkd3d-proton has no
         // CreatePipelineLibrary): the early list is still worth a run of
@@ -772,6 +787,11 @@ fn used() -> std::sync::MutexGuard<'static, Option<HashSet<String>>> {
 /// Whether the title pipeline with `key` was requested in this or an earlier run.
 pub(crate) fn wanted_early(key: &str) -> bool {
     used().as_ref().is_some_and(|s| s.contains(key))
+}
+
+/// Snapshot of the early pipeline keys loaded from `early-pipelines.txt`.
+pub(crate) fn early_keys() -> HashSet<String> {
+    used().as_ref().cloned().unwrap_or_default()
 }
 
 /// A draw or dispatch requested the title pipeline with `key`.

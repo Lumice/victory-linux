@@ -62,6 +62,16 @@ pub fn use_shader_cache(dir: std::path::PathBuf) {
     let _ = dir;
 }
 
+/// Runs blocking boot pipeline warm-up (`VICTORY_WARM_BLOCK_SECS`) before the
+/// title's main thread spawns.
+pub fn warm_boot_pipelines() {
+    #[cfg(windows)]
+    {
+        victory_gpu::on_failure(host_gpu_failed);
+        victory_gpu::pipeline::warm_boot();
+    }
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "d3d12x",

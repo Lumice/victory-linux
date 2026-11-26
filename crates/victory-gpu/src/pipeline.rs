@@ -594,7 +594,7 @@ fn hand_out(
 ) -> HRESULT {
     tracing::trace!(?shaders, "pipeline state");
     #[cfg(windows)]
-    let host = Arc::new(make::Pending::new(shaders.clone(), graphics));
+    let host = make::pending(shaders.clone(), graphics);
     #[cfg(windows)]
     make::early(&host);
     #[cfg(windows)]
@@ -794,6 +794,8 @@ pub(crate) fn frame_log_counts() -> (u64, u64) {
 }
 #[cfg(windows)]
 mod make;
+#[cfg(windows)]
+mod warm_store;
 
 /// Lets the pipeline library's mapped file go from memory when no pipeline
 /// has loaded for a while (`library::trim`); called by the host's sweep.
@@ -820,6 +822,14 @@ pub fn use_pipeline_cache(dir: std::path::PathBuf) {
 #[cfg(windows)]
 pub fn save_pipeline_cache() {
     library::save(true);
+}
+
+/// Runs blocking boot pipeline warm-up (`VICTORY_WARM_BLOCK_SECS=<N>`):
+/// hands saved early pipelines to the compile workers before title start and
+/// waits until all resolve or N seconds elapse.
+#[cfg(windows)]
+pub fn warm_boot() {
+    make::warm_boot();
 }
 
 #[cfg(test)]
