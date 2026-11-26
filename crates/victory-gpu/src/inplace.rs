@@ -482,12 +482,18 @@ pub(crate) fn back_own() -> bool {
 }
 
 /// A view of our own on a whole section of the title's physical pages:
-/// where it is, its bytes, and which of its 64 KiB blocks we have asked
-/// to be committed through it (a bit each).
+/// where it is, its bytes, whether the section was created `SEC_COMMIT`,
+/// and which of its 64 KiB blocks we have asked to be committed through it
+/// (a bit each).
 struct Own {
     base: usize,
     bytes: u64,
+    section_committed: bool,
     committed: Vec<u64>,
+}
+
+fn skip_own_view_commit(section_committed: bool, wine_writes: bool) -> bool {
+    section_committed && wine_writes
 }
 
 /// Our own views by section handle; `None` in a section's place if the
@@ -501,13 +507,17 @@ static OWN: Mutex<Option<std::collections::HashMap<usize, Option<Own>>>> = Mutex
 /// nothing written: not view memory, a page of very many views, the
 /// runtime changing mappings at this moment, or the host refusing.
 pub(crate) fn write_own(at: usize, bytes: &[u8]) -> Option<Vec<usize>> {
+    write_own_with(at, bytes, crate::host::wine_writes())
+}
+
+fn write_own_with(at: usize, bytes: &[u8], wine_writes: bool) -> Option<Vec<usize>> {
     if bytes.is_empty() || at / K64 != (at + bytes.len() - 1) / K64 {
         return None;
     }
     // No mapping changes until the bytes are in: the view found below
     // shows these pages for as long as this is held.
     let _still = crate::watch::title_memory_reading_now()?;
-    let (section, offset, shown, section_bytes) = {
+    let (section, offset, shown, section_bytes, section_committed) = {
         let v = views();
         let (&base, &(len, section, offset)) = v.views.range(..=at).next_back()?;
         if at + bytes.len() > base + len {
@@ -518,8 +528,8 @@ pub(crate) fn write_own(at: usize, bytes: &[u8]) -> Option<Vec<usize>> {
         if shown.len() > crate::watch::MANY_VIEWS {
             return None;
         }
-        let section_bytes = v.sections.iter().find(|s| s.0 == section)?.1;
-        (section, offset, shown, section_bytes)
+        let &(_, section_bytes, section_committed) = v.sections.iter().find(|s| s.0 == section)?;
+        (section, offset, shown, section_bytes, section_committed)
     };
     if offset + bytes.len() as u64 > section_bytes {
         return None;
@@ -545,10 +555,16 @@ pub(crate) fn write_own(at: usize, bytes: &[u8]) -> Option<Vec<usize>> {
                 mb = section_bytes >> 20,
                 "a view of our own on a section of title pages, for what shaders wrote (VICTORY_BACK_OWN_VIEW=1)"
             );
+            let skip_commit = skip_own_view_commit(section_committed, wine_writes);
             Some(Own {
                 base: at.Value as usize,
                 bytes: section_bytes,
-                committed: vec![0; (section_bytes as usize).div_ceil(K64).div_ceil(64)],
+                section_committed,
+                committed: if skip_commit {
+                    Vec::new()
+                } else {
+                    vec![0; (section_bytes as usize).div_ceil(K64).div_ceil(64)]
+                },
             })
         })
         .as_mut()?;
@@ -556,17 +572,23 @@ pub(crate) fn write_own(at: usize, bytes: &[u8]) -> Option<Vec<usize>> {
         return None;
     }
     let block = offset as usize / K64;
-    if (view.committed[block / 64] & (1u64 << (block % 64))) == 0 {
-        // The title's view committed these pages of the section; asked
-        // once more through ours, which changes nothing if they are.
-        // SAFETY: a block inside our own view.
-        let there = unsafe {
-            mem::VirtualAlloc((view.base + block * K64) as *const c_void, K64, mem::MEM_COMMIT, mem::PAGE_READWRITE)
-        };
-        if there.is_null() {
-            return None;
+    if !skip_own_view_commit(view.section_committed, wine_writes) {
+        let words = (view.bytes as usize).div_ceil(K64).div_ceil(64);
+        if view.committed.len() < words {
+            view.committed.resize(words, 0);
         }
-        view.committed[block / 64] |= 1u64 << (block % 64);
+        if (view.committed[block / 64] & (1u64 << (block % 64))) == 0 {
+            // The title's view committed these pages of the section; asked
+            // once more through ours, which changes nothing if they are.
+            // SAFETY: a block inside our own view.
+            let there = unsafe {
+                mem::VirtualAlloc((view.base + block * K64) as *const c_void, K64, mem::MEM_COMMIT, mem::PAGE_READWRITE)
+            };
+            if there.is_null() {
+                return None;
+            }
+            view.committed[block / 64] |= 1u64 << (block % 64);
+        }
     }
     // SAFETY: committed bytes inside our own view; the source is the
     // caller's slice.
@@ -1432,6 +1454,55 @@ mod tests {
             assert!(text.contains("census,   view memory, one run of a section (one placed buffer): 1 of"), "{text}");
             views_gone(view as usize, 3 * K64);
             mem::VirtualFree(base as *mut c_void, 0, mem::MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn write_own_skips_commit_only_for_committed_section_with_wine_writes() {
+        assert!(!skip_own_view_commit(false, false));
+        assert!(!skip_own_view_commit(false, true));
+        assert!(!skip_own_view_commit(true, false));
+        assert!(skip_own_view_commit(true, true));
+    }
+
+    /// Writing through our own view onto a `SEC_COMMIT` section with
+    /// `wine_writes = true` skips `VirtualAlloc(MEM_COMMIT)` and still lands
+    /// visible bytes in the title's view.
+    #[test]
+    fn write_own_writes_committed_section_without_commit_call() {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        const LEN: usize = 2 * K64;
+        // SAFETY: private SEC_COMMIT section and view, cleaned up at the end.
+        unsafe {
+            let section = mem::CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                mem::PAGE_READWRITE | mem::SEC_COMMIT,
+                0,
+                LEN as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            let title_view = mem::MapViewOfFile(section, mem::FILE_MAP_ALL_ACCESS, 0, 0, LEN);
+            assert!(!title_view.Value.is_null());
+            let at = title_view.Value as usize;
+            title_memory_section(section as usize, LEN as u64, true);
+            title_memory_view(at, LEN, section as usize, 0);
+            let payload = [0x5Au8; 128];
+            let shown = write_own_with(at + K64 + 32, &payload, true).expect("wrote through own view");
+            assert!(shown.contains(&(at + K64)));
+            let observed = std::slice::from_raw_parts((at + K64 + 32) as *const u8, payload.len());
+            assert_eq!(observed, &payload);
+            // Clean up tracked view and own-view entry before unmapping/closing.
+            views_gone(at, LEN);
+            if let Some(own) = OWN.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+                && let Some(Some(entry)) = own.remove(&(section as usize))
+            {
+                mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: entry.base as *mut c_void });
+            }
+            views().sections.retain(|s| s.0 != section as usize);
+            mem::UnmapViewOfFile(title_view);
+            CloseHandle(section);
         }
     }
 }

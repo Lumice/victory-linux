@@ -7860,15 +7860,64 @@ fn direct_writes() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_DIRECT_WRITES").is_none_or(|v| v != "0"))
 }
 
+/// Whether we run under Wine (ntdll exports `wine_get_version`).
+pub(crate) fn on_wine() -> bool {
+    static WINE: OnceLock<bool> = OnceLock::new();
+    *WINE.get_or_init(|| {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        // SAFETY: plain lookups in ntdll, always loaded.
+        unsafe {
+            let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+            !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+        }
+    })
+}
+
+fn parse_wine_writes(val: Option<&str>) -> bool {
+    matches!(val.map(str::trim), Some("1"))
+}
+
+/// Whether Wine copy-back avoids wineserver write RPCs and skips redundant
+/// `VirtualAlloc(MEM_COMMIT)` on `SEC_COMMIT` own-views
+/// (`VICTORY_WINE_WRITES=1`; opt-in, off when unset).
+///
+/// Under Wine, writes into our own process (`NtWriteVirtualMemory`,
+/// `WriteProcessMemory`) are wineserver requests behind one busy server thread;
+/// a read of our own process (`ReadProcessMemory`) is copied in place after
+/// checking the destination is writable.
+pub(crate) fn wine_writes() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_wine_writes(std::env::var("VICTORY_WINE_WRITES").ok().as_deref()) && on_wine();
+        if on {
+            tracing::info!(
+                "under Wine, copy-back writes title memory in-process via ReadProcessMemory \
+                 and skips MEM_COMMIT on SEC_COMMIT own-views (VICTORY_WINE_WRITES=1)"
+            );
+        }
+        on
+    })
+}
+
 /// Copies host memory into title memory after a submission (what shaders
 /// wrote), leaving pages that are not mapped alone.
 pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) {
-    use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
+    write_mapped_with(dst, src, len, direct_writes(), wine_writes());
+}
+
+fn write_mapped_with(dst: *mut u8, src: *const u8, len: usize, direct: bool, wine: bool) {
+    use windows_sys::Win32::System::Diagnostics::Debug::{ReadProcessMemory, WriteProcessMemory};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    let direct = direct_writes();
     let write = |at: usize, n: usize| {
         let from = src.wrapping_add(at - dst as usize);
         let mut done = 0;
+        if wine {
+            // SAFETY: the source is our mapped host copy; Wine checks the
+            // destination before it copies.
+            return unsafe {
+                ReadProcessMemory(GetCurrentProcess(), from.cast(), at as _, n, &mut done) != 0
+            };
+        }
         if direct {
             // SAFETY: as below; the kernel checks the destination and
             // writes nothing it cannot (the caller opened its guards:
@@ -9497,5 +9546,51 @@ void main() {
             }
         }
         drop((a, b, trial));
+    }
+}
+
+#[cfg(test)]
+mod writes {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+    };
+
+    #[test]
+    fn wine_writes_switch_is_opt_in() {
+        assert!(!super::parse_wine_writes(None));
+        assert!(!super::parse_wine_writes(Some("")));
+        assert!(!super::parse_wine_writes(Some("0")));
+        assert!(!super::parse_wine_writes(Some("true")));
+        assert!(super::parse_wine_writes(Some("1")));
+        assert!(super::parse_wine_writes(Some(" 1 ")));
+    }
+
+    /// Title memory with a hole: the pages around it get the host's bytes
+    /// and the hole is left alone, on both the default write path and the
+    /// Wine in-process ReadProcessMemory path.
+    #[test]
+    fn writes_skip_pages_that_are_not_mapped() {
+        const K64: usize = 64 << 10;
+        for (direct, wine) in [(true, false), (false, true)] {
+            // SAFETY: a reservation of our own, its first and last thirds
+            // committed; released at the end.
+            unsafe {
+                let base =
+                    VirtualAlloc(std::ptr::null(), 3 * K64, MEM_RESERVE, PAGE_READWRITE).cast::<u8>();
+                assert!(!base.is_null());
+                for at in [0, 2 * K64] {
+                    assert!(
+                        !VirtualAlloc(base.add(at).cast(), K64, MEM_COMMIT, PAGE_READWRITE).is_null()
+                    );
+                }
+                let host: Vec<u8> = (0..3 * K64).map(|i| (i % 251) as u8).collect();
+                super::write_mapped_with(base, host.as_ptr(), host.len(), direct, wine);
+                let first = std::slice::from_raw_parts(base, K64);
+                let last = std::slice::from_raw_parts(base.add(2 * K64), K64);
+                assert_eq!(first, &host[..K64], "direct={direct} wine={wine}");
+                assert_eq!(last, &host[2 * K64..], "direct={direct} wine={wine}");
+                VirtualFree(base.cast(), 0, MEM_RELEASE);
+            }
+        }
     }
 }
