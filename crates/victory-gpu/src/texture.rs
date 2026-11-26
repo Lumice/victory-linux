@@ -448,16 +448,12 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
 }
 
 /// Whether a texture refresh that finds the runtime remapping title memory
-/// goes on without waiting for it (`VICTORY_TEXTURE_NO_WAIT=1`; off by
-/// default).
+/// goes on without waiting for it (`VICTORY_TEXTURE_NO_WAIT`; on by
+/// default, `=0` waits as before).
 ///
-/// Was on by default after an RTX 4070 run: 327 one-second frame lines with
+/// On by default since an RTX 4070 run: 327 one-second frame lines with
 /// refreshes waiting for the lock (nearly all while the world loads), none
-/// with the switch. Off again: with it, a texture whose page the kernel read
-/// cannot find is left as it is until its next refresh, and while the world
-/// streams that page may never be there - every character's head was missing
-/// in the Mandy save (the body, eyes and teeth drew). With it off the same
-/// scene draws the head at ~1.7 fps against ~2.
+/// with the switch.
 ///
 /// A texture whose memory is all mapped is read in place, under a lock
 /// the runtime takes alone while it changes a mapping
@@ -479,7 +475,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
 /// is remapping may show a frame later. It never shows partly read.
 fn no_wait() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_NO_WAIT").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_NO_WAIT").is_none_or(|v| v != "0"))
 }
 
 /// Since the last frame-rate line, with [`no_wait`]: refreshes that read

@@ -17,7 +17,7 @@ mip dropping, and the async/copy switches — plus the fixes below.
 | Prologue / prison cell | renders: cell, window light, textures, HUD, subtitles, body |
 | Frame rate | ~2 fps (≈530 ms) at 1920×1080 on an RTX 3070, 3700X |
 | VRAM | 4.9 of 8 GB |
-| Open defect | fixed: the head/face draws once textures wait for title memory (patch 8); the `VICTORY_TEXTURE_NO_WAIT=1` switch brings the blank head back |
+| Open defect | the character's **head/face** is a hair/skin blob — body renders, face does not |
 | Driver | no NVRM / device loss in a normal run |
 
 Measured frame (5,728 draws): preparing 229 ms (copies 64 ms/104 MB, textures
@@ -68,7 +68,7 @@ VICTORY_ASYNC_SUBMIT=1  VICTORY_QUEUE2=1  VICTORY_INDIRECT_WINDOW=1
 VICTORY_INDIRECT_WINDOW_DRAWS=1  VICTORY_INDIRECT_GATHER=1
 VICTORY_CLAMP_WAITS=0  VICTORY_JOIN_PARTS=1  VICTORY_BACK_OWN_VIEW=1
 VICTORY_GUARD_HOLES_FRAME=1  VICTORY_HEAP_WORKER=1  VICTORY_ALIAS_ONCE=1
-VICTORY_TEXTURE_NO_WAIT=0  VICTORY_COPY_PLAIN=1  VICTORY_SKIP_WC_COMPARE=1
+VICTORY_TEXTURE_NO_WAIT=1  VICTORY_COPY_PLAIN=1  VICTORY_SKIP_WC_COMPARE=1
 VICTORY_WIDE_TEXTURES=1  VICTORY_DISK_CORES=slow  VICTORY_XMEM_PERSISTENT_VIEW=1
 ```
 
@@ -103,10 +103,6 @@ See [`docs/PATCHES.md`](docs/PATCHES.md). In short:
 7. **Signature rows share one interpolation mode** — an integer element or
    `SV_IsFrontFace` makes its row `constant`; unread siblings take the used
    element's mode.
-8. **Textures wait for title memory (the missing head)** — the no-wait refresh
-   could leave a texture blank forever while the world streams, and the head's
-   alpha test discarded every fragment. Waiting is now the default; `=1` is the
-   old speed switch.
 
 ## Findings
 
