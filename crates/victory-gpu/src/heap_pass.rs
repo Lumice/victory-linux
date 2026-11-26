@@ -142,9 +142,9 @@ pub(crate) struct Picked<C> {
     /// 9 ms a frame) and 262 ms in slot order (run st-y-play, 2 ms).
     slots: BTreeMap<u32, Slot>,
     copies: HashMap<usize, Copy<C>>,
-    /// Slots that found no host copy, with the record seen. In slot order
-    /// as `slots` is.
-    orphans: BTreeMap<u32, Record>,
+    /// Slots that found no host copy (with the record seen) or whose page
+    /// was temporarily unreadable (`None`). In slot order as `slots` is.
+    orphans: BTreeMap<u32, Option<Record>>,
     /// View table entry -> slots whose record named it at their last look
     /// (some may name another by now: checked when used).
     by_entry: HashMap<u32, Vec<u32>>,
@@ -222,7 +222,10 @@ impl<C: Clone> Picked<C> {
         due.extend(self.slots.iter().filter(|&(&slot, kept)| record(slot) != Some(kept.record)).map(|(&slot, _)| slot));
         let orphans_too = pass.is_multiple_of(ORPHANS_EVERY);
         due.extend(
-            self.orphans.iter().filter(|&(&slot, &seen)| orphans_too || record(slot) != Some(seen)).map(|(&slot, _)| slot),
+            self.orphans
+                .iter()
+                .filter(|&(&slot, &seen)| (orphans_too && seen.is_some()) || record(slot) != seen)
+                .map(|(&slot, _)| slot),
         );
         due.sort_unstable();
         due.dedup();
@@ -234,7 +237,12 @@ impl<C: Clone> Picked<C> {
         self.slots
             .get(&slot)
             .map(|s| s.record)
-            .or_else(|| self.orphans.get(&slot).copied())
+            .or_else(|| self.orphans.get(&slot).copied().flatten())
+    }
+
+    /// Whether `slot` is currently tracked as either a live view or an orphan/unreadable slot.
+    pub(crate) fn is_tracked(&self, slot: u32) -> bool {
+        self.slots.contains_key(&slot) || self.orphans.contains_key(&slot)
     }
 
     fn clear(&mut self) {
@@ -278,8 +286,10 @@ impl<C: Clone> Picked<C> {
         c.to = c.to.max(to);
     }
 
-    /// Slot `slot` holds a buffer view whose memory has no host copy yet.
-    pub(crate) fn orphan(&mut self, slot: u32, record: Record, entry: Option<u32>) {
+    /// Slot `slot` holds a buffer view whose memory has no host copy yet
+    /// (`Some(record)`), or a tracked slot whose page is temporarily
+    /// unreadable (`None`).
+    pub(crate) fn orphan(&mut self, slot: u32, record: Option<Record>, entry: Option<u32>) {
         self.forget(slot);
         self.note_entry(slot, entry);
         self.orphans.insert(slot, record);
@@ -434,7 +444,7 @@ mod tests {
         for s in 0..3 {
             p.keep(s, 0, &0, 0, 16, heap.record(s).unwrap(), None);
         }
-        p.orphan(3, heap.record(3).unwrap(), None);
+        p.orphan(3, Some(heap.record(3).unwrap()), None);
         for n in 1..FULL_EVERY {
             let due = p.plan(vec![], || vec![0, 1, 2, 3], |s| heap.record(s), entry);
             let want: Vec<u32> = if n.is_multiple_of(ORPHANS_EVERY) { vec![3] } else { vec![] };

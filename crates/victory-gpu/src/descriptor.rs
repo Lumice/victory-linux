@@ -56,7 +56,7 @@ pub(crate) struct Heap {
     /// descriptor order when a draw first uses them (decision 0007, step
     /// 3); slots written before wait in `pending`.
     #[cfg(windows)]
-    host: std::sync::OnceLock<Option<host::HostHeap>>,
+    host: std::sync::OnceLock<host::HostHeap>,
     #[cfg(windows)]
     pending: std::sync::Mutex<Vec<u32>>,
     /// Changed pages of a placed shader-visible heap. Some titles copy
@@ -112,28 +112,28 @@ impl Heap {
     /// The host heap, made on first use from what the title wrote so far.
     /// Made late because a host view heap the size of the title's
     /// costs over 100 MB of commit, which its boot needs for its page pool.
+    /// Transient allocation failure leaves `self.host` unset so a later draw
+    /// can retry without losing queued `pending` writes.
     #[cfg(windows)]
     pub(crate) fn host(&self) -> Option<&host::HostHeap> {
         if let Some(h) = self.host.get() {
-            return h.as_ref();
+            return Some(h);
         }
         if self.desc.flags & SHADER_VISIBLE == 0 || !matches!(self.desc.kind, VIEWS_KIND | SAMPLERS)
         {
             return None;
         }
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        // A recorder can take the fast path as soon as the OnceLock is
-        // initialized. Publish only after replaying the queued writes.
-        self.host
-            .get_or_init(|| {
-                let step = u64::from(increment(self.desc.kind)?);
-                let h = host::HostHeap::new(self.samplers(), self.desc.count)?;
-                for i in pending.drain(..) {
-                    h.mirror(i, self.start + u64::from(i) * step, false);
-                }
-                Some(h)
-            })
-            .as_ref()
+        if let Some(h) = self.host.get() {
+            return Some(h);
+        }
+        let step = u64::from(increment(self.desc.kind)?);
+        let h = host::HostHeap::new(self.samplers(), self.desc.count)?;
+        for i in pending.drain(..) {
+            h.mirror(i, self.start + u64::from(i) * step, false);
+        }
+        let _ = self.host.set(h);
+        self.host.get()
     }
 
     /// The handle of descriptor `index` of this heap.
@@ -196,9 +196,7 @@ fn mirror(handle: u64) {
         None => pending.push(index),
         Some(host) => {
             drop(pending);
-            if let Some(host) = host {
-                host.mirror(index, handle, false);
-            }
+            host.mirror(index, handle, false);
         }
     }
 }
@@ -227,7 +225,7 @@ pub(crate) fn sync_heaps() {
     for &(start, end, at) in heaps.iter() {
         // SAFETY: registered heaps are live (removed when dropped).
         let heap = unsafe { &*(at as *const Heap) };
-        let (Some(Some(host)), Some(written), Some(step)) =
+        let (Some(host), Some(written), Some(step)) =
             (heap.host.get(), &heap.written, increment(heap.desc.kind))
         else {
             continue;
@@ -346,7 +344,7 @@ pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     if heaps.iter().any(|&(_, _, h)| h == heap)
         // SAFETY: registered heaps are live (removed when dropped).
-        && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
+        && let Some(host) = unsafe { &*(heap as *const Heap) }.host.get()
     {
         host.release(first, n);
     }
@@ -880,7 +878,7 @@ pub(crate) fn make_waiting() {
                 Some(View::Shader(r, _) | View::Unordered(r, _, _)) => r == resource,
                 _ => false,
             };
-            if same && let Some(Some(host)) = heap.host.get() {
+            if same && let Some(host) = heap.host.get() {
                 host.mirror(index, handle, true);
             }
         }
@@ -992,6 +990,7 @@ pub(crate) fn try_record_at(handle: u64) -> Option<[u32; 3]> {
 
 /// The record at `handle` (a descriptor slot in title memory): its tag and
 /// two words, or `[0; 3]` if `handle` is 0 or unreadable.
+#[cfg(test)]
 pub(crate) fn record_at(handle: u64) -> [u32; 3] {
     try_record_at(handle).unwrap_or([0; 3])
 }

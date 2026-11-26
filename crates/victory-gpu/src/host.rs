@@ -60,6 +60,9 @@ pub(crate) struct Host {
     /// The adapter the device is on, for its memory budget
     /// ([`Host::video_memory`]); `None` if the system does not name it.
     adapter: Option<IDXGIAdapter3>,
+    /// Selected adapter identity (description, vendor/device IDs, LUID, VRAM).
+    #[cfg(test)]
+    adapter_info: String,
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -813,7 +816,37 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
-        tracing::info!("host D3D12 device ready");
+        let adapter_info = adapter
+            .as_ref()
+            .and_then(|a| a.GetDesc1().ok())
+            .map(|d| {
+                let len = d
+                    .Description
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(d.Description.len());
+                let name = String::from_utf16_lossy(&d.Description[..len]);
+                let info = format!(
+                    "{name} vendor={:#06x} device={:#06x} luid=({:#x},{:#x}) vram_mb={}",
+                    d.VendorId,
+                    d.DeviceId,
+                    d.AdapterLuid.HighPart,
+                    d.AdapterLuid.LowPart,
+                    d.DedicatedVideoMemory >> 20
+                );
+                tracing::info!(
+                    adapter = %name,
+                    vendor_id = format_args!("{:#06x}", d.VendorId),
+                    device_id = format_args!("{:#06x}", d.DeviceId),
+                    luid_high = format_args!("{:#x}", d.AdapterLuid.HighPart),
+                    luid_low = format_args!("{:#x}", d.AdapterLuid.LowPart),
+                    vram_mb = d.DedicatedVideoMemory >> 20,
+                    "host D3D12 adapter selected"
+                );
+                info
+            })
+            .unwrap_or_else(|| "unknown adapter".to_owned());
+        tracing::info!(adapter_info = %adapter_info, "host D3D12 device ready");
         Ok(Host {
             device,
             queue,
@@ -829,6 +862,8 @@ fn create() -> windows::core::Result<Host> {
             next_rtv: AtomicU32::new(0),
             presenter: Mutex::new(None),
             adapter,
+            #[cfg(test)]
+            adapter_info,
         })
     }
 }
@@ -916,7 +951,14 @@ void main() {
     dst.Store(offset, value);
 }
 "#;
-        let host = super::host().expect("a D3D12 device");
+        let host = super::test_host().expect("a D3D12 device");
+        let test_late = std::env::var_os("VICTORY_TEST_LATE_SUBMIT").is_some_and(|v| v == "1");
+        if test_late {
+            assert!(
+                super::late(),
+                "VICTORY_TEST_LATE_SUBMIT=1 requires VICTORY_LATE_WAIT=1/2/3"
+            );
+        }
         assert!(host.card_ready(), "the card hash pipeline must be available");
         let code = super::compile_hlsl(WRITE_U32, "sync_batch_write", "main", "cs_5_1")
             .expect("test HLSL compute shader must compile");
@@ -1005,7 +1047,13 @@ void main() {
                 }
             }
             list.close();
-            host.execute(&[&list]);
+            if test_late {
+                let flight = host.execute_own(&list);
+                assert!(flight > 0, "round {round_idx}: execute_own must enter late CHECK path");
+                host.execute(&[]);
+            } else {
+                host.execute(&[&list]);
+            }
             // SAFETY: live device query after fenced execute + CHECK decay boundary.
             assert!(
                 unsafe { host.device.GetDeviceRemovedReason() }.is_ok(),
@@ -1102,7 +1150,13 @@ void main() {
             }
         }
         empty_dirty_list.close();
-        host.execute(&[&empty_dirty_list]);
+        if test_late {
+            let flight = host.execute_own(&empty_dirty_list);
+            assert!(flight > 0, "empty_dirty: execute_own must enter late CHECK path");
+            host.execute(&[]);
+        } else {
+            host.execute(&[&empty_dirty_list]);
+        }
         // SAFETY: live device query.
         assert!(
             unsafe { host.device.GetDeviceRemovedReason() }.is_ok(),
@@ -1166,7 +1220,14 @@ void main() {
         assert!(crate::shadow::card_buffer_eligible(true, MOST, MIB, MOST, 1, false));
         assert!(!crate::shadow::card_buffer_eligible(true, MOST, MIB, MOST, 1, true));
 
-        let host = super::host().expect("a D3D12 device");
+        let host = super::test_host().expect("a D3D12 device");
+        let test_late = std::env::var_os("VICTORY_TEST_LATE_SUBMIT").is_some_and(|v| v == "1");
+        if test_late {
+            assert!(
+                super::late(),
+                "VICTORY_TEST_LATE_SUBMIT=1 requires VICTORY_LATE_WAIT=1/2/3"
+            );
+        }
         assert!(host.card_ready(), "the card hash pipeline must be available");
         let code = super::compile_hlsl(WRITE_U32, "ro2_write", "main", "cs_5_1")
             .expect("HLSL compute shader");
@@ -9385,7 +9446,33 @@ pub(crate) fn legal_for(flags: u32, state: u32) -> u32 {
         .fold(state, |s, &(_, _, bits)| s & !bits)
 }
 
+#[cfg(test)]
+pub(crate) fn require_gpu_for_tests() -> bool {
+    std::env::var_os("VICTORY_REQUIRE_GPU").is_some_and(|v| v == "1")
+}
+
+#[cfg(test)]
+pub(crate) fn test_host() -> Option<&'static Host> {
+    let host = host();
+    if require_gpu_for_tests() {
+        let h = host.expect("VICTORY_REQUIRE_GPU=1 requires a live D3D12 adapter");
+        eprintln!("ADAPTER: {}", h.adapter_info());
+        Some(h)
+    } else {
+        if let Some(h) = host {
+            eprintln!("ADAPTER: {}", h.adapter_info());
+        }
+        host
+    }
+}
+
 impl Host {
+    /// Human-readable DXGI adapter identity (name, PCI IDs, LUID, dedicated VRAM).
+    #[cfg(test)]
+    pub(crate) fn adapter_info(&self) -> &str {
+        &self.adapter_info
+    }
+
     /// The card's memory as the system accounts it to this process, in
     /// bytes: the budget and the use of the card's own memory, then of the
     /// PC's memory shared with the card (where the system moves what does

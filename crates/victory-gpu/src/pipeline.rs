@@ -54,6 +54,20 @@ pub(crate) struct ComputeHead {
     stage: Bytecode,
 }
 
+/// Coordination state for translating a [`Shader`] without holding a blocking
+/// `OnceLock` initializer lock across workers.
+#[cfg(windows)]
+#[derive(Default)]
+struct TranslateState {
+    in_flight: bool,
+    claimed_us: u64,
+    abandoned_count: u8,
+}
+
+#[cfg(all(windows, test))]
+pub(crate) static TEST_SHADER_ABANDONED_US: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 /// A shader container a title passed, shared by every pipeline with the
 /// same bytes.
 pub(crate) struct Shader {
@@ -63,10 +77,18 @@ pub(crate) struct Shader {
     container: Vec<u8>,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
+    #[cfg(windows)]
+    translate_state: Mutex<TranslateState>,
+    #[cfg(windows)]
+    translate_cv: std::sync::Condvar,
     /// Whether its code walks the ray-tracing structures, once looked at
     /// ([`Shader::walks`]).
     #[cfg(windows)]
     walks: OnceLock<bool>,
+    #[cfg(all(windows, test))]
+    translate_attempts: std::sync::atomic::AtomicU8,
+    #[cfg(all(windows, test))]
+    translate_hook: Option<Arc<dyn Fn(u8) + Send + Sync>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -118,7 +140,15 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 #[cfg(windows)]
                 translated: OnceLock::new(),
                 #[cfg(windows)]
+                translate_state: Mutex::default(),
+                #[cfg(windows)]
+                translate_cv: std::sync::Condvar::new(),
+                #[cfg(windows)]
                 walks: OnceLock::new(),
+                #[cfg(all(windows, test))]
+                translate_attempts: std::sync::atomic::AtomicU8::new(0),
+                #[cfg(all(windows, test))]
+                translate_hook: None,
             })
         })
         .clone()
@@ -134,47 +164,190 @@ pub(crate) struct Translated {
     pub(crate) stores: bool,
 }
 
+#[cfg(all(windows, test))]
+impl Shader {
+    /// Creates an uncached test shader with an optional hook invoked outside
+    /// `OnceLock` on each translation attempt.
+    pub(crate) fn test_with_hook(
+        stage: &'static str,
+        hash: &str,
+        container: Vec<u8>,
+        hook: Option<Arc<dyn Fn(u8) + Send + Sync>>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            stage,
+            hash: hash.to_owned(),
+            container,
+            translated: OnceLock::new(),
+            translate_state: Mutex::default(),
+            translate_cv: std::sync::Condvar::new(),
+            walks: OnceLock::new(),
+            translate_attempts: std::sync::atomic::AtomicU8::new(0),
+            translate_hook: hook,
+        })
+    }
+
+    pub(crate) fn test_translate_attempts(&self) -> u8 {
+        self.translate_attempts
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
 #[cfg(windows)]
 impl Shader {
-    /// The translation, made on first use; a shader that does not
-    /// translate is logged once.
+    fn translate_timeout_us() -> u64 {
+        #[cfg(test)]
+        {
+            let override_us = TEST_SHADER_ABANDONED_US.load(std::sync::atomic::Ordering::Relaxed);
+            if override_us > 0 {
+                return override_us;
+            }
+        }
+        make::ABANDONED_US
+    }
+
+    /// The translation, made on first use outside any `OnceLock` lock so a
+    /// hung translation never blocks shared callers indefinitely.
     pub(crate) fn translated(&self) -> Option<&Translated> {
-        self.translated
-            .get_or_init(|| {
-                let done = translate(&self.container);
-                // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
-                // translated (`.dxil`), by the hash crash reports name it with
-                if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE") {
-                    let dir = std::path::PathBuf::from(dir);
-                    let _ = std::fs::create_dir_all(&dir);
-                    let stem = format!("{}.{}", self.hash, self.stage);
-                    let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
-                    if let Ok(t) = &done {
-                        let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
+        if let Some(done) = self.translated.get() {
+            return done.as_ref();
+        }
+        let timeout_us = Self::translate_timeout_us();
+        let my_claim = {
+            let mut st = self
+                .translate_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(done) = self.translated.get() {
+                    return done.as_ref();
+                }
+                if !st.in_flight {
+                    if st.abandoned_count >= 2 {
+                        let _ = self.translated.set(None);
+                        self.translate_cv.notify_all();
+                        return None;
                     }
+                    st.in_flight = true;
+                    st.claimed_us = crate::host::now_us().max(1);
+                    break st.claimed_us;
                 }
+                let now_us = crate::host::now_us();
+                let elapsed = now_us.saturating_sub(st.claimed_us);
+                if elapsed <= timeout_us {
+                    let wait_us = (timeout_us - elapsed).max(1_000);
+                    st = self
+                        .translate_cv
+                        .wait_timeout(st, std::time::Duration::from_micros(wait_us))
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
+                    continue;
+                }
+                if st.abandoned_count == 0 {
+                    st.abandoned_count = 1;
+                    st.claimed_us = now_us.max(1);
+                    tracing::warn!(
+                        stage = self.stage,
+                        hash = %self.hash,
+                        "shader translation hung past timeout; trying once more"
+                    );
+                    break st.claimed_us;
+                }
+                st.abandoned_count = 2;
+                st.in_flight = false;
+                let _ = self.translated.set(None);
+                self.translate_cv.notify_all();
+                tracing::error!(
+                    stage = self.stage,
+                    hash = %self.hash,
+                    "shader translation hung twice past timeout; answered none"
+                );
+                return None;
+            }
+        };
+
+        struct TranslateGuard<'a> {
+            shader: &'a Shader,
+            claim: u64,
+            finished: bool,
+        }
+        impl Drop for TranslateGuard<'_> {
+            fn drop(&mut self) {
+                if !self.finished {
+                    let mut st = self
+                        .shader
+                        .translate_state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if st.claimed_us == self.claim {
+                        st.in_flight = false;
+                    }
+                    let _ = self.shader.translated.set(None);
+                    self.shader.translate_cv.notify_all();
+                }
+            }
+        }
+        let mut guard = TranslateGuard {
+            shader: self,
+            claim: my_claim,
+            finished: false,
+        };
+
+        #[cfg(test)]
+        if let Some(hook) = &self.translate_hook {
+            let attempt = self
+                .translate_attempts
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            hook(attempt);
+        }
+
+        if self.translated.get().is_none() {
+            let done = translate(&self.container);
+            // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
+            // translated (`.dxil`), by the hash crash reports name it with
+            if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE") {
+                let dir = std::path::PathBuf::from(dir);
+                let _ = std::fs::create_dir_all(&dir);
+                let stem = format!("{}.{}", self.hash, self.stage);
+                let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
                 if let Ok(t) = &done {
-                    KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
                 }
-                match &done {
-                    Ok(t) => tracing::info!(
-                        stage = self.stage,
-                        hash = %self.hash,
-                        user_data = t.host.user_data.len(),
-                        samplers = t.host.samplers.len(),
-                        "shader translated"
-                    ),
-                    Err(e) => tracing::warn!(
-                        stage = self.stage,
-                        hash = %self.hash,
-                        error = %e,
-                        "shader does not translate; its pipelines' draws are dropped"
-                    ),
-                }
-                done.ok()
-            })
-            .as_ref()
+            }
+            if let Ok(t) = &done {
+                KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+            match &done {
+                Ok(t) => tracing::info!(
+                    stage = self.stage,
+                    hash = %self.hash,
+                    user_data = t.host.user_data.len(),
+                    samplers = t.host.samplers.len(),
+                    "shader translated"
+                ),
+                Err(e) => tracing::warn!(
+                    stage = self.stage,
+                    hash = %self.hash,
+                    error = %e,
+                    "shader does not translate; its pipelines' draws are dropped"
+                ),
+            }
+            let _ = self.translated.set(done.ok());
+        }
+
+        guard.finished = true;
+        {
+            let mut st = self
+                .translate_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if st.claimed_us == my_claim {
+                st.in_flight = false;
+            }
+            self.translate_cv.notify_all();
+        }
+        self.translated.get().and_then(Option::as_ref)
     }
 }
 

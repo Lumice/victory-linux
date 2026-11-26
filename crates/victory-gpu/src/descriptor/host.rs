@@ -878,6 +878,10 @@ pub(crate) const DYNAMIC: u32 = 1 << 18;
 
 impl HostHeap {
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
+        #[cfg(test)]
+        if fail_host_heap_new_once() {
+            return None;
+        }
         let host = host()?;
         let kind = if sampler {
             D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER
@@ -1067,6 +1071,45 @@ fn null_sampler(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     unsafe { host.device.CreateSampler(&desc, at) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test hook forcing the next `n` calls to [`HostHeap::new`] on this thread to
+    /// fail transiently without poisoning `OnceLock` caches.
+    pub(crate) static FAIL_HOST_HEAP_NEW: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn fail_host_heap_new_once() -> bool {
+    FAIL_HOST_HEAP_NEW.with(|c| {
+        let rem = c.get();
+        if rem > 0 {
+            c.set(rem - 1);
+            true
+        } else {
+            false
+        }
+    })
+}
+
+/// Initializes a lazily allocated [`HostHeap`] singleton without caching `None`
+/// on transient creation failure.
+pub(crate) fn get_or_try_init_heap<'a>(
+    slot: &'a std::sync::OnceLock<HostHeap>,
+    lock: &Mutex<()>,
+    init: impl FnOnce() -> Option<HostHeap>,
+) -> Option<&'a HostHeap> {
+    if let Some(h) = slot.get() {
+        return Some(h);
+    }
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(h) = slot.get() {
+        return Some(h);
+    }
+    let h = init()?;
+    let _ = slot.set(h);
+    slot.get()
+}
+
 /// A sampler heap of our own, for lists that set a root signature whose
 /// sampler heap is indexed directly (`SAMPLER_HEAP_DIRECTLY_INDEXED`) while
 /// the title binds no sampler heap: D3D12 requires one to be bound first
@@ -1074,13 +1117,13 @@ fn null_sampler(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 /// NVIDIA. Slot 0 holds a point sampler, so an indexed read of it returns
 /// something defined rather than whatever the memory held.
 pub(crate) fn fallback_samplers() -> Option<&'static HostHeap> {
-    static HEAP: std::sync::OnceLock<Option<HostHeap>> = std::sync::OnceLock::new();
-    HEAP.get_or_init(|| {
+    static HEAP: std::sync::OnceLock<HostHeap> = std::sync::OnceLock::new();
+    static INIT: Mutex<()> = Mutex::new(());
+    get_or_try_init_heap(&HEAP, &INIT, || {
         let heap = HostHeap::new(true, 1)?;
         null_sampler(heap.cpu(0));
         Some(heap)
     })
-    .as_ref()
 }
 
 /// Searches `taken` (`0..dynamic`) from `next` for `n` consecutive free dynamic
@@ -2025,6 +2068,43 @@ impl HostHeap {
         (looked, due.len() as u64)
     }
 
+    /// Clears the host view, stride, and `copied` fingerprint of a slot whose
+    /// title memory is temporarily unreadable without dropping it from `buffers`
+    /// so later passes and unmarked scans rediscover it if bytes return unchanged.
+    /// Returns whether `index` is tracked in `buffers`.
+    pub(crate) fn clear_unreadable(&self, index: u32) -> bool {
+        if index >= self.count {
+            return false;
+        }
+        {
+            let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+            if made[index as usize] != 0 {
+                made[index as usize] = 0;
+                self.make_null(index);
+            }
+        }
+        if let Some((_, _, data)) = &self.strides
+            && index < victory_shader::emit::SLOT_STRIDES_COUNT
+        {
+            // SAFETY: inside the stride upload mapping; zeroing an unreadable slot's stride.
+            unsafe { (*data as *mut u32).add(index as usize).write_volatile(0) };
+        }
+        if let Some(c) = self
+            .copied
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(index as usize)
+        {
+            *c = 0;
+        }
+        !self.sampler
+            && self
+                .buffers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&index)
+    }
+
     /// Makes host slot `index` from the record the title has at `handle`
     /// if it changed since, and returns the view recorded there. Buffer
     /// views are made only for draws (`for_draw`), which also copy their
@@ -2033,7 +2113,10 @@ impl HostHeap {
         if index >= self.count {
             return self.mirror_words(index, handle, [0; 3], for_draw);
         }
-        let words = crate::descriptor::record_at(handle);
+        let Some(words) = crate::descriptor::try_record_at(handle) else {
+            self.clear_unreadable(index);
+            return None;
+        };
         self.mirror_words(index, handle, words, for_draw)
     }
 
@@ -2064,7 +2147,17 @@ impl HostHeap {
         let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
         let Some(view) = view else {
             // Not a view of ours (never written, or of a resource the
-            // title released): nothing to read.
+            // title released): nothing to read. Clear any cached `copied`
+            // fingerprint so recommitting/rewriting identical bytes later
+            // still re-mirrors the slot.
+            if let Some(c) = self
+                .copied
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(index as usize)
+            {
+                *c = 0;
+            }
             if made[index as usize] != 0 {
                 made[index as usize] = 0;
                 self.make_null(index);
@@ -3571,9 +3664,10 @@ mod tests {
     /// ranges are handed over here, not through the list all heaps share.)
     #[test]
     fn a_page_write_makes_an_uploaded_texture_slot_due_when_asked() {
-        let Some(heap) = HostHeap::new(false, 8) else {
+        if crate::host::test_host().is_none() {
             return; // no host GPU
-        };
+        }
+        let heap = HostHeap::new(false, 8).expect("host view heap");
         let slots = |at: u64| -> Vec<u32> { heap.texture_slots_due(at, 8).0.into_iter().map(|d| d.0).collect() };
         // 64x64 BC7, one mip, at an address no test and no title uses.
         let at = 0x7fed_0000_0000u64;
@@ -3651,9 +3745,10 @@ mod tests {
     /// again from the next frame; a stale slot leaves the queue.
     #[test]
     fn remapped_memory_makes_its_texture_slots_due() {
-        let Some(heap) = HostHeap::new(false, 8) else {
+        if crate::host::test_host().is_none() {
             return; // no host GPU
-        };
+        }
+        let heap = HostHeap::new(false, 8).expect("host view heap");
         let slots = |at: u64| -> Vec<u32> { heap.texture_slots_due(at, 8).0.into_iter().map(|d| d.0).collect() };
         // 64x64 BC7, one mip, at an address no test and no title uses.
         let at = 0x7fee_0000_0000u64;
@@ -3684,9 +3779,10 @@ mod tests {
     /// frames if none reads it.
     #[test]
     fn slots_read_through_tables_leave_the_texture_queue() {
-        let Some(heap) = HostHeap::new(false, 8) else {
+        if crate::host::test_host().is_none() {
             return; // no host GPU
-        };
+        }
+        let heap = HostHeap::new(false, 8).expect("host view heap");
         let frame = 100;
         let slots = |at: u64| -> Vec<u32> { heap.texture_slots_due(at, 8).0.into_iter().map(|d| d.0).collect() };
         let texture = View::Placed(false, [3, 0, 0, 0, 4, 0, 4, 0x1_0001, 28, 1, 0, 0x105, 0, 0], [0; 16]);
@@ -3719,9 +3815,10 @@ mod tests {
 
     #[test]
     fn a_free_run_across_the_place_the_search_starts_from_is_found() {
-        let Some(heap) = HostHeap::new(false, 4) else {
+        if crate::host::test_host().is_none() {
             return; // no host GPU
-        };
+        }
+        let heap = HostHeap::new(false, 4).expect("host view heap");
         // Slots 0..8 and 8..16 of the ring: the search now starts at 16.
         assert_eq!((heap.dynamic(8), heap.dynamic(8)), (Some(4), Some(12)));
         // Everything after them, so that only what is given back is free.
