@@ -223,10 +223,11 @@ static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
 /// it, or read it itself). Leaves `placed` in the copy destination state,
 /// as [`upload`] does. False if the copy cannot be made: the caller fills
 /// the texture from title memory, as before.
-pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
+pub(crate) fn alias(list: &HostList, placed: This, source_held: &crate::resource::Held) -> bool {
     const TARGET_OR_UNORDERED: u32 = 0x4 | 0x8;
     const COPY_DEST: u32 = 0x400;
     const COPY_SOURCE: u32 = 0x800;
+    let source = source_held.ptr();
     let gen_before = if crate::heap_worker::in_worker() {
         gpu_write_gen(placed as usize)
     } else {
@@ -398,7 +399,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         crate::list::ensure_state(list, source, before);
     }
     if crate::heap_worker::in_worker() {
-        crate::heap_worker::note_worker_upload(placed, true, gen_before);
+        crate::heap_worker::note_worker_upload(placed, Some(source_held.clone()), gen_before);
     }
     true
 }
@@ -681,18 +682,15 @@ pub(crate) fn host_wrote(resource: usize) -> bool {
 static SUBMITTED_GPU_WRITE_GENS: Mutex<Option<std::collections::HashMap<usize, u64>>> =
     Mutex::new(None);
 
-/// Remember that title command lists submitted GPU writes to these textures.
-/// Any open worker upload list still holding an older host-side copy for one
-/// of them must yield rather than overwrite the newer GPU contents later.
-pub(crate) fn note_submitted_gpu_writes(resources: &[usize]) {
-    if resources.is_empty() {
-        return;
-    }
-    let mut map = SUBMITTED_GPU_WRITE_GENS.lock().unwrap_or_else(|e| e.into_inner());
+/// Remembers that a title command list submitted a GPU write to `resource`.
+/// Any open worker upload list still holding an older host-side copy for it
+/// must yield rather than overwrite the newer GPU contents later.
+pub(crate) fn note_submitted_gpu_write(resource: usize) {
+    let mut map = SUBMITTED_GPU_WRITE_GENS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let map = map.get_or_insert_with(std::collections::HashMap::new);
-    for &resource in resources {
-        *map.entry(resource).or_insert(0) += 1;
-    }
+    *map.entry(resource).or_insert(0) += 1;
 }
 
 /// Current submitted GPU-write generation for `resource`.
@@ -737,18 +735,25 @@ pub(crate) fn title_written(texture: &ID3D12Resource) -> bool {
 /// submission if the memory changed. Leaves the texture in the copy
 /// destination state.
 pub(crate) fn upload(list: &HostList, resource: This, texture: &ID3D12Resource) {
-    upload_inner(list, resource, texture, false);
+    let _ = upload_inner(list, resource, texture, false);
+}
+
+/// As [`upload`], returning `false` if staging creation fails or the texture is
+/// already `HOST_WRITTEN`.
+pub(crate) fn upload_checked(list: &HostList, resource: This, texture: &ID3D12Resource) -> bool {
+    upload_inner(list, resource, texture, false)
 }
 
 /// Records an unconditional upload of any unwritten title-memory contents for
-/// `resource` before a partial GPU write (`CopyTextureRegion` / partial
-/// `ResolveSubresource`) transitions the resource to `HOST_WRITTEN`.
-pub(crate) fn upload_before_partial_gpu_write(
+/// `resource` right before submission of a partial GPU write
+/// (`CopyTextureRegion` / partial `ResolveSubresource`) transitions the resource
+/// to `HOST_WRITTEN`.
+pub(crate) fn upload_for_partial_init(
     list: &HostList,
     resource: This,
     texture: &ID3D12Resource,
 ) {
-    upload_inner(list, resource, texture, true);
+    let _ = upload_inner(list, resource, texture, true);
 }
 
 fn upload_inner(
@@ -756,7 +761,7 @@ fn upload_inner(
     resource: This,
     texture: &ID3D12Resource,
     force_for_partial_gpu_write: bool,
-) {
+) -> bool {
     let gen_before = if crate::heap_worker::in_worker() {
         gpu_write_gen(resource as usize)
     } else {
@@ -769,11 +774,16 @@ fn upload_inner(
         .is_some_and(|set| set.contains(&(resource as usize)));
     // shortcut: a texture the host copied into keeps the host's contents
     // even if the title later writes its memory too.
-    if host_written || (!force_for_partial_gpu_write && !list.first_use(resource as usize)) {
-        return;
+    if host_written {
+        return false;
+    }
+    if !force_for_partial_gpu_write
+        && (list.has_gpu_texture_write(resource as usize) || !list.first_use(resource as usize))
+    {
+        return true;
     }
     let Some(staging) = staging(resource, texture) else {
-        return;
+        return false;
     };
     use std::sync::atomic::Ordering::Relaxed;
     staging.used.store(crate::host::moment(), Relaxed);
@@ -811,7 +821,7 @@ fn upload_inner(
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexSkipped, 1);
         list.defer_texture(staging, crate::resource::hold(resource));
-        return;
+        return true;
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::TexUploads, 1);
@@ -868,7 +878,7 @@ fn upload_inner(
         unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
     if crate::heap_worker::in_worker() {
-        crate::heap_worker::note_worker_upload(resource, false, gen_before);
+        crate::heap_worker::note_worker_upload(resource, None, gen_before);
     }
     // When the list is submitted, its copy takes what the staging buffer
     // holds by then: noted before the check below, which sets `dirty`
@@ -890,7 +900,7 @@ fn upload_inner(
     let Some(on_demand) = on_demand else {
         // Once per submission however many of its lists sample the texture.
         list.defer_texture(staging, crate::resource::hold(resource));
-        return;
+        return true;
     };
     list.defer_texture(staging.clone(), crate::resource::hold(resource));
     list.defer_host(move || {
@@ -902,6 +912,7 @@ fn upload_inner(
             crate::descriptor::host::levels_waiting(staging.memory as u64);
         }
     });
+    true
 }
 
 /// Levels on demand: the levels a list claimed for its zeros

@@ -459,6 +459,10 @@ fn record(list: &HostList, light: This, depth: Option<This>, held: f32) -> bool 
     let (Some(level), Some(host)) = (level(), host()) else {
         return false;
     };
+    let Some(_light_hold) = crate::resource::hold_resource(light) else {
+        return false;
+    };
+    let _depth_hold = depth.and_then(crate::resource::hold_resource);
     let Some(light) = crate::resource::host_resource(light) else {
         return false;
     };
@@ -489,7 +493,11 @@ fn record(list: &HostList, light: This, depth: Option<This>, held: f32) -> bool 
     }
     // The depth the resolve just read, in the state it read it in; of the
     // light's size, or the shading is left out.
-    let depth = depth.and_then(crate::resource::host_resource).filter(|t| {
+    let depth = _depth_hold
+        .as_ref()
+        .map(|h| h.ptr())
+        .and_then(crate::resource::host_resource)
+        .filter(|t| {
         // SAFETY: a live resource.
         let t = unsafe { t.GetDesc() };
         t.Format == DXGI_FORMAT_R32G8X24_TYPELESS && (t.Width, t.Height) == (d.Width, d.Height)

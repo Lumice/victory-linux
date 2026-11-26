@@ -297,9 +297,9 @@ pub(crate) fn target_format(format: u32) -> u32 {
 /// format ([`target_format`]): its texels are not laid out as the title's.
 #[cfg(windows)]
 pub(crate) fn stands_in(this: This) -> bool {
-    if this.is_null() {
+    let Some(_held) = hold_resource(this) else {
         return false;
-    }
+    };
     let own = pc_format(resource(this).desc.format);
     target_format(own) != own
         && host_resource(this)
@@ -319,7 +319,10 @@ pub(crate) static DEPTH_UNORDERED: [std::sync::atomic::AtomicU64; 4] =
 /// Whether the title asked for both depth and unordered access for `this`.
 #[cfg(windows)]
 pub(crate) fn depth_and_unordered(this: This) -> bool {
-    !this.is_null() && resource(this).desc.flags & 6 == 6
+    let Some(_held) = hold_resource(this) else {
+        return false;
+    };
+    resource(this).desc.flags & 6 == 6
 }
 
 /// The colour twin of a depth texture the title also writes as unordered
@@ -614,7 +617,9 @@ pub(crate) const SRGB: [(u32, u32); 3] = [(29, 28), (91, 87), (93, 88)];
 /// The format a view of a title texture must name when its host copy is
 /// typeless (see [`DEPTH_FORMATS`], [`SRGB`]): the title's own; `None` if
 /// the host copy is typed.
+#[cfg(windows)]
 pub(crate) fn view_format(this: This) -> Option<u32> {
+    let _held = hold_resource(this)?;
     // First: a view of no resource (a typed null view) has none.
     let host = host_resource(this)?;
     let own = pc_format(resource(this).desc.format);
@@ -1184,7 +1189,6 @@ static TEXTURES: std::sync::Mutex<std::collections::BTreeSet<usize>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
 
 #[cfg(windows)]
-#[cfg(windows)]
 static RESOURCES: std::sync::Mutex<std::collections::BTreeSet<usize>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
 
@@ -1193,6 +1197,7 @@ fn resources() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usiz
     RESOURCES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+#[cfg(windows)]
 fn textures() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize>> {
     TEXTURES.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -1396,6 +1401,21 @@ pub(crate) fn hold_resource(this: This) -> Option<Held> {
     (all.contains(&(this as usize)) && crate::object::add_ref_alive(this)).then(|| Held(this))
 }
 
+#[cfg(windows)]
+pub(crate) fn has_ahead_pending_flag(this: This) -> bool {
+    hold_resource(this).is_some_and(|h| {
+        resource(h.ptr())
+            .host
+            .ahead_pending
+            .load(std::sync::atomic::Ordering::Acquire)
+    })
+}
+
+#[cfg(windows)]
+pub(crate) fn is_live_texture(this: This) -> bool {
+    hold_resource(this).is_some_and(|h| resource(h.ptr()).desc.dimension != BUFFER)
+}
+
 /// Holds title texture `this` alive, for work on a thread the title knows
 /// nothing of. `None` if it is no texture, or is being released.
 #[cfg(windows)]
@@ -1496,7 +1516,10 @@ fn fills(desc: &ResourceDesc) -> bool {
 /// Whether the title fills texture `this` itself ([`fills`]).
 #[cfg(windows)]
 pub(crate) fn title_fills(this: This) -> bool {
-    !this.is_null() && fills(&resource(this).desc)
+    let Some(_held) = hold_resource(this) else {
+        return false;
+    };
+    fills(&resource(this).desc)
 }
 
 /// Whether `this` is a texture whose host copy is not made yet (and may
@@ -1532,6 +1555,9 @@ fn hosted(this: This, make: bool) -> Option<Made> {
 #[cfg(windows)]
 fn hosted_inner(this: This, make: bool, for_view: bool) -> Result<Made, bool> {
     use std::sync::atomic::Ordering::{Acquire, Relaxed};
+    let Some(_held) = hold_resource(this) else {
+        return Err(false);
+    };
     let r = resource(this);
     if r.desc.dimension == BUFFER {
         return Err(false);
@@ -1654,15 +1680,13 @@ fn hosted_inner(this: This, make: bool, for_view: bool) -> Result<Made, bool> {
 /// The host copy of title texture `this` if it is made, without making it
 /// (for diagnostics, which must not count as a use).
 #[cfg(all(windows, feature = "diagnostics"))]
-pub(crate) fn host_made<'a>(
+pub(crate) fn host_made(
     this: This,
-) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
     if this.is_null() {
         return None;
     }
-    let (host, _) = hosted(this, false)?;
-    // SAFETY: as in `host_resource`.
-    Some(unsafe { &*std::ptr::from_ref(&host.texture) })
+    hosted(this, false).map(|(host, _)| host.texture.clone())
 }
 
 /// Whether more host copies of textures the title fills may be made for
@@ -1797,9 +1821,7 @@ pub(crate) fn placed_known(address: u64, desc: &[u32; 14]) -> Option<This> {
 #[cfg(windows)]
 pub(crate) fn copy_state(this: This) -> Option<(u8, u64, u64)> {
     use std::sync::atomic::Ordering::Relaxed;
-    if this.is_null() {
-        return None;
-    }
+    let _held = hold_resource(this)?;
     let r = resource(this);
     if r.desc.dimension == BUFFER {
         return None;
@@ -2486,6 +2508,9 @@ impl OnDemand {
 
 /// A texture's console memory and description; `None` for buffers.
 pub(crate) fn texture_memory(this: This) -> Option<(*const u8, ResourceDesc)> {
+    #[cfg(windows)]
+    let _held = hold_resource(this)?;
+    #[cfg(not(windows))]
     if this.is_null() {
         return None;
     }
@@ -2495,6 +2520,9 @@ pub(crate) fn texture_memory(this: This) -> Option<(*const u8, ResourceDesc)> {
 
 /// A buffer's host memory and size; `None` for textures.
 pub(crate) fn buffer_bytes(this: This) -> Option<(*mut u8, u64)> {
+    #[cfg(windows)]
+    let _held = hold_resource(this)?;
+    #[cfg(not(windows))]
     if this.is_null() {
         return None;
     }

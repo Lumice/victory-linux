@@ -527,8 +527,9 @@ impl View {
     fn is_buffer(&self) -> bool {
         match self {
             View::Constant(..) | View::Placed(..) => true,
-            View::Shader(r, _) | View::Unordered(r, _, _) => {
-                crate::resource::buffer_bytes(*r as This).is_some()
+            View::Shader(r, d) | View::Unordered(r, _, d) => {
+                d.as_ref().is_some_and(|d| d[1] == 1)
+                    || crate::resource::buffer_bytes(*r as This).is_some()
             }
             View::Sampler(_) | View::ConsoleSampler(_) => false,
         }

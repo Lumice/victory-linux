@@ -2859,8 +2859,9 @@ struct Deferred {
     /// indirect arguments; 0 if none. It stays readable until the next
     /// clamp into it ([`HostList::indirect_state`]).
     indirect_readable: usize,
-    /// Title textures written on the GPU by commands recorded in this list.
-    gpu_texture_writes: Vec<usize>,
+    /// Title textures written on the GPU by commands recorded in this list:
+    /// `(held_destination, first_write_is_partial)`.
+    gpu_texture_writes: Vec<(crate::resource::Held, bool)>,
 }
 
 impl Deferred {
@@ -6406,21 +6407,64 @@ impl Host {
             SWEPT.store(now_ms(), Ordering::Relaxed);
         }
         let behind = late && flying();
-        let (ahead_lists, ahead_held, ahead_heaps) =
-            crate::heap_worker::publish_pending(pending_ahead);
+        let (mut ahead_lists, mut ahead_held, ahead_heaps, ahead_uploaded) =
+            crate::heap_worker::publish_pending_with_uploads(pending_ahead);
+        let worker_ahead_len = ahead_lists.len();
+        let mut init_for_run: Vec<Option<usize>> = Vec::with_capacity(runs.len());
+        for list in runs {
+            let gpu_writes = list.gpu_texture_writes();
+            let mut init_list: Option<HostList> = None;
+            for (held_tex, partial) in gpu_writes {
+                let tex = held_tex.ptr();
+                let addr = tex as usize;
+                if partial
+                    && !crate::texture::host_wrote(addr)
+                    && !ahead_uploaded.contains(&addr)
+                    && let Some(ht) = crate::resource::host_copy(tex)
+                    && crate::texture::title_written(&ht.texture)
+                {
+                    if init_list.is_none() {
+                        init_list = crate::list::fresh_list();
+                    }
+                    if let Some(il) = init_list.as_ref() {
+                        crate::texture::upload_for_partial_init(il, tex, &ht.texture);
+                    }
+                }
+                crate::texture::host_written(tex);
+                crate::texture::note_submitted_gpu_write(addr);
+                ahead_held.push(held_tex);
+            }
+            let init_idx = match init_list {
+                Some(il) if !il.untouched() => {
+                    il.close();
+                    let idx = ahead_lists.len();
+                    ahead_lists.push(il);
+                    Some(idx)
+                }
+                Some(il) => {
+                    crate::list::recycle(vec![crate::list::Detached::ours(il)], &[0]);
+                    None
+                }
+                None => None,
+            };
+            init_for_run.push(init_idx);
+        }
         let ahead_lease: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>> =
             (!ahead_held.is_empty() || !ahead_heaps.is_empty())
                 .then(|| std::sync::Arc::new((ahead_held, ahead_heaps)) as _);
-        let gpu_writes: Vec<usize> = runs
-            .iter()
-            .flat_map(|list| list.gpu_texture_writes())
-            .collect();
-        crate::texture::note_submitted_gpu_writes(&gpu_writes);
         let all_runs: Vec<&HostList>;
         let runs: &[&HostList] = if ahead_lists.is_empty() {
             runs
         } else {
-            all_runs = ahead_lists.iter().chain(runs.iter().copied()).collect();
+            let mut merged = Vec::with_capacity(ahead_lists.len() + runs.len());
+            merged.extend(ahead_lists[..worker_ahead_len].iter());
+            for (list, init_idx) in runs.iter().copied().zip(init_for_run) {
+                if let Some(idx) = init_idx {
+                    merged.push(&ahead_lists[idx]);
+                }
+                merged.push(list);
+            }
+            all_runs = merged;
             &all_runs
         };
         // The slots that waited for a texture's host copy, before the
@@ -7647,14 +7691,28 @@ impl HostList {
         }
     }
 
-    pub(crate) fn note_gpu_texture_write(&self, resource: usize) {
+    pub(crate) fn note_gpu_texture_write(&self, resource: crate::object::This, partial: bool) {
         let mut deferred = self.deferred();
-        if !deferred.gpu_texture_writes.contains(&resource) {
-            deferred.gpu_texture_writes.push(resource);
+        if deferred
+            .gpu_texture_writes
+            .iter()
+            .any(|(h, _)| h.ptr() == resource)
+        {
+            return;
+        }
+        if let Some(held) = crate::resource::hold(resource) {
+            deferred.gpu_texture_writes.push((held, partial));
         }
     }
 
-    pub(crate) fn gpu_texture_writes(&self) -> Vec<usize> {
+    pub(crate) fn has_gpu_texture_write(&self, resource: usize) -> bool {
+        self.deferred()
+            .gpu_texture_writes
+            .iter()
+            .any(|(h, _)| h.ptr() as usize == resource)
+    }
+
+    pub(crate) fn gpu_texture_writes(&self) -> Vec<(crate::resource::Held, bool)> {
         self.deferred().gpu_texture_writes.clone()
     }
 

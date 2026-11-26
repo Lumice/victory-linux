@@ -830,7 +830,7 @@ impl TextureQueue {
 pub(crate) fn is_texture_view(view: &View) -> bool {
     match view {
         View::Placed(false, resource, _) => resource[0] != 1,
-        View::Shader(r, _) => crate::resource::buffer_bytes(*r as crate::object::This).is_none(),
+        View::Shader(r, _) => crate::resource::is_live_texture(*r as crate::object::This),
         _ => false,
     }
 }
@@ -1808,6 +1808,12 @@ impl HostHeap {
         }
     }
 
+    /// Re-queues title slot `index` after a worker batch failed to upload its
+    /// texture so a future worker pass retries before publishing.
+    pub(crate) fn requeue_texture_slot(&self, index: u32, frame: u64) {
+        self.queue_texture(index, true, false, frame);
+    }
+
     /// The title slots that hold buffer views.
     pub(crate) fn buffer_slots(&self) -> Vec<u32> {
         let buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
@@ -1842,7 +1848,9 @@ impl HostHeap {
                 PLACED_TEXTURE_SLOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 true
             }
-            Some(View::Shader(r, _)) if crate::resource::buffer_bytes(*r as crate::object::This).is_none() => {
+            Some(View::Shader(r, _))
+                if crate::resource::is_live_texture(*r as crate::object::This) =>
+            {
                 OBJECT_TEXTURE_SLOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 true
             }

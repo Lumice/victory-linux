@@ -2621,7 +2621,7 @@ impl State {
             }
             let mut worker_guard = WorkerMadeGuard(ahead);
             let record = heap.handle(index).and_then(crate::descriptor::view_and_key);
-            let held = match &record {
+            let _held = match &record {
                 Some((View::Shader(object, _), _)) if ahead => {
                     let held = crate::resource::hold(*object as This);
                     if held.is_none() {
@@ -2691,7 +2691,7 @@ impl State {
                 }
             }
             if let Some((View::Shader(object, _), _)) = &record
-                && crate::resource::buffer_bytes(*object as This).is_none()
+                && crate::resource::is_live_texture(*object as This)
                 && !crate::resource::title_fills(*object as This)
             {
                 host.texture_slot_done(index, write, None);
@@ -2733,7 +2733,7 @@ impl State {
                     continue;
                 }
             };
-            let Some(_resource_hold) = crate::resource::hold(resource) else {
+            let Some(resource_hold) = crate::resource::hold(resource) else {
                 host.texture_slot_done(index, write, None);
                 continue;
             };
@@ -2751,10 +2751,13 @@ impl State {
                             return;
                         };
                         readable(list, sampled.kind, view);
+                        if crate::resource::has_ahead_pending_flag(resource) {
+                            crate::heap_worker::note_made_texture(resource);
+                        }
                         batch.take_worker_made();
                         worker_guard.0 = false;
                         if let (Some(handle), Some((_, key))) = (heap.handle(index), &record) {
-                            batch.publish(index, handle, *key, held.clone());
+                            batch.publish(index, handle, *key, Some(resource_hold.clone()));
                         }
                     }
                 }
@@ -4296,7 +4299,7 @@ fn readable_deferred(list: &HostList, kind: ResourceType, tex: This) {
     match kind {
         ResourceType::Srv => {
             if let Some(source) = crate::resource::alias_of(tex) {
-                let _ = crate::texture::alias(list, tex, source.ptr());
+                let _ = crate::texture::alias(list, tex, &source);
             }
             list.twin_use(tex, false, false);
             let (tested, _) = TESTED_DEPTH.get();
@@ -4351,7 +4354,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             // a texture the host writes: that texture's texels, copied on
             // the host (title memory does not have them).
             let aliased = crate::resource::alias_of(res)
-                .is_some_and(|source| crate::texture::alias(list, res, source.ptr()));
+                .is_some_and(|source| crate::texture::alias(list, res, &source));
             if !aliased
                 && let Some(t) = crate::resource::host_resource(res)
                 && crate::texture::title_written(t)

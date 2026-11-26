@@ -892,7 +892,6 @@ pub(crate) fn record_copy_resource(list: &crate::host::HostList, dst: This, src:
     // A destination made level by level gets its levels' memory
     // ahead of this list (`crate::tiles`).
     crate::texture::card_writes(list, dst, to, None);
-    crate::texture::host_written(dst);
     if same {
         SELF_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -905,7 +904,7 @@ pub(crate) fn record_copy_resource(list: &crate::host::HostList, dst: This, src:
         });
         return true;
     }
-    list.note_gpu_texture_write(dst as usize);
+    list.note_gpu_texture_write(dst, false);
     ensure_state(list, dst, COPY_DEST);
     ensure_state(list, src, COPY_SOURCE);
     #[cfg(feature = "diagnostics")]
@@ -1068,23 +1067,16 @@ pub(crate) fn record_copy_texture_region(
     // A depth texture shaders also write: what they wrote, first (the
     // source above too).
     list.twin_use(dst.resource, false, true);
-    if !same
-        && crate::texture::title_written(to)
-        && !crate::texture::host_wrote(dst.resource as usize)
-    {
-        crate::texture::upload_before_partial_gpu_write(list, dst.resource, to);
-    }
     // A destination made level by level gets the level's memory ahead
     // of this list (`crate::tiles`): the title's bake copies each level
     // of its result into a block-compressed texture of that kind, and
     // a copy into a level without memory is dropped.
     crate::texture::card_writes(list, dst.resource, to, Some(dst.footprint.offset as u32));
-    crate::texture::host_written(dst.resource);
     if same {
         SELF_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return;
     }
-    list.note_gpu_texture_write(dst.resource as usize);
+    list.note_gpu_texture_write(dst.resource, true);
     ensure_state(list, dst.resource, COPY_DEST);
     let mut to_location = dst;
     to_location.resource = to.as_raw().cast_const().cast();
@@ -1264,20 +1256,14 @@ extern "system" fn resolve(
         list.twin_use(src, false, false);
         // SAFETY: live textures.
         let (a, b) = unsafe { (to.GetDesc(), from.GetDesc()) };
-        if crate::texture::title_written(to)
-            && !crate::texture::host_wrote(dst as usize)
-            && (a.MipLevels > 1
-                || a.DepthOrArraySize > 1
-                || (a.Width, a.Height) != (b.Width, b.Height))
-        {
-            crate::texture::upload_before_partial_gpu_write(list, dst, to);
-        }
+        let partial = a.MipLevels > 1
+            || a.DepthOrArraySize > 1
+            || (a.Width, a.Height) != (b.Width, b.Height);
         // As for a copy (`crate::tiles`).
         crate::texture::card_writes(list, dst, to, Some(dst_sub));
         ensure_state(list, dst, RESOLVE_DEST);
         ensure_state(list, src, RESOLVE_SOURCE);
-        list.note_gpu_texture_write(dst as usize);
-        crate::texture::host_written(dst);
+        list.note_gpu_texture_write(dst, partial);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("resolve {src:?} to {dst:?} format {format}"));
         // SAFETY: an open list and live textures; the region is inside both.
