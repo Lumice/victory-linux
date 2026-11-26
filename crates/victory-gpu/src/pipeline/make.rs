@@ -23,6 +23,87 @@ use std::time::{Duration, Instant};
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
+/// Parses comma-separated 16-hex shader container hashes (`Shader::hash`) for
+/// `VICTORY_DENY_PIPELINES`.
+fn parse_deny_hashes(value: &str) -> Vec<String> {
+    let mut list: Vec<String> = value
+        .split(',')
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .filter_map(|h| {
+            if h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()) {
+                Some(h.to_ascii_lowercase())
+            } else {
+                tracing::warn!(
+                    hash = h,
+                    "VICTORY_DENY_PIPELINES expects 16-digit shader hashes"
+                );
+                None
+            }
+        })
+        .collect();
+    list.sort_unstable();
+    list.dedup();
+    list
+}
+
+fn match_denied<'a>(shaders: &'a [Arc<Shader>], list: &[String]) -> Option<&'a str> {
+    if list.is_empty() {
+        return None;
+    }
+    shaders
+        .iter()
+        .find(|s| list.binary_search(&s.hash).is_ok())
+        .map(|s| s.hash.as_str())
+}
+
+/// `VICTORY_DENY_PIPELINES=<16-hex shader hash>,...` (off unless set):
+/// release-build deny list matching any stage's 16-hex shader container hash
+/// (`Shader::hash`, as logged in `"first bind"` / `"shader translated"`).
+/// Matching pipelines are never queued, translated, or compiled; draws and
+/// dispatches needing them are dropped and counted in `DROPS` as
+/// `"denied shader <hash>"`.
+fn denied(shaders: &[Arc<Shader>]) -> Option<&str> {
+    static LIST: OnceLock<Vec<String>> = OnceLock::new();
+    let list = LIST.get_or_init(|| {
+        let value = std::env::var("VICTORY_DENY_PIPELINES").unwrap_or_default();
+        let list = parse_deny_hashes(&value);
+        if !list.is_empty() {
+            tracing::info!(
+                count = list.len(),
+                hashes = ?list,
+                "pipeline deny list active (VICTORY_DENY_PIPELINES)"
+            );
+        }
+        list
+    });
+    match_denied(shaders, list)
+}
+
+/// If `p` contains a shader in `VICTORY_DENY_PIPELINES`, resolves it to `None`
+/// once (logging once) without queueing or compiling it.
+fn deny_if_listed(p: &Pending) -> bool {
+    let Some(hash) = denied(&p.shaders) else {
+        return false;
+    };
+    let first = {
+        let _pub_guard = p.publish_lock.lock().unwrap_or_else(|e| e.into_inner());
+        p.made.set(None).is_ok()
+    };
+    if first {
+        tracing::warn!(
+            hash,
+            key = %p.key,
+            shaders = ?p.shaders,
+            "pipeline not built: its shader is in VICTORY_DENY_PIPELINES"
+        );
+        let (lock, done) = &DONE;
+        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        done.notify_all();
+    }
+    true
+}
+
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
@@ -125,7 +206,17 @@ impl Pending {
                 hook(attempt);
             }
             if self.made.get().is_none() {
-                let built = HostPipeline::new(&self.shaders, self.graphics.as_deref());
+                let built = if let Some(hash) = denied(&self.shaders) {
+                    tracing::warn!(
+                        hash,
+                        key = %self.key,
+                        shaders = ?self.shaders,
+                        "pipeline not built: its shader is in VICTORY_DENY_PIPELINES"
+                    );
+                    None
+                } else {
+                    HostPipeline::new(&self.shaders, self.graphics.as_deref())
+                };
                 #[cfg(test)]
                 if let Some(hook) = &self.before_publish_hook {
                     hook(expected_seq, built.is_some());
@@ -162,12 +253,16 @@ impl Pending {
 }
 
 /// Why a pipeline has no host pipeline (diagnostics): its shaders that do
-/// not translate, else "refused" or "being made"; `None` if it has one.
+/// not translate, else "denied shader <hash>", "refused" or "being made";
+/// `None` if it has one.
 pub(crate) fn missing(p: &Pending) -> Option<String> {
     match p.made.get() {
         Some(Some(_)) => None,
         None => Some("being made".into()),
         Some(None) => {
+            if let Some(hash) = denied(&p.shaders) {
+                return Some(format!("denied shader {hash}"));
+            }
             let failed: Vec<String> = p
                 .shaders
                 .iter()
@@ -526,6 +621,9 @@ fn recover_abandoned(p: &Arc<Pending>, now_us: u64) -> bool {
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    if deny_if_listed(p) {
+        return None;
+    }
     // A still-pending pipeline was requested by the title too. Prewarm it
     // on the next launch, even if this run never got to use it.
     if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
@@ -550,6 +648,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
 /// Makes `p` on this thread if it is not made yet (waiting for a worker
 /// that is making it); whether it has a host pipeline.
 pub(crate) fn now(p: &Arc<Pending>) -> bool {
+    if deny_if_listed(p) {
+        return false;
+    }
     p.make();
     p.made.get().is_some_and(|made| made.is_some())
 }
@@ -558,6 +659,9 @@ pub(crate) fn now(p: &Arc<Pending>) -> bool {
 /// run drew with it (during loading, so the world's first frames find it).
 pub(crate) fn early(p: &Arc<Pending>) {
     if !p.shaders.is_empty() && super::library::wanted_early(&p.key) {
+        if deny_if_listed(p) {
+            return;
+        }
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         start(p, EARLY);
     }
@@ -1186,6 +1290,30 @@ mod tests {
         while active.load(Ordering::Acquire) > 0 && started.elapsed() < Duration::from_secs(10) {
             std::thread::yield_now();
         }
+    }
+
+    #[test]
+    fn deny_hashes_accepts_full_16_hex_hashes_only() {
+        assert!(parse_deny_hashes(" , ").is_empty());
+        let parsed = parse_deny_hashes(
+            " FDD56D97A806BCCA, a1b20bc47e3c9597, e8c962358d862e3f, 559d9f0184e15fe3, \
+             fdd56d97a806bcca, short1234, d48e9d846f068fb47c251acb6478bd42, zzzzzzzzzzzzzzzz",
+        );
+        assert_eq!(
+            parsed,
+            [
+                "559d9f0184e15fe3",
+                "a1b20bc47e3c9597",
+                "e8c962358d862e3f",
+                "fdd56d97a806bcca",
+            ]
+        );
+
+        let container = b"deny-test-shader";
+        let sh = super::super::shader("compute", container);
+        assert_eq!(match_denied(&[sh.clone()], &parsed), None);
+        let list = parse_deny_hashes(&sh.hash.to_ascii_uppercase());
+        assert_eq!(match_denied(&[sh.clone()], &list), Some(sh.hash.as_str()));
     }
 
     #[test]
