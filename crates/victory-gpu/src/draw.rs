@@ -3048,9 +3048,16 @@ impl State {
                     Some((View::Placed(false, resource, _), _))
                         if crate::resource::placed_movie_plane(resource)
                 );
+            let current_print = |at, len| {
+                if is_movie_plane {
+                    crate::texture::fingerprint_plane(at, len)
+                } else {
+                    crate::texture::fingerprint(at, len)
+                }
+            };
             let mut again_in = if is_movie_plane { 1 } else { RECHECK_FRAMES[0] };
             if let Some((at, len, print, looks, uploaded)) = host.texture_slot_checked(index) {
-                if crate::texture::fingerprint(at, len) == print {
+                if current_print(at, len) == print {
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
                     if is_movie_plane {
                         host.texture_slot_recheck(index, write, frame + 1, (at, len), print, 0, uploaded);
@@ -3248,7 +3255,17 @@ impl State {
                 // next draw that reads the texture through a table stage,
                 // detile and upload all of it once more.
                 HEAP_TEXTURES_TABLED.fetch_add(1, Ordering::Relaxed);
-                host.texture_slot_done(index, write, again);
+                if is_movie_plane
+                    && again.is_none()
+                    && heap_recheck()
+                    && let Some((at, len)) = crate::texture::staged_memory(resource)
+                {
+                    let print = current_print(at, len);
+                    HEAP_TEXTURES_SOON.fetch_add(1, Ordering::Relaxed);
+                    host.texture_slot_recheck(index, write, frame + 1, (at, len), print, 0, frame);
+                } else {
+                    host.texture_slot_done(index, write, again);
+                }
                 continue;
             }
             // Uploaded: the list holds the staging buffer until it has run;
@@ -3276,7 +3293,7 @@ impl State {
             match memory {
                 // Whole and uploaded: looked at again (see above).
                 Some((at, len)) => {
-                    let print = crate::texture::fingerprint(at, len);
+                    let print = current_print(at, len);
                     if again_in != RECHECK_FRAMES[0] {
                         HEAP_TEXTURES_SOON.fetch_add(1, Ordering::Relaxed);
                     }
@@ -3329,6 +3346,9 @@ impl State {
     /// (`crate::indirect::gather`). The same test keeps such a draw out of
     /// a window ([`windows`]).
     fn may_store(&self) -> bool {
+        if crate::pipeline::is_skipped(self.pipeline as This) {
+            return false;
+        }
         crate::pipeline::host_pipeline(self.pipeline as This).is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores))
     }
 

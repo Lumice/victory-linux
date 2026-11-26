@@ -753,7 +753,10 @@ impl HostPipeline {
         } else {
             false
         };
-        let state = g.describe();
+        let mut state = g.describe();
+        if cull_none() {
+            state.push_str("+cull0");
+        }
         if let Some(ms) = mesh {
             let pair = stages.get(1).and_then(|(ps, _)| linked(ms, ps));
             let bytecode = |dxil: &[u8]| D3D12_SHADER_BYTECODE {
@@ -812,7 +815,7 @@ impl HostPipeline {
             }
         }
         // Diagnostic: draw both faces (`VICTORY_CULL_NONE=1`) to recover oppositely-wound head/hair meshes.
-        let rasterizer = if std::env::var_os("VICTORY_CULL_NONE").is_some_and(|v| v != "0") {
+        let rasterizer = if cull_none() {
             D3D12_RASTERIZER_DESC {
                 CullMode: D3D12_CULL_MODE_NONE,
                 ..g.rasterizer
@@ -1093,6 +1096,11 @@ fn linked(
 /// "already exists"). The translation makes triangle mesh shaders only
 /// (`mesh_prologue` refuses others), and the debug layer wants the two to
 /// agree (1323).
+fn cull_none() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CULL_NONE").is_some_and(|v| v != "0"))
+}
+
 fn mesh_pipeline(
     device: &ID3D12Device,
     root: &ID3D12RootSignature,
@@ -1117,6 +1125,14 @@ fn mesh_pipeline(
         samples: Sub<DXGI_SAMPLE_DESC>,
         topology: Sub<D3D12_PRIMITIVE_TOPOLOGY_TYPE>,
     }
+    let rasterizer = if cull_none() {
+        D3D12_RASTERIZER_DESC {
+            CullMode: D3D12_CULL_MODE_NONE,
+            ..g.rasterizer
+        }
+    } else {
+        g.rasterizer
+    };
     let build = |depth: Sub<_>| {
         let mut stream = Stream {
             root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
@@ -1124,7 +1140,7 @@ fn mesh_pipeline(
             ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
             blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, g.blend),
             mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, g.sample_mask),
-            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
+            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, rasterizer),
             depth,
             targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, g.targets),
             dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, g.depth_format),
@@ -1143,7 +1159,7 @@ fn mesh_pipeline(
             ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
             blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, g.blend),
             mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, g.sample_mask),
-            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
+            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, rasterizer),
             depth: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, g.depth1()),
             targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, g.targets),
             dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, g.depth_format),

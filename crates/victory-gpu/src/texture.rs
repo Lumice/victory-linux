@@ -1404,6 +1404,20 @@ pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
     u64::from_le_bytes(first) | 1
 }
 
+/// Full-content fingerprint (capped at 16 MiB) for placed linear movie planes
+/// so interior frame updates beyond the sparse 48 KiB sample windows are detected.
+pub(crate) fn fingerprint_plane(at: u64, len: u64) -> u64 {
+    let bytes = (len as usize).min(16 << 20);
+    let hash = with_read(bytes, |read| {
+        read.fill(0);
+        crate::host::copy_mapped(read.as_mut_ptr(), at as usize as *const u8, bytes, false);
+        blake3::hash(read)
+    });
+    let mut first = [0u8; 8];
+    first.copy_from_slice(&hash.as_bytes()[..8]);
+    u64::from_le_bytes(first) | 1
+}
+
 /// Whether a title texture has a staging buffer: a list recorded its
 /// upload, and the lists that sample it check it at submission.
 /// For the frame listing: whether a list has uploaded `resource`'s staging
@@ -1845,5 +1859,21 @@ mod title_memory_tests {
             assert!(dst2.iter().all(|&b| b == 0));
             assert_ne!(VirtualFree(unmapped.cast(), 0, MEM_RELEASE), 0);
         }
+    }
+
+    #[test]
+    fn fingerprint_plane_detects_interior_changes_missed_by_sparse_fingerprint() {
+        let mut buf = vec![0x11u8; 192 << 10];
+        let p = buf.as_ptr() as u64;
+        let len = buf.len() as u64;
+        let sparse0 = super::fingerprint(p, len);
+        let full0 = super::fingerprint_plane(p, len);
+        // Offset 80 KiB sits outside the 16 KiB start [0..16K], middle [96K..112K],
+        // and end [176K..192K] sample windows.
+        buf[80 << 10] ^= 0xFF;
+        let sparse1 = super::fingerprint(p, len);
+        let full1 = super::fingerprint_plane(p, len);
+        assert_eq!(sparse0, sparse1);
+        assert_ne!(full0, full1);
     }
 }
