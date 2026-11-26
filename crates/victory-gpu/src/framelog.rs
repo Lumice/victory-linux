@@ -100,6 +100,21 @@ pub enum T {
     WorkerSlow,
     RecordLooks,
     RecordSlow,
+    /// Remap coalescing counters (`queue::copy_page_mappings`, `xmem`):
+    /// uncoalesced `CopyPageMappingsBatchX` map/unmap ops requested vs
+    /// coalesced `map_alias` calls dispatched; 64 KiB pages requested to map
+    /// vs host `MapViewOfFile3` and `UnmapViewOfFile2` calls made; multi-page
+    /// runs mapped as one view vs page-by-page fallbacks; and placeholder
+    /// coalesce attempts that succeeded vs failed.
+    RemapBatchOps,
+    RemapBatchCalls,
+    RemapPages,
+    RemapHostMaps,
+    RemapHostUnmaps,
+    RemapRuns,
+    RemapRunFallbacks,
+    RemapCoalesceOk,
+    RemapCoalesceFail,
     Count,
 }
 
@@ -109,6 +124,11 @@ static TOTAL: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 /// Adds to a total.
 pub fn add(t: T, n: u64) {
     TOTAL[t as usize].fetch_add(n, Relaxed);
+}
+
+/// Reads a running total.
+pub fn get(t: T) -> u64 {
+    TOTAL[t as usize].load(Relaxed)
 }
 
 /// Takes from a total (a time that was summed over threads is corrected
@@ -412,7 +432,7 @@ fn text(f: &Frame) -> String {
          send-and-hash lists {:.1} ms in {:.0}, our compare lists {:.1} ms in {:.0}, all other lists {:.1} ms in {:.0} | \
          recording, all threads: {:.1} ms in {:.0} calls; all submit calls {:.1} ms | textures: refresh {:.1} ms ({:.1} waiting for memory to hold \
          still), {:.0} uploads, staging {:.0} made {:.0} reused | remapping: {:.0} calls {:.1} ms ({:.1} waiting for \
-         readers) | pipelines: {:.0} made, {:.0} loaded, {:.1} ms waited | disk: {:.0} reads {:.1} MB {:.1} worker ms | \
+         readers; batch {:.0}->{:.0}, pages {:.0}->{:.0} host maps, {:.0} unmaps, runs {:.0} ok {:.0} fb) | pipelines: {:.0} made, {:.0} loaded, {:.1} ms waited | disk: {:.0} reads {:.1} MB {:.1} worker ms | \
          faults: {:.0} page, {:.0} guard | process: {:.0} user {:.0} kernel ms | pacing, all threads {:.1} ms | {:.0} \
          draws | {:.0} MB free | found on a slow core: the render thread {:.0} of {:.0} looks, the submit thread {:.0} of {:.0}, recording threads {:.0} of {:.0}",
         f.us / 1e3,
@@ -454,6 +474,13 @@ fn text(f: &Frame) -> String {
         t(T::Remaps),
         ms(T::RemapUs),
         ms(T::RemapWaitUs),
+        t(T::RemapBatchOps),
+        t(T::RemapBatchCalls),
+        t(T::RemapPages),
+        t(T::RemapHostMaps),
+        t(T::RemapHostUnmaps),
+        t(T::RemapRuns),
+        t(T::RemapRunFallbacks),
         s(S_PIPELINES_MADE),
         s(S_PIPELINES_LOADED),
         ms(T::PipelineWaitUs),
@@ -644,10 +671,10 @@ mod tests {
 
     #[test]
     fn totals_and_a_threads_own_counts_add_up() {
-        let before = TOTAL[T::DiskReads as usize].load(Relaxed);
+        let before = get(T::DiskReads);
         add(T::DiskReads, 3);
         sub(T::DiskReads, 1);
-        assert_eq!(TOTAL[T::DiskReads as usize].load(Relaxed) - before, 2);
+        assert_eq!(get(T::DiskReads) - before, 2);
         here(H::PaceUs, 5);
         here(H::PaceUs, 6);
         assert_eq!(HERE.with(|c| c.get())[H::PaceUs as usize], 11);

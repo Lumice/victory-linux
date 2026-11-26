@@ -1531,6 +1531,180 @@ pub(crate) struct PageBatch {
 /// Bytes per mapped page.
 const PAGE: u64 = 64 << 10;
 
+/// A pending page-mapping operation being coalesced across adjacent ranges
+/// and batches in [`copy_page_mappings`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingPageOp {
+    /// Map consecutive pool bytes `[src, src + len)` at `[dst, dst + len)`.
+    Map { dst: u64, src: u64, len: u64 },
+    /// Unmap `[dst, dst + len)`.
+    Unmap { dst: u64, len: u64 },
+}
+
+impl PendingPageOp {
+    /// Tries to extend `self` with an adjacent mapping `[at, at + len)` from
+    /// `[source, source + len)`. Refuses if destination or source are not
+    /// contiguous, if `src == 0` (which means unmap in `PageMapper`), or if
+    /// the combined destination and source ranges would overlap.
+    fn try_merge_map(&mut self, at: u64, source: u64, len: u64) -> bool {
+        let PendingPageOp::Map { dst, src, len: plen } = *self else {
+            return false;
+        };
+        if src == 0 || source == 0 {
+            return false;
+        }
+        if dst.checked_add(plen) != Some(at) || src.checked_add(plen) != Some(source) {
+            return false;
+        }
+        let Some(new_len) = plen.checked_add(len) else {
+            return false;
+        };
+        let Some(new_dst_end) = dst.checked_add(new_len) else {
+            return false;
+        };
+        let Some(new_src_end) = src.checked_add(new_len) else {
+            return false;
+        };
+        // Only merge when the combined destination and source ranges do not
+        // overlap: otherwise executing the first range could change what the
+        // second range reads from `source`, or unmapping the combined
+        // destination could wipe pages the first range still needed to read.
+        if new_dst_end > src && new_src_end > dst {
+            return false;
+        }
+        *self = PendingPageOp::Map { dst, src, len: new_len };
+        true
+    }
+
+    /// Tries to extend `self` with an adjacent unmap `[at, at + len)`.
+    fn try_merge_unmap(&mut self, at: u64, len: u64) -> bool {
+        let PendingPageOp::Unmap { dst, len: plen } = *self else {
+            return false;
+        };
+        if dst.checked_add(plen) != Some(at) {
+            return false;
+        }
+        let Some(new_len) = plen.checked_add(len) else {
+            return false;
+        };
+        if dst.checked_add(new_len).is_none() {
+            return false;
+        }
+        *self = PendingPageOp::Unmap { dst, len: new_len };
+        true
+    }
+}
+
+/// Applies `CopyPageMappingsBatchX` batches, coalescing adjacent contiguous
+/// map ranges (`kind == 0`, and single-page `kind == 1` with `count == 1`,
+/// which is the pattern the title emits for streaming textures) and adjacent
+/// unmap ranges (`kind == 2`) across both consecutive `PageRange` entries and
+/// consecutive `PageBatch` entries into single `map` calls.
+///
+/// Returns `(all_ok, requested_ops, dispatched_calls)` where `requested_ops`
+/// is the number of `map` calls the uncoalesced loop would have issued.
+fn apply_page_batches(
+    batches: &[PageBatch],
+    pool: u64,
+    pool_pages: u32,
+    mut map: impl FnMut(u64, u64, u64) -> bool,
+) -> (bool, u64, u64) {
+    let mut ok = true;
+    let mut requested_ops = 0u64;
+    let mut dispatched_calls = 0u64;
+    let mut pending: Option<PendingPageOp> = None;
+
+    let flush = |pending: &mut Option<PendingPageOp>,
+                 ok: &mut bool,
+                 dispatched: &mut u64,
+                 map: &mut dyn FnMut(u64, u64, u64) -> bool| {
+        if let Some(op) = pending.take() {
+            *dispatched += 1;
+            *ok &= match op {
+                PendingPageOp::Map { dst, src, len } => map(dst, src, len),
+                PendingPageOp::Unmap { dst, len } => map(dst, 0, len),
+            };
+        }
+    };
+
+    for b in batches {
+        if b.ranges.is_null() || b.count == 0 {
+            continue;
+        }
+        // SAFETY: each batch holds `count` ranges.
+        let ranges = unsafe { std::slice::from_raw_parts(b.ranges, b.count as usize) };
+        let mut at = b.destination;
+        for r in ranges {
+            let len = u64::from(r.count) * PAGE;
+            let inside = |pages: u32| r.start.checked_add(pages).is_some_and(|e| e <= pool_pages);
+            let source = pool.checked_add(u64::from(r.start) * PAGE);
+            match r.kind {
+                0 if inside(r.count) => {
+                    if r.count > 0 {
+                        if let Some(src) = source.filter(|s| s.checked_add(len).is_some() && at.checked_add(len).is_some()) {
+                            requested_ops += 1;
+                            if !pending.as_mut().is_some_and(|p| p.try_merge_map(at, src, len)) {
+                                flush(&mut pending, &mut ok, &mut dispatched_calls, &mut map);
+                                pending = Some(PendingPageOp::Map { dst: at, src, len });
+                            }
+                        } else {
+                            flush(&mut pending, &mut ok, &mut dispatched_calls, &mut map);
+                            ok = false;
+                        }
+                    }
+                }
+                1 if inside(1) => {
+                    if r.count == 1 {
+                        if let Some(src) = source.filter(|s| s.checked_add(PAGE).is_some() && at.checked_add(PAGE).is_some()) {
+                            requested_ops += 1;
+                            if !pending.as_mut().is_some_and(|p| p.try_merge_map(at, src, PAGE)) {
+                                flush(&mut pending, &mut ok, &mut dispatched_calls, &mut map);
+                                pending = Some(PendingPageOp::Map { dst: at, src, len: PAGE });
+                            }
+                        } else {
+                            flush(&mut pending, &mut ok, &mut dispatched_calls, &mut map);
+                            ok = false;
+                        }
+                    } else if r.count > 1 {
+                        flush(&mut pending, &mut ok, &mut dispatched_calls, &mut map);
+                        if let Some(src) = source.filter(|s| s.checked_add(PAGE).is_some() && at.checked_add(len).is_some()) {
+                            requested_ops += u64::from(r.count);
+                            ok &= (0..u64::from(r.count)).all(|k| {
+                                dispatched_calls += 1;
+                                map(at + k * PAGE, src, PAGE)
+                            });
+                        } else {
+                            ok = false;
+                        }
+                    }
+                }
+                2 => {
+                    if r.count > 0 {
+                        if at.checked_add(len).is_some() {
+                            requested_ops += 1;
+                            if !pending.as_mut().is_some_and(|p| p.try_merge_unmap(at, len)) {
+                                flush(&mut pending, &mut ok, &mut dispatched_calls, &mut map);
+                                pending = Some(PendingPageOp::Unmap { dst: at, len });
+                            }
+                        } else {
+                            flush(&mut pending, &mut ok, &mut dispatched_calls, &mut map);
+                            ok = false;
+                        }
+                    }
+                }
+                3 => {}
+                _ => {
+                    flush(&mut pending, &mut ok, &mut dispatched_calls, &mut map);
+                    ok = false;
+                }
+            }
+            at = at.wrapping_add(len);
+        }
+    }
+    flush(&mut pending, &mut ok, &mut dispatched_calls, &mut map);
+    (ok, requested_ops, dispatched_calls)
+}
+
 /// `CopyPageMappingsBatchX(count, batches, pool, pool pages, flags)`: maps
 /// pages of a pool (memory the title mapped physical pages into) at the
 /// batches' addresses. The title streams textures into pool pages
@@ -1551,32 +1725,20 @@ extern "system" fn copy_page_mappings(
     if batches.is_null() && count > 0 {
         return E_INVALIDARG;
     }
-    let batches = (count > 0).then(|| {
+    let batches = if count > 0 {
         // SAFETY: the title passes `count` batches.
         unsafe { std::slice::from_raw_parts(batches, count as usize) }
-    });
-    let mut ok = true;
-    for b in batches.into_iter().flatten() {
-        if b.ranges.is_null() {
-            continue;
-        }
-        // SAFETY: each batch holds `count` ranges.
-        let ranges = unsafe { std::slice::from_raw_parts(b.ranges, b.count as usize) };
-        let mut at = b.destination;
-        for r in ranges {
-            let len = u64::from(r.count) * PAGE;
-            let inside = |pages: u32| r.start.checked_add(pages).is_some_and(|e| e <= pool_pages);
-            let source = pool + u64::from(r.start) * PAGE;
-            ok &= match r.kind {
-                0 if inside(r.count) => map(at, source, len),
-                1 if inside(1) => (0..u64::from(r.count)).all(|k| map(at + k * PAGE, source, PAGE)),
-                2 => map(at, 0, len),
-                3 => true,
-                _ => false,
-            };
-            at += len;
-        }
+    } else {
+        &[]
+    };
+    let (ok, requested, dispatched) = apply_page_batches(batches, pool, pool_pages, map);
+    #[cfg(windows)]
+    if requested > 0 || dispatched > 0 {
+        crate::framelog::add(crate::framelog::T::RemapBatchOps, requested);
+        crate::framelog::add(crate::framelog::T::RemapBatchCalls, dispatched);
     }
+    #[cfg(not(windows))]
+    let _ = (requested, dispatched);
     if !ok {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| tracing::warn!(pool = format_args!("{pool:#x}"), "a page mapping failed"));
@@ -1734,5 +1896,186 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(2));
         Written::GpuTimestamp.write(at[1..].as_mut_ptr().cast(), 8);
         assert!(at[1] > first);
+    }
+
+    #[test]
+    fn copy_page_mappings_coalesces_adjacent_kind0_and_single_kind1_ranges() {
+        const POOL: u64 = 0x2_0000_0000;
+        const DST: u64 = 0x4_0000_0000;
+        // Title pattern: consecutive single-page kind-1 ranges mixed with kind-0.
+        let ranges = [
+            PageRange { kind: 1, start: 10, count: 1 },
+            PageRange { kind: 1, start: 11, count: 1 },
+            PageRange { kind: 0, start: 12, count: 3 },
+            PageRange { kind: 1, start: 15, count: 1 },
+        ];
+        let batches = [PageBatch {
+            destination: DST,
+            count: ranges.len() as u32,
+            ranges: ranges.as_ptr(),
+        }];
+        let mut calls = Vec::new();
+        let (ok, requested, dispatched) =
+            apply_page_batches(&batches, POOL, 64, |dst, src, len| {
+                calls.push((dst, src, len));
+                true
+            });
+        assert!(ok);
+        assert_eq!(requested, 4);
+        assert_eq!(dispatched, 1);
+        assert_eq!(calls, vec![(DST, POOL + 10 * PAGE, 6 * PAGE)]);
+    }
+
+    #[test]
+    fn copy_page_mappings_coalesces_adjacent_unmaps_and_batches() {
+        const POOL: u64 = 0x2_0000_0000;
+        const DST: u64 = 0x4_0000_0000;
+        let b0_ranges = [PageRange { kind: 1, start: 4, count: 1 }];
+        let b1_ranges = [
+            PageRange { kind: 1, start: 5, count: 1 },
+            PageRange { kind: 2, start: 0, count: 2 },
+        ];
+        let b2_ranges = [PageRange { kind: 2, start: 0, count: 3 }];
+        let batches = [
+            PageBatch { destination: DST, count: 1, ranges: b0_ranges.as_ptr() },
+            PageBatch { destination: DST + PAGE, count: 2, ranges: b1_ranges.as_ptr() },
+            PageBatch { destination: DST + 4 * PAGE, count: 1, ranges: b2_ranges.as_ptr() },
+        ];
+        let mut calls = Vec::new();
+        let (ok, requested, dispatched) =
+            apply_page_batches(&batches, POOL, 64, |dst, src, len| {
+                calls.push((dst, src, len));
+                true
+            });
+        assert!(ok);
+        assert_eq!(requested, 4);
+        assert_eq!(dispatched, 2);
+        assert_eq!(
+            calls,
+            vec![
+                (DST, POOL + 4 * PAGE, 2 * PAGE),
+                (DST + 2 * PAGE, 0, 5 * PAGE),
+            ]
+        );
+    }
+
+    #[test]
+    fn copy_page_mappings_splits_on_gaps_noncontiguous_source_broadcast_and_overlap() {
+        const POOL: u64 = 0x2_0000_0000;
+        const DST: u64 = 0x4_0000_0000;
+        let ranges = [
+            // Run 1: two contiguous pages [0, 1]
+            PageRange { kind: 1, start: 0, count: 1 },
+            PageRange { kind: 1, start: 1, count: 1 },
+            // Non-contiguous source (jumps to 5): splits
+            PageRange { kind: 1, start: 5, count: 1 },
+            // Kind 3 skip (1 page gap in dst): splits
+            PageRange { kind: 3, start: 0, count: 1 },
+            // Even though source 6 follows 5, dst skipped a page: splits
+            PageRange { kind: 1, start: 6, count: 1 },
+            // Kind 1 broadcast (count == 2): flushes pending, maps page by page
+            PageRange { kind: 1, start: 7, count: 2 },
+        ];
+        let batches = [PageBatch {
+            destination: DST,
+            count: ranges.len() as u32,
+            ranges: ranges.as_ptr(),
+        }];
+        let mut calls = Vec::new();
+        let (ok, requested, dispatched) =
+            apply_page_batches(&batches, POOL, 64, |dst, src, len| {
+                calls.push((dst, src, len));
+                true
+            });
+        assert!(ok);
+        assert_eq!(requested, 6);
+        assert_eq!(dispatched, 5);
+        assert_eq!(
+            calls,
+            vec![
+                (DST, POOL, 2 * PAGE),
+                (DST + 2 * PAGE, POOL + 5 * PAGE, PAGE),
+                (DST + 4 * PAGE, POOL + 6 * PAGE, PAGE),
+                (DST + 5 * PAGE, POOL + 7 * PAGE, PAGE),
+                (DST + 6 * PAGE, POOL + 7 * PAGE, PAGE),
+            ]
+        );
+
+        // Overlap on merge (both directions): dst adjacent to src must NOT merge
+        // if the combined destination would overlap the combined source.
+        let overlap_fwd = [
+            PageRange { kind: 1, start: 1, count: 1 }, // dst=POOL+0, src=POOL+1
+            PageRange { kind: 1, start: 2, count: 1 }, // dst=POOL+1, src=POOL+2
+        ];
+        let batch_fwd = [PageBatch {
+            destination: POOL,
+            count: 2,
+            ranges: overlap_fwd.as_ptr(),
+        }];
+        let mut calls_fwd = Vec::new();
+        let (ok_fwd, _, disp_fwd) = apply_page_batches(&batch_fwd, POOL, 64, |d, s, l| {
+            calls_fwd.push((d, s, l));
+            true
+        });
+        assert!(ok_fwd);
+        assert_eq!(disp_fwd, 2);
+        assert_eq!(
+            calls_fwd,
+            vec![(POOL, POOL + PAGE, PAGE), (POOL + PAGE, POOL + 2 * PAGE, PAGE)]
+        );
+
+        let overlap_rev = [
+            PageRange { kind: 1, start: 0, count: 1 }, // dst=POOL+1, src=POOL+0
+            PageRange { kind: 1, start: 1, count: 1 }, // dst=POOL+2, src=POOL+1
+        ];
+        let batch_rev = [PageBatch {
+            destination: POOL + PAGE,
+            count: 2,
+            ranges: overlap_rev.as_ptr(),
+        }];
+        let mut calls_rev = Vec::new();
+        let (ok_rev, _, disp_rev) = apply_page_batches(&batch_rev, POOL, 64, |d, s, l| {
+            calls_rev.push((d, s, l));
+            true
+        });
+        assert!(ok_rev);
+        assert_eq!(disp_rev, 2);
+        assert_eq!(
+            calls_rev,
+            vec![(POOL + PAGE, POOL, PAGE), (POOL + 2 * PAGE, POOL + PAGE, PAGE)]
+        );
+    }
+
+    #[test]
+    fn copy_page_mappings_validates_bounds_and_zero_count_ranges() {
+        const POOL: u64 = 0x2_0000_0000;
+        const DST: u64 = 0x4_0000_0000;
+        let ranges = [
+            PageRange { kind: 0, start: 0, count: 2 },  // valid
+            PageRange { kind: 0, start: 2, count: 0 },  // valid zero-length no-op
+            PageRange { kind: 0, start: 99, count: 1 }, // out of bounds -> ok = false
+            PageRange { kind: 9, start: 0, count: 1 },  // unknown kind -> ok = false
+            PageRange { kind: 1, start: 3, count: 1 },  // valid after errors
+        ];
+        let batches = [
+            PageBatch { destination: DST, count: 1, ranges: std::ptr::null() },
+            PageBatch { destination: DST, count: ranges.len() as u32, ranges: ranges.as_ptr() },
+        ];
+        let mut calls = Vec::new();
+        let (ok, requested, dispatched) =
+            apply_page_batches(&batches, POOL, 8, |dst, src, len| {
+                calls.push((dst, src, len));
+                true
+            });
+        assert!(!ok);
+        assert_eq!(requested, 2);
+        assert_eq!(dispatched, 2);
+        assert_eq!(
+            calls,
+            vec![
+                (DST, POOL, 2 * PAGE),
+                (DST + 4 * PAGE, POOL + 3 * PAGE, PAGE),
+            ]
+        );
     }
 }
