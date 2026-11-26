@@ -17,7 +17,6 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
@@ -880,25 +879,16 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
             return Err(fail(E_INVALIDARG, "source larger than destination"));
         }
         let size = request.source_size as usize;
-        // A file read into a title address is the kernel's write, and the
-        // kernel does not fault into the GPU side's guard: a block guarded
-        // again between `kernel_will_write` and the read (the guard over all
-        // the views of a page protects other views from other threads) made
-        // the read fail with ERROR_INVALID_USER_BUFFER, and the title stops
-        // at the failed request (runs amd-C and amd-C2, seconds after the
-        // world's first frame). It is read beside and copied in: our copy
-        // faults into the guard like the title's own writes.
-        let bounce = options & (PAGE_DESTINATION | MEMORY_SOURCE) == 0;
-        return into_destination(request, size, |out| {
-            if !bounce {
-                return read_into(request, out).map(|()| size);
-            }
-            let mut data = vec![0; size];
-            read_into(request, &mut data)?;
-            out.copy_from_slice(&data);
-            Ok(size)
-        })
-        .map_err(|hr| fail(hr, "copying"));
+        // For plain virtual-address destinations (`PAGE_DESTINATION == 0`),
+        // `into_destination` always fills a host scratch buffer first and
+        // copies into title memory from user mode under
+        // `title_memory_reading()`: the kernel never writes directly into a
+        // guarded block (which failed with `ERROR_INVALID_USER_BUFFER` in runs
+        // amd-C and amd-C2) and `xmem` cannot transiently unmap a coalesced
+        // neighbour view during the copy. Physical-page destinations write
+        // through our own mapping.
+        return into_destination(request, size, |out| read_into(request, out).map(|()| size))
+            .map_err(|hr| fail(hr, "copying"));
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
     let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
@@ -907,7 +897,7 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         let mut packed = vec![0; request.intermediate_size as usize];
         let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
         packed.truncate(n);
-        Cow::Owned(packed)
+        packed
     } else {
         source
     };
@@ -1013,18 +1003,12 @@ fn load_bcpack_tables() -> Result<Tables, String> {
     Tables::parse(&bytes).map_err(|e| e.to_string())
 }
 
-/// A compressed request's source: borrowed from memory, or read from the
-/// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
-    let size = request.source_size as usize;
-    if request.options & MEMORY_SOURCE != 0 {
-        // SAFETY: the title's source holds `size` bytes until completion.
-        let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
-        return Ok(Cow::Borrowed(bytes));
-    }
-    let mut bytes = vec![0; size];
+/// A compressed request's source: copied out of title memory under
+/// `title_memory_reading()`, or read from the file.
+fn read_source(request: &Request) -> Result<Vec<u8>, HRESULT> {
+    let mut bytes = vec![0; request.source_size as usize];
     read_into(request, &mut bytes)?;
-    Ok(Cow::Owned(bytes))
+    Ok(bytes)
 }
 
 /// Nanoseconds workers spent reading files, for the debug summary.
@@ -1033,8 +1017,14 @@ static READING: AtomicU64 = AtomicU64::new(0);
 /// Fills `out` (the source size) from the request's file or memory.
 fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     if request.options & MEMORY_SOURCE != 0 {
-        // SAFETY: the title's source holds `out.len()` bytes until completion.
-        out.copy_from_slice(unsafe { std::slice::from_raw_parts(request.source.cast(), out.len()) });
+        if !out.is_empty() {
+            // Hold `title_memory_reading()` only around the copy out of title
+            // memory so a concurrent `xmem` remap cannot transiently unmap a
+            // surviving neighbour page in a coalesced view underneath us.
+            let _reading = victory_gpu::title_memory_reading();
+            // SAFETY: the title's source holds `out.len()` bytes until completion.
+            out.copy_from_slice(unsafe { std::slice::from_raw_parts(request.source.cast(), out.len()) });
+        }
         return Ok(());
     }
     // SAFETY: a file object we created; the title keeps it open.
@@ -1058,45 +1048,58 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
 }
 
 /// Runs `fill` on the destination's first `len` bytes; `fill` returns how
-/// many it produced. GPU-visible destinations are host memory like the
-/// rest (GPU address = CPU address), so an address is written in place;
-/// physical pages are too when they are consecutive pages of one
-/// allocation, and otherwise go through a buffer.
+/// many it produced. Plain virtual-address destinations (`PAGE_DESTINATION == 0`)
+/// decode/read into a host scratch buffer first so `title_memory_reading()` is
+/// never held across file I/O, CPU decompression, or `kernel_will_write`, and
+/// is taken only around the final copy into title memory. Physical pages are
+/// written in place when they are consecutive pages of one allocation, and
+/// otherwise go through a buffer.
 fn into_destination(
     request: &Request,
     len: usize,
     fill: impl FnOnce(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
     if request.options & PAGE_DESTINATION == 0 {
-        // Opens the guarded blocks and tells the GPU side a placed texture
-        // there changes. `fill` writes from user mode (a file read is read
-        // beside first, see `execute`), so a block guarded again meanwhile
-        // faults into the guard instead of failing the write.
-        victory_gpu::kernel_will_write(request.destination as usize, len);
-        // SAFETY: the title's destination holds `destination_size` bytes, at
-        // least `len`, and nothing else writes it until completion.
-        let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
-        let filled = fill(out).map(drop);
-        // Said again now that the bytes are there (upstream's c75fdba holds
-        // the blocks open over the read and marks them once more at its
-        // end): a copy or a texture pass that took the memory while the
-        // read was under way took what was there before. Counted; acted on
-        // only with `VICTORY_PAGE_WRITES=all`.
-        victory_gpu::title_memory_written(request.destination as usize, len, false);
-        return filled;
+        let mut data = vec![0u8; len];
+        let n = fill(&mut data)?;
+        if n > 0 {
+            let dst = request.destination as usize;
+            // Open guarded blocks and notify placed textures BEFORE taking
+            // `title_memory_reading()` so lock order stays `MAPPING -> GUARDS`
+            // and `MAPPING` is held only across the copy itself.
+            victory_gpu::kernel_will_write(dst, n);
+            {
+                let _reading = victory_gpu::title_memory_reading();
+                // SAFETY: the title's destination holds `destination_size` bytes,
+                // at least `len` (>= `n`), and nothing else writes it until
+                // completion; `_reading` prevents `xmem::unmap` from transiently
+                // returning a coalesced neighbour view to `MEM_RESERVE` mid-copy.
+                let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), n) };
+                out.copy_from_slice(&data[..n]);
+            }
+            // Said again now that the bytes are there (upstream's c75fdba holds
+            // the blocks open over the read and marks them once more at its
+            // end): a copy or a texture pass that took the memory while the
+            // read was under way took what was there before. Counted; acted on
+            // only with `VICTORY_PAGE_WRITES=all`.
+            victory_gpu::title_memory_written(dst, n, false);
+        }
+        return Ok(());
     }
     let offset = (request.page_offset & 0xffff) as usize;
-    // SAFETY: the title passes a page number per 64 KiB of destination,
-    // which holds at least `len` bytes from `offset`.
-    let pages = unsafe {
-        std::slice::from_raw_parts(
-            request.destination.cast::<usize>(),
-            (offset + len).div_ceil(PAGE),
-        )
+    let page_count = (offset + len).div_ceil(PAGE);
+    let pages = if page_count > 0 {
+        let _reading = victory_gpu::title_memory_reading();
+        // SAFETY: the title passes a page number per 64 KiB of destination,
+        // which holds at least `len` bytes from `offset`.
+        unsafe { std::slice::from_raw_parts(request.destination.cast::<usize>(), page_count) }
+            .to_vec()
+    } else {
+        Vec::new()
     };
     // Consecutive pages of one allocation (the usual case): written in
     // place through one view.
-    if let Some(mut window) = super::xmem::page_window(pages, offset, len) {
+    if let Some(mut window) = super::xmem::page_window(&pages, offset, len) {
         let filled = fill(window.bytes()).map(drop);
         drop(window);
         // The title maps pages where the card reads them and has them
@@ -1104,7 +1107,7 @@ fn into_destination(
         // learn of the bytes only from this (upstream c75fdba, fork PR
         // #571). After a decode that failed part way too: what it wrote
         // is there.
-        super::xmem::pages_written(pages, offset, len);
+        super::xmem::pages_written(&pages, offset, len);
         return filled;
     }
     let mut data = vec![0; len];
@@ -1122,12 +1125,12 @@ fn into_destination(
     // Since the start: writes that succeeded on a later try, and writes
     // given up.
     static RETRIED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
-    let mut written = super::xmem::write_physical(pages, offset, &data[..n]);
+    let mut written = super::xmem::write_physical(&pages, offset, &data[..n]);
     let mut tries = 0u32;
     while !written && tries < retries {
         std::thread::sleep(std::time::Duration::from_millis((2u64 << tries.min(6)).min(128)));
         tries += 1;
-        written = super::xmem::write_physical(pages, offset, &data[..n]);
+        written = super::xmem::write_physical(&pages, offset, &data[..n]);
     }
     if written {
         if tries > 0 {
@@ -1142,12 +1145,12 @@ fn into_destination(
             );
         }
         // As above, after the write that succeeded.
-        super::xmem::pages_written(pages, offset, n);
+        super::xmem::pages_written(&pages, offset, n);
         Ok(())
     } else {
         let given_up = RETRIED[1].fetch_add(1, Ordering::Relaxed) + 1;
         tracing::warn!(
-            known = super::xmem::pages_known(pages, offset, len),
+            known = super::xmem::pages_known(&pages, offset, len),
             tries,
             given_up,
             on_a_retry = RETRIED[0].load(Ordering::Relaxed),
@@ -1793,5 +1796,109 @@ mod tests {
         assert_eq!(inflate(&bad_body, &mut out), Err(INVALID_DATA));
         assert_eq!(inflate(&packed, &mut out), Ok(plain.len()));
         assert_eq!(out, plain);
+    }
+
+    /// Plain virtual-address destinations decode/read into a host scratch
+    /// buffer without holding `title_memory_reading()` across `fill`, so an
+    /// `xmem` remapping can acquire `title_memory_remapping()` during `fill`.
+    #[test]
+    fn plain_destination_does_not_hold_mapping_lock_during_fill() {
+        let mut dst = vec![0u8; 64];
+        let req = request(0, dst.as_mut_ptr().cast(), dst.len(), std::ptr::null(), 0, 0);
+        let filled = into_destination(&req, dst.len(), |scratch| {
+            // Would deadlock if `into_destination` held `title_memory_reading()`
+            // across `fill`.
+            let _remapping = victory_gpu::title_memory_remapping();
+            for (i, b) in scratch.iter_mut().enumerate() {
+                *b = (i as u8).wrapping_mul(3).wrapping_add(1);
+            }
+            Ok(48)
+        });
+        assert_eq!(filled, Ok(()));
+        for i in 0..48 {
+            assert_eq!(dst[i], (i as u8).wrapping_mul(3).wrapping_add(1));
+        }
+        assert!(dst[48..].iter().all(|&b| b == 0), "short fill only copies produced bytes");
+    }
+
+    /// Plain VA destinations and `MEMORY_SOURCE` reads inside a coalesced
+    /// multi-page `xmem` view never fault while another thread repeatedly
+    /// remaps a neighbour page in the same view (reproducing the combo1 crash).
+    #[test]
+    fn plain_va_and_memory_source_survive_concurrent_coalesced_remap() {
+        use crate::modules::xmem;
+        let mut pages = [0usize; 4];
+        let mut n = 4;
+        assert_eq!(
+            xmem::XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()),
+            1
+        );
+        let base = xmem::XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            4 * PAGE,
+            0x2000 | 0x2040_0000, // MEM_RESERVE | PAGES_64K
+            0,
+            0x04, // PAGE_READWRITE
+        );
+        assert!(!base.is_null());
+        assert_eq!(xmem::XMemMapPhysicalPages(base, 4, pages.as_ptr()), base);
+
+        let plain = pattern(PAGE);
+        let packed = compress_zlib(&plain);
+        assert!(packed.len() <= PAGE);
+        let src_ptr = base.cast::<u8>();
+        let dst_ptr = base.wrapping_byte_add(3 * PAGE).cast::<u8>();
+        // SAFETY: page 0 is mapped read-write.
+        unsafe {
+            std::ptr::copy_nonoverlapping(packed.as_ptr(), src_ptr, packed.len());
+        }
+
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let base_addr = base as usize;
+        let pages_copy = pages;
+        let remapper = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let mut remaps = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    // Remapping page 1 inside the 4-page coalesced view tears
+                    // down the view and re-maps surviving neighbours (pages 0
+                    // and 2..3), exercising the exact gap from combo1.
+                    let p1 = (base_addr + PAGE) as *mut c_void;
+                    assert_eq!(xmem::XMemMapPhysicalPages(p1, 1, std::ptr::null()), p1);
+                    assert_eq!(
+                        xmem::XMemMapPhysicalPages(base_addr as *mut c_void, 4, pages_copy.as_ptr()),
+                        base_addr as *mut c_void
+                    );
+                    remaps += 1;
+                }
+                remaps
+            })
+        };
+
+        let (queue, array) = (new_queue(1), status_array(1));
+        for _ in 0..64 {
+            let r = request(
+                ZLIB | MEMORY_SOURCE,
+                dst_ptr.cast(),
+                plain.len(),
+                src_ptr.cast(),
+                0,
+                packed.len(),
+            );
+            enqueue(queue, &r);
+            enqueue_status(queue, array, 0);
+            void(queue, 0x30);
+            assert_eq!(wait(array, 0), S_OK);
+            let _reading = victory_gpu::title_memory_reading();
+            // SAFETY: page 3 stays mapped while `_reading` is held.
+            let got = unsafe { std::slice::from_raw_parts(dst_ptr, plain.len()) };
+            assert_eq!(got, plain.as_slice());
+        }
+        stop.store(true, Ordering::Relaxed);
+        assert!(remapper.join().expect("remapper finished") > 0);
+        void(queue, 0x40);
+        assert_eq!(xmem::XMemMapPhysicalPages(base, 4, std::ptr::null()), base);
+        assert_eq!(xmem::XMemFreePhysicalPages(4, pages.as_ptr()), 1);
     }
 }
