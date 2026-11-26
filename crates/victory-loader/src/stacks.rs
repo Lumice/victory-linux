@@ -61,7 +61,7 @@ struct Aligned(CONTEXT);
 /// Formats every other thread's stack for stderr or `crashes.log`. Each thread
 /// is suspended only while its context is read and unwound into a buffer
 /// allocated beforehand (it may hold the heap lock).
-pub(crate) fn format_stacks(max_threads: usize) -> String {
+pub fn format_stacks(max_threads: usize) -> String {
     // SAFETY: plain queries and a snapshot of this process's threads.
     let (me, process, snapshot) = unsafe {
         (

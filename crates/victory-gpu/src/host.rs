@@ -6077,10 +6077,18 @@ impl Host {
     /// the air, at the next point where what they do can be observed
     /// ([`late`] lists those points); their host lists are reset and kept
     /// for reuse then, as a queue does for the lists it ran.
-    pub(crate) fn execute_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>) {
+    pub(crate) fn execute_late(&self, mut lists: Vec<crate::list::Detached>, mut order: Vec<usize>) {
         if order.is_empty() {
             crate::list::recycle(lists, &order);
             return;
+        }
+        // Textures uploaded ahead (`crate::heap_worker`): their lists run
+        // before the title's.
+        let ahead = crate::heap_worker::take_ready();
+        if !ahead.is_empty() {
+            let first = lists.len();
+            order.splice(0..0, first..first + ahead.len());
+            lists.extend(ahead.into_iter().map(crate::list::Detached::ours));
         }
         late_threads();
         let sent = {
@@ -8006,6 +8014,21 @@ impl HostList {
         self.deferred().copies.push(Step::Texture(staging));
     }
 
+    /// Detiles the textures the list uploads now, ahead of its submission
+    /// ([`crate::texture::Staging::refresh_ahead`]); how many were left.
+    pub(crate) fn refresh_textures_ahead(&self) -> u64 {
+        let textures: Vec<_> = self
+            .deferred()
+            .copies
+            .iter()
+            .filter_map(|step| match step {
+                Step::Texture(staging) => Some(staging.clone()),
+                _ => None,
+            })
+            .collect();
+        textures.iter().filter(|staging| !staging.refresh_ahead()).count() as u64
+    }
+
     /// Runs the list's submission-time steps; refreshes go into `batch`
     /// (the title's big buffers, a 174 MB one among them, are read by most
     /// lists of a submission, through many ranges).
@@ -8661,12 +8684,28 @@ fn wine_fast_write() -> bool {
 }
 
 /// Whether relay writes into title memory use in-process `try_copy_bytes`
-/// under Wine (`VICTORY_WINE_INPROC_WRITE`, defaults to `wine_inproc_copy()`).
+/// under Wine (`VICTORY_WINE_INPROC_WRITE`). Defaults to `wine_inproc_copy()`
+/// unless `VICTORY_WINE_WRITES=1` selects Wine's `ReadProcessMemory` path.
 fn wine_inproc_write() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| match std::env::var_os("VICTORY_WINE_INPROC_WRITE") {
         Some(v) => v != "0",
-        None => wine_inproc_copy(),
+        None => {
+            !std::env::var_os("VICTORY_WINE_WRITES").is_some_and(|v| v == "1")
+                && wine_inproc_copy()
+        }
+    })
+}
+
+/// Whether under Wine (`crate::watch::on_wine()`), `write_mapped` uses
+/// `ReadProcessMemory(GetCurrentProcess(), ...)` to copy in-place after Wine
+/// validates writability, avoiding per-piece `wineserver` write requests
+/// (`VICTORY_WINE_WRITES=0` disables).
+fn wine_read_writes() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::watch::on_wine()
+            && std::env::var_os("VICTORY_WINE_WRITES").is_none_or(|v| v != "0")
     })
 }
 
@@ -8784,12 +8823,21 @@ fn direct_writes() -> bool {
 /// Copies host memory into title memory after a submission (what shaders
 /// wrote), leaving pages that are not mapped alone.
 pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) {
-    use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
     if len == 0 {
         return;
     }
-    if wine_inproc_write() {
+    let inproc = wine_inproc_write();
+    let wine_read = !inproc && wine_read_writes();
+    static LOGGED: std::sync::Once = std::sync::Once::new();
+    LOGGED.call_once(|| {
+        tracing::info!(
+            inproc,
+            wine_read_writes = wine_read,
+            wine = crate::watch::on_wine(),
+            "title memory write_mapped strategy"
+        );
+    });
+    if inproc {
         let fast = wine_fast_write();
         let try_write = |at: usize, n: usize| {
             let from = src.wrapping_add(at - dst as usize);
@@ -8810,10 +8858,25 @@ pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) {
         });
         return;
     }
-    let direct = direct_writes();
+    write_mapped_non_inproc(dst, src, len, wine_read, direct_writes());
+}
+
+fn write_mapped_non_inproc(dst: *mut u8, src: *const u8, len: usize, wine_read: bool, direct: bool) {
+    use windows_sys::Win32::System::Diagnostics::Debug::{ReadProcessMemory, WriteProcessMemory};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    if len == 0 {
+        return;
+    }
     let write = |at: usize, n: usize| {
         let from = src.wrapping_add(at - dst as usize);
         let mut done = 0;
+        if wine_read {
+            // SAFETY: the source is our mapped host copy; Wine checks the
+            // destination before it copies in-process.
+            return unsafe {
+                ReadProcessMemory(GetCurrentProcess(), from.cast(), at as _, n, &mut done) != 0
+            };
+        }
         if direct {
             // SAFETY: as below; the kernel checks the destination and
             // writes nothing it cannot (the caller opened its guards:
@@ -9118,6 +9181,19 @@ impl Meter {
         let picked = crate::draw::HEAP_BUFFER_PASSES.swap(0, Ordering::Relaxed) as f64 / frames;
         let picked_ms =
             crate::draw::HEAP_BUFFER_MICROS.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames;
+        {
+            let [busy, detiling, lists, shown, again, left] = std::array::from_fn::<f64, 6, _>(|i| {
+                crate::heap_worker::STATS[i].swap(0, Ordering::Relaxed) as f64 / frames
+            });
+            if busy > 0.0 {
+                tracing::info!(
+                    "textures picked by index, their own thread (VICTORY_HEAP_WORKER), per frame: {:.1} ms at work, of them {:.1} detiling; \
+                     {lists:.1} lists, {shown:.0} slots shown, {again:.1} written again before, {left:.1} textures left to the submission",
+                    busy / 1e6,
+                    detiling / 1e6
+                );
+            }
+        }
         // Copies between depth textures and their colour twins, each way.
         let [twin_to_depth, twin_to_colour] =
             [2, 3].map(|i| crate::resource::TWINS[i].swap(0, Ordering::Relaxed) as f64 / frames);
@@ -10744,6 +10820,39 @@ mod dxc_and_fence {
 
             assert_ne!(VirtualFree(src.cast(), 0, MEM_RELEASE), 0);
             assert_ne!(VirtualFree(dst.cast(), 0, MEM_RELEASE), 0);
+        }
+    }
+
+    #[test]
+    fn wine_read_writes_skip_unmapped_holes() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const K64: usize = 64 << 10;
+        // SAFETY: private 3x64KiB reservation with first and third 64 KiB pages committed.
+        unsafe {
+            let base =
+                VirtualAlloc(std::ptr::null(), 3 * K64, MEM_RESERVE, PAGE_READWRITE).cast::<u8>();
+            assert!(!base.is_null());
+            for at in [0, 2 * K64] {
+                assert!(
+                    !VirtualAlloc(base.add(at).cast(), K64, MEM_COMMIT, PAGE_READWRITE).is_null()
+                );
+            }
+            let host: Vec<u8> = (0..3 * K64).map(|i| (i % 251) as u8).collect();
+            super::write_mapped_non_inproc(
+                base,
+                host.as_ptr(),
+                host.len(),
+                crate::watch::on_wine(),
+                true,
+            );
+            assert_eq!(std::slice::from_raw_parts(base, K64), &host[..K64]);
+            assert_eq!(
+                std::slice::from_raw_parts(base.add(2 * K64), K64),
+                &host[2 * K64..]
+            );
+            assert_ne!(VirtualFree(base.cast(), 0, MEM_RELEASE), 0);
         }
     }
 }

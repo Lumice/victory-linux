@@ -46,6 +46,8 @@ mod heap_pass;
 #[cfg(windows)]
 pub mod framelog;
 #[cfg(windows)]
+mod heap_worker;
+#[cfg(windows)]
 mod host;
 #[cfg(windows)]
 mod indirect;
@@ -91,3 +93,14 @@ pub use watch::{
     allocation_span, reading_on_this_thread, title_memory_reading, title_memory_remapped,
     title_memory_remapping, title_memory_written, writing as kernel_will_write,
 };
+
+/// Current frame index and a lock-free runtime summary (`stallwatch`).
+#[cfg(windows)]
+pub fn current_frame_and_summary() -> (u64, String) {
+    (frame::current(), draw::summary())
+}
+
+#[cfg(not(windows))]
+pub fn current_frame_and_summary() -> (u64, String) {
+    (0, String::new())
+}
