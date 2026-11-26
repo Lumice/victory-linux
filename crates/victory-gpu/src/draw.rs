@@ -2733,6 +2733,10 @@ impl State {
                     continue;
                 }
             };
+            let Some(_resource_hold) = crate::resource::hold(resource) else {
+                host.texture_slot_done(index, write, None);
+                continue;
+            };
             let title_fills = crate::resource::host_resource(resource).is_some_and(crate::texture::title_written);
             if !title_fills {
                 host.texture_slot_done(index, write, None);
@@ -4292,7 +4296,7 @@ fn readable_deferred(list: &HostList, kind: ResourceType, tex: This) {
     match kind {
         ResourceType::Srv => {
             if let Some(source) = crate::resource::alias_of(tex) {
-                let _ = crate::texture::alias(list, tex, source);
+                let _ = crate::texture::alias(list, tex, source.ptr());
             }
             list.twin_use(tex, false, false);
             let (tested, _) = TESTED_DEPTH.get();
@@ -4339,19 +4343,23 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
     }
     match (view, kind) {
         (View::Shader(resource, _), ResourceType::Srv) => {
+            let Some(held_res) = crate::resource::hold_resource(*resource as This) else {
+                return;
+            };
+            let res = held_res.ptr();
             // A view the title placed, in another format, in the memory of
             // a texture the host writes: that texture's texels, copied on
             // the host (title memory does not have them).
-            let aliased = crate::resource::alias_of(*resource as This)
-                .is_some_and(|source| crate::texture::alias(list, *resource as This, source));
+            let aliased = crate::resource::alias_of(res)
+                .is_some_and(|source| crate::texture::alias(list, res, source.ptr()));
             if !aliased
-                && let Some(t) = crate::resource::host_resource(*resource as This)
+                && let Some(t) = crate::resource::host_resource(res)
                 && crate::texture::title_written(t)
             {
-                crate::texture::upload(list, *resource as This, t);
+                crate::texture::upload(list, res, t);
             }
             // A depth texture shaders also write: what they wrote, first.
-            list.twin_use(*resource as This, false, false);
+            list.twin_use(res, false, false);
             // The depth target the draw only tests is read in both ways at
             // once: both read states, which its preparation asks for too.
             let (tested, _) = TESTED_DEPTH.get();
@@ -4361,9 +4369,9 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             } else {
                 SHADER_RESOURCE
             };
-            crate::list::ensure_state(list, *resource as This, state);
+            crate::list::ensure_state(list, res, state);
             #[cfg(feature = "diagnostics")]
-            if let Some(t) = crate::resource::host_resource(*resource as This) {
+            if let Some(t) = crate::resource::host_resource(res) {
                 // SAFETY: a live resource.
                 let d = unsafe { t.GetDesc() };
                 if d.Flags.0 & 7 == 0 {
@@ -4376,11 +4384,15 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             }
         }
         (View::Unordered(resource, _, _), ResourceType::Uav) => {
+            let Some(held_res) = crate::resource::hold_resource(*resource as This) else {
+                return;
+            };
+            let res = held_res.ptr();
             #[cfg(feature = "diagnostics")]
-            crate::capture::note_target(*resource as This);
+            crate::capture::note_target(res);
             // Unordered access to a depth texture is its colour twin's.
-            if !list.twin_use(*resource as This, true, true) {
-                crate::list::ensure_state(list, *resource as This, UNORDERED_ACCESS);
+            if !list.twin_use(res, true, true) {
+                crate::list::ensure_state(list, res, UNORDERED_ACCESS);
             }
         }
         _ => {}

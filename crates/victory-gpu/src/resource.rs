@@ -650,7 +650,7 @@ fn mip_count(desc: &ResourceDesc) -> u32 {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PlacedFootprint {
     pub(crate) offset: u64,
     format: u32,
@@ -1184,6 +1184,15 @@ static TEXTURES: std::sync::Mutex<std::collections::BTreeSet<usize>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
 
 #[cfg(windows)]
+#[cfg(windows)]
+static RESOURCES: std::sync::Mutex<std::collections::BTreeSet<usize>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+#[cfg(windows)]
+fn resources() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize>> {
+    RESOURCES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn textures() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize>> {
     TEXTURES.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -1311,7 +1320,7 @@ impl Drop for RepairHold {
 }
 
 /// Acquires a [`RepairHold`] on `this` if it is a live title texture.
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 pub(crate) fn hold_for_repair(this: This) -> Option<RepairHold> {
     // Increment `pending_repairs` under `textures()` so `let_go_idle` cannot
     // observe this texture as idle before the repair hold is recorded.
@@ -1325,6 +1334,30 @@ pub(crate) fn hold_for_repair(this: This) -> Option<RepairHold> {
     Some(RepairHold(held))
 }
 
+#[cfg(all(windows, test))]
+static TEST_ON_HOLD_AHEAD_PENDING_HOOK: std::sync::Mutex<
+    Option<std::sync::Arc<dyn Fn(usize) + Send + Sync>>,
+> = std::sync::Mutex::new(None);
+
+#[cfg(all(windows, test))]
+pub(crate) fn set_test_on_hold_ahead_pending_hook(
+    hook: Option<std::sync::Arc<dyn Fn(usize) + Send + Sync>>,
+) {
+    *TEST_ON_HOLD_AHEAD_PENDING_HOOK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = hook;
+}
+
+/// Acquires a [`RepairHold`] from an already-held resource token.
+#[cfg(windows)]
+pub(crate) fn repair_hold_from_held(held: Held) -> RepairHold {
+    resource(held.ptr())
+        .host
+        .pending_repairs
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    RepairHold(held)
+}
+
 /// Acquires a [`RepairHold`] on `addr` only if it is a live title texture
 /// currently marked `ahead_pending`.
 #[cfg(windows)]
@@ -1332,6 +1365,14 @@ pub(crate) fn hold_ahead_pending_for_repair(addr: usize) -> Option<RepairHold> {
     let this = addr as This;
     if !is_ahead_pending(this) {
         return None;
+    }
+    #[cfg(test)]
+    if let Some(hook) = TEST_ON_HOLD_AHEAD_PENDING_HOOK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    {
+        hook(addr);
     }
     let all = textures();
     let held = (all.contains(&addr)
@@ -1343,6 +1384,16 @@ pub(crate) fn hold_ahead_pending_for_repair(addr: usize) -> Option<RepairHold> {
         .pending_repairs
         .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     Some(RepairHold(held))
+}
+
+/// Holds any live title resource (buffer or texture) alive via `RESOURCES`.
+#[cfg(windows)]
+pub(crate) fn hold_resource(this: This) -> Option<Held> {
+    if this.is_null() {
+        return None;
+    }
+    let all = resources();
+    (all.contains(&(this as usize)) && crate::object::add_ref_alive(this)).then(|| Held(this))
 }
 
 /// Holds title texture `this` alive, for work on a thread the title knows
@@ -1383,7 +1434,7 @@ static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
 /// `VICTORY_ALIAS_COPY=0`: none is found, as before; `=1`: only textures
 /// of one level and one layer, as at first.
 #[cfg(windows)]
-pub(crate) fn alias_of(this: This) -> Option<This> {
+pub(crate) fn alias_of(this: This) -> Option<Held> {
     use std::sync::atomic::Ordering::Relaxed;
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if this.is_null()
@@ -1420,7 +1471,7 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
         && o.desc.flags & DEPTH == 0
         && target_format(o.desc.format) == o.desc.format
         && element(o.desc.format).is_some_and(|e| e.1 == 1 && Some(e) == element(r.desc.format));
-    same.then_some(other)
+    (same && crate::object::add_ref_alive(other)).then(|| Held(other))
 }
 
 /// Whether host copies are made on first use. On by default;
@@ -2510,6 +2561,10 @@ fn hand_out_resource(
     });
     // The host copy waits for the texture's first use ([`Hosted`]).
     #[cfg(windows)]
+    {
+        resources().insert(std::ptr::from_ref::<Resource>(&resource) as usize);
+    }
+    #[cfg(windows)]
     if desc.dimension != BUFFER {
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
         textures().insert(at);
@@ -2534,10 +2589,11 @@ fn hand_out_resource(
 #[cfg(windows)]
 impl Drop for Resource {
     fn drop(&mut self) {
+        let addr = std::ptr::from_ref::<Resource>(self) as usize;
+        resources().remove(&addr);
         // Out of the table of textures first: the sweep looks at the ones
         // in it, under its lock.
         if self.desc.dimension != BUFFER {
-            let addr = std::ptr::from_ref::<Resource>(self) as usize;
             textures().remove(&addr);
             clear_ahead_pending_addr(addr);
             if !fills(&self.desc) {

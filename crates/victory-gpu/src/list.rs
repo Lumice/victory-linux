@@ -944,9 +944,187 @@ extern "system" fn copy_resource_x(this: This, dst: This, src: This, _flags: u32
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct CopyLocation {
-    resource: This,
-    kind: u32,
-    footprint: crate::resource::PlacedFootprint,
+    pub(crate) resource: This,
+    pub(crate) kind: u32,
+    pub(crate) footprint: crate::resource::PlacedFootprint,
+}
+
+impl CopyLocation {
+    /// Constructs a subresource-index copy location for test helpers.
+    #[cfg(all(windows, test))]
+    pub(crate) fn subresource(resource: This, subresource: u32) -> Self {
+        let mut footprint = crate::resource::PlacedFootprint::default();
+        footprint.offset = u64::from(subresource);
+        CopyLocation {
+            resource,
+            kind: 0,
+            footprint,
+        }
+    }
+}
+
+/// Texture to texture on the GPU; buffer to texture through an upload
+/// buffer filled at submission. Texture to buffer (read back) is not done
+/// yet.
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_copy_texture_region(
+    list: &crate::host::HostList,
+    dst: CopyLocation,
+    x: u32,
+    y: u32,
+    z: u32,
+    src: CopyLocation,
+    source_box: *const [u32; 6],
+) {
+    use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
+    use windows::core::Interface;
+    const FOOTPRINT: u32 = 1;
+    let Some(to) = crate::resource::host_resource(dst.resource) else {
+        // Texture to buffer: a read back. The list copies the texels
+        // into a host buffer of ours; once it has run they go to the
+        // title's buffer (`HostList::defer_read_back`).
+        // The title reads two tiny float targets back every frame (5x1
+        // and 1x1 RGBA32F, 80 and 16 bytes: run 90), and read a buffer
+        // nobody wrote. `VICTORY_READ_BACK=0` leaves them unmade, as
+        // before.
+        static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let made = read_back(list, dst, x, y, z, src, source_box);
+        if n <= 16 || n.is_multiple_of(4096) || made.is_err() {
+            static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if made.is_err() && REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 16 {
+                return;
+            }
+            let source = crate::resource::host_resource(src.resource).map(|r| {
+                // SAFETY: a live resource.
+                let d = unsafe { r.GetDesc() };
+                format!("{}x{} f{} mips {}", d.Width, d.Height, d.Format.0, d.MipLevels)
+            });
+            tracing::info!(
+                copies = n,
+                made = ?made,
+                source = ?source,
+                source_kind = src.kind,
+                destination_kind = dst.kind,
+                destination_offset = dst.footprint.offset,
+                destination_bytes = ?dst.footprint.bytes(),
+                "a texture to buffer copy (a read back)"
+            );
+        }
+        return;
+    };
+    if unlike(dst.resource, src.resource) {
+        return;
+    }
+    let mut from = src;
+    // Both sides are the same subresource of one host texture (set below).
+    let mut same = false;
+    let _upload; // keeps the source alive while this call records it
+    #[cfg(feature = "diagnostics")]
+    let mut read = None;
+    if src.kind == FOOTPRINT {
+        let (Some(host), Some(bytes)) = (crate::host::host(), src.footprint.bytes()) else {
+            return;
+        };
+        let Some(data) = buffer_range(src.resource, src.footprint.offset, bytes) else {
+            return;
+        };
+        let Some((buffer, staging)) = list.upload(host, bytes) else {
+            return;
+        };
+        // The list owns this mapped D3D12 upload buffer. Wine can report
+        // its address as MEM_FREE, so use the host-upload path.
+        list.defer_fill(staging, data, bytes as usize);
+        from.resource = buffer.as_raw().cast_const().cast();
+        from.footprint.offset = 0;
+        #[cfg(feature = "diagnostics")]
+        {
+            // SAFETY: a live buffer.
+            read = Some((unsafe { buffer.GetGPUVirtualAddress() }, bytes));
+        }
+        _upload = buffer;
+    } else {
+        let Some(texture) = crate::resource::host_resource(src.resource) else {
+            return;
+        };
+        // The same subresource of one host texture on both sides (two
+        // title textures over one memory): not a copy the host allows.
+        // The states and the copy are left out below; the rest is
+        // noted as before.
+        same = texture.as_raw() == to.as_raw()
+            && src.kind != FOOTPRINT
+            && dst.kind != FOOTPRINT
+            && src.footprint.offset as u32 == dst.footprint.offset as u32;
+        list.twin_use(src.resource, false, false);
+        if crate::texture::title_written(texture) {
+            crate::texture::upload(list, src.resource, texture);
+        }
+        if !same {
+            ensure_state(list, src.resource, COPY_SOURCE);
+        }
+        from.resource = texture.as_raw().cast_const().cast();
+    }
+    // A depth texture shaders also write: what they wrote, first (the
+    // source above too).
+    list.twin_use(dst.resource, false, true);
+    if !same
+        && crate::texture::title_written(to)
+        && !crate::texture::host_wrote(dst.resource as usize)
+    {
+        crate::texture::upload_before_partial_gpu_write(list, dst.resource, to);
+    }
+    // A destination made level by level gets the level's memory ahead
+    // of this list (`crate::tiles`): the title's bake copies each level
+    // of its result into a block-compressed texture of that kind, and
+    // a copy into a level without memory is dropped.
+    crate::texture::card_writes(list, dst.resource, to, Some(dst.footprint.offset as u32));
+    crate::texture::host_written(dst.resource);
+    if same {
+        SELF_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return;
+    }
+    list.note_gpu_texture_write(dst.resource as usize);
+    ensure_state(list, dst.resource, COPY_DEST);
+    let mut to_location = dst;
+    to_location.resource = to.as_raw().cast_const().cast();
+    let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
+    #[cfg(feature = "diagnostics")]
+    {
+        let text = || {
+            // SAFETY: a live texture; the box is the title's or null.
+            let (d, b) = unsafe { (to.GetDesc(), host_box.map(|b| *b)) };
+            format!(
+                "copy to {:?} {}x{} f{} sub/kind {} at {x},{y},{z} from {:?} kind {} footprint {:?} box {b:?}",
+                dst.resource,
+                d.Width,
+                d.Height,
+                d.Format.0,
+                dst.kind,
+                src.resource,
+                src.kind,
+                (src.kind == FOOTPRINT).then_some(src.footprint)
+            )
+        };
+        match read {
+            Some(range) => list.note_read(text, range),
+            None => list.note_op(text),
+        }
+    }
+    const _: () =
+        assert!(size_of::<CopyLocation>() == size_of::<D3D12_TEXTURE_COPY_LOCATION>());
+    // SAFETY: an open list; both locations in the host's layout, naming
+    // live resources; the box is the title's (same layout).
+    unsafe {
+        list.list.CopyTextureRegion(
+            (&raw const to_location).cast(),
+            x,
+            y,
+            z,
+            (&raw const from).cast(),
+            host_box,
+        )
+    };
 }
 
 /// Texture to texture on the GPU; buffer to texture through an upload
@@ -963,9 +1141,6 @@ extern "system" fn copy_texture_region(
 ) {
     #[cfg(windows)]
     {
-        use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
-        use windows::core::Interface;
-        const FOOTPRINT: u32 = 1;
         // SAFETY: the title passes both locations (null is tolerated).
         let (Some(list), Some(&dst), Some(&src)) =
             (host_list(this), unsafe { dst.as_ref() }, unsafe {
@@ -974,145 +1149,7 @@ extern "system" fn copy_texture_region(
         else {
             return;
         };
-        let Some(to) = crate::resource::host_resource(dst.resource) else {
-            // Texture to buffer: a read back. The list copies the texels
-            // into a host buffer of ours; once it has run they go to the
-            // title's buffer (`HostList::defer_read_back`).
-            // The title reads two tiny float targets back every frame (5x1
-            // and 1x1 RGBA32F, 80 and 16 bytes: run 90), and read a buffer
-            // nobody wrote. `VICTORY_READ_BACK=0` leaves them unmade, as
-            // before.
-            static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            let made = read_back(list, dst, x, y, z, src, source_box);
-            if n <= 16 || n.is_multiple_of(4096) || made.is_err() {
-                static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                if made.is_err() && REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 16 {
-                    return;
-                }
-                let source = crate::resource::host_resource(src.resource).map(|r| {
-                    // SAFETY: a live resource.
-                    let d = unsafe { r.GetDesc() };
-                    format!("{}x{} f{} mips {}", d.Width, d.Height, d.Format.0, d.MipLevels)
-                });
-                tracing::info!(
-                    copies = n,
-                    made = ?made,
-                    source = ?source,
-                    source_kind = src.kind,
-                    destination_kind = dst.kind,
-                    destination_offset = dst.footprint.offset,
-                    destination_bytes = ?dst.footprint.bytes(),
-                    "a texture to buffer copy (a read back)"
-                );
-            }
-            return;
-        };
-        if unlike(dst.resource, src.resource) {
-            return;
-        }
-        let mut from = src;
-        // Both sides are the same subresource of one host texture (set below).
-        let mut same = false;
-        let _upload; // keeps the source alive while this call records it
-        #[cfg(feature = "diagnostics")]
-        let mut read = None;
-        if src.kind == FOOTPRINT {
-            let (Some(host), Some(bytes)) = (crate::host::host(), src.footprint.bytes()) else {
-                return;
-            };
-            let Some(data) = buffer_range(src.resource, src.footprint.offset, bytes) else {
-                return;
-            };
-            let Some((buffer, staging)) = list.upload(host, bytes) else {
-                return;
-            };
-            // The list owns this mapped D3D12 upload buffer. Wine can report
-            // its address as MEM_FREE, so use the host-upload path.
-            list.defer_fill(staging, data, bytes as usize);
-            from.resource = buffer.as_raw().cast_const().cast();
-            from.footprint.offset = 0;
-            #[cfg(feature = "diagnostics")]
-            {
-                // SAFETY: a live buffer.
-                read = Some((unsafe { buffer.GetGPUVirtualAddress() }, bytes));
-            }
-            _upload = buffer;
-        } else {
-            let Some(texture) = crate::resource::host_resource(src.resource) else {
-                return;
-            };
-            // The same subresource of one host texture on both sides (two
-            // title textures over one memory): not a copy the host allows.
-            // The states and the copy are left out below; the rest is
-            // noted as before.
-            same = texture.as_raw() == to.as_raw()
-                && src.kind != FOOTPRINT
-                && dst.kind != FOOTPRINT
-                && src.footprint.offset as u32 == dst.footprint.offset as u32;
-            list.twin_use(src.resource, false, false);
-            if crate::texture::title_written(texture) {
-                crate::texture::upload(list, src.resource, texture);
-            }
-            if !same {
-                ensure_state(list, src.resource, COPY_SOURCE);
-            }
-            from.resource = texture.as_raw().cast_const().cast();
-        }
-        // A depth texture shaders also write: what they wrote, first (the
-        // source above too).
-        list.twin_use(dst.resource, false, true);
-        // A destination made level by level gets the level's memory ahead
-        // of this list (`crate::tiles`): the title's bake copies each level
-        // of its result into a block-compressed texture of that kind, and
-        // a copy into a level without memory is dropped.
-        crate::texture::card_writes(list, dst.resource, to, Some(dst.footprint.offset as u32));
-        crate::texture::host_written(dst.resource);
-        if same {
-            SELF_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return;
-        }
-        list.note_gpu_texture_write(dst.resource as usize);
-        ensure_state(list, dst.resource, COPY_DEST);
-        let mut to_location = dst;
-        to_location.resource = to.as_raw().cast_const().cast();
-        let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
-        #[cfg(feature = "diagnostics")]
-        {
-            let text = || {
-                // SAFETY: a live texture; the box is the title's or null.
-                let (d, b) = unsafe { (to.GetDesc(), host_box.map(|b| *b)) };
-                format!(
-                    "copy to {:?} {}x{} f{} sub/kind {} at {x},{y},{z} from {:?} kind {} footprint {:?} box {b:?}",
-                    dst.resource,
-                    d.Width,
-                    d.Height,
-                    d.Format.0,
-                    dst.kind,
-                    src.resource,
-                    src.kind,
-                    (src.kind == FOOTPRINT).then_some(src.footprint)
-                )
-            };
-            match read {
-                Some(range) => list.note_read(text, range),
-                None => list.note_op(text),
-            }
-        }
-        const _: () =
-            assert!(size_of::<CopyLocation>() == size_of::<D3D12_TEXTURE_COPY_LOCATION>());
-        // SAFETY: an open list; both locations in the host's layout, naming
-        // live resources; the box is the title's (same layout).
-        unsafe {
-            list.list.CopyTextureRegion(
-                (&raw const to_location).cast(),
-                x,
-                y,
-                z,
-                (&raw const from).cast(),
-                host_box,
-            )
-        };
+        record_copy_texture_region(list, dst, x, y, z, src, source_box);
     }
     #[cfg(not(windows))]
     let _ = (this, dst, x, y, z, src, source_box);
@@ -1225,6 +1262,16 @@ extern "system" fn resolve(
         // Depth textures shaders also write: what they wrote, first.
         list.twin_use(dst, false, true);
         list.twin_use(src, false, false);
+        // SAFETY: live textures.
+        let (a, b) = unsafe { (to.GetDesc(), from.GetDesc()) };
+        if crate::texture::title_written(to)
+            && !crate::texture::host_wrote(dst as usize)
+            && (a.MipLevels > 1
+                || a.DepthOrArraySize > 1
+                || (a.Width, a.Height) != (b.Width, b.Height))
+        {
+            crate::texture::upload_before_partial_gpu_write(list, dst, to);
+        }
         // As for a copy (`crate::tiles`).
         crate::texture::card_writes(list, dst, to, Some(dst_sub));
         ensure_state(list, dst, RESOLVE_DEST);
@@ -1235,7 +1282,6 @@ extern "system" fn resolve(
         list.note_op(|| format!("resolve {src:?} to {dst:?} format {format}"));
         // SAFETY: an open list and live textures; the region is inside both.
         unsafe {
-            let (a, b) = (to.GetDesc(), from.GetDesc());
             let format = if crate::resource::stands_in(dst) { a.Format } else { DXGI_FORMAT(format as i32) };
             if (a.Width, a.Height) == (b.Width, b.Height) {
                 list.list

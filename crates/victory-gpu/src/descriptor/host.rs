@@ -2011,6 +2011,15 @@ impl HostHeap {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_has_kept(&self, index: u32) -> bool {
+        self.kept
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(index as usize)
+            .is_some_and(Option::is_some)
+    }
+
     /// Makes slot `index` (a dynamic one) a raw buffer view of `len` bytes
     /// of `buffer` from byte `offset` (a multiple of 16): a root SRV with a
     /// size, whose reads past it return zeros instead of reaching whatever
@@ -2672,7 +2681,7 @@ impl HostHeap {
             let ahead = deferred_hold
                 .as_ref()
                 .map(|h| h.ptr() as usize)
-                .or_else(|| view.ahead_pending_texture());
+                .or_else(|| (!for_draw).then(|| view.ahead_pending_texture()).flatten());
             let waiting = ahead.or_else(|| (!for_draw).then(|| view.waiting_texture()).flatten());
             if let Some(texture) = waiting {
                 super::wait_for(texture, handle);
@@ -3552,10 +3561,8 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
 /// Makes the host descriptor for `view` at `at`, distinguishing worker
 /// `ahead_pending` deferrals from permanent/buffer failures.
 fn make_checked(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> MakeOutcome {
-    if view.ahead_pending_texture().is_some() {
-        return view
-            .hold_ahead_pending_for_repair()
-            .map_or(MakeOutcome::Failed, MakeOutcome::Deferred);
+    if let Some(hold) = view.hold_ahead_pending_for_repair() {
+        return MakeOutcome::Deferred(hold);
     }
     let Some(host) = host() else {
         return MakeOutcome::Failed;
@@ -3583,7 +3590,10 @@ fn make_checked(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> MakeOutcome {
             MakeOutcome::Made(Some(shadow.buffer.clone()))
         }
         View::Shader(resource, desc) => {
-            let resource = *resource as crate::object::This;
+            let Some(held_res) = crate::resource::hold_resource(*resource as crate::object::This) else {
+                return MakeOutcome::Failed;
+            };
+            let resource = held_res.ptr();
             match crate::resource::host_resource_for_view(resource) {
                 Ok(texture) => {
                     // The title's views of textures with a stencil plane, as it
@@ -3650,8 +3660,7 @@ fn make_checked(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> MakeOutcome {
                     };
                     MakeOutcome::Made(Some(texture.clone()))
                 }
-                Err(true) => crate::resource::hold_for_repair(resource)
-                    .map_or(MakeOutcome::Failed, MakeOutcome::Deferred),
+                Err(true) => MakeOutcome::Deferred(crate::resource::repair_hold_from_held(held_res)),
                 Err(false) => {
                     if let (Some((data, len)), Some(desc)) =
                         (crate::resource::buffer_bytes(resource), desc)
@@ -3665,12 +3674,14 @@ fn make_checked(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> MakeOutcome {
             }
         }
         View::Unordered(resource, _counter, desc) => {
-            let resource = *resource as crate::object::This;
+            let Some(held_res) = crate::resource::hold_resource(*resource as crate::object::This) else {
+                return MakeOutcome::Failed;
+            };
+            let resource = held_res.ptr();
             let texture = match crate::resource::host_resource_for_view(resource) {
                 Ok(texture) => texture,
                 Err(true) => {
-                    return crate::resource::hold_for_repair(resource)
-                        .map_or(MakeOutcome::Failed, MakeOutcome::Deferred);
+                    return MakeOutcome::Deferred(crate::resource::repair_hold_from_held(held_res));
                 }
                 Err(false) => {
                     return match (crate::resource::buffer_bytes(resource), desc) {

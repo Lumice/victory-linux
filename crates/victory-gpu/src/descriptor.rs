@@ -179,9 +179,24 @@ fn shader_slot(handle: u64) -> Option<(crate::heap_worker::HeldHeap, u32)> {
     let &(_, _, at) = heaps
         .iter()
         .find(|&&(start, end, _)| (start..end).contains(&handle))?;
-    let held = crate::heap_worker::HeldHeap::from_alive(at as This)?;
+    let held = crate::heap_worker::HeldHeap::from_alive_under_shader_heaps(at as This)?;
     let index = held.heap().index(handle)?;
     Some((held, index))
+}
+
+/// Retains shader-visible heap `this` only if it is currently registered in
+/// `SHADER_HEAPS` and still has at least one live COM reference.
+#[cfg(windows)]
+pub(crate) fn shader_heap_alive(this: This) -> Option<crate::heap_worker::HeldHeap> {
+    if this.is_null() {
+        return None;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    heaps
+        .iter()
+        .any(|&(_, _, h)| h == this as usize)
+        .then(|| crate::heap_worker::HeldHeap::from_alive_under_shader_heaps(this))
+        .flatten()
 }
 
 /// Makes the host descriptor for what the title wrote at `handle`, if it
@@ -232,7 +247,7 @@ pub(crate) fn sync_heaps() {
                 Some((
                     start,
                     end,
-                    crate::heap_worker::HeldHeap::from_alive(at as This)?,
+                    crate::heap_worker::HeldHeap::from_alive_under_shader_heaps(at as This)?,
                 ))
             })
             .collect()
@@ -359,7 +374,7 @@ pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
         heaps
             .iter()
             .any(|&(_, _, h)| h == heap)
-            .then(|| crate::heap_worker::HeldHeap::from_alive(heap as This))
+            .then(|| crate::heap_worker::HeldHeap::from_alive_under_shader_heaps(heap as This))
             .flatten()
     };
     if let Some(held) = held

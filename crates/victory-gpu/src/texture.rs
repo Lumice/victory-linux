@@ -387,6 +387,8 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             .ResourceBarrier(&[crate::host::transition(&through.buffer, read, common)]);
     }
     list.keep(&through.buffer);
+    list.keep(from);
+    list.keep(to);
     // A draw that also writes the source (a view of it handled before
     // this one) needs it in that state again; the next read of the alias
     // then copies once more, as it must after a write.
@@ -735,6 +737,26 @@ pub(crate) fn title_written(texture: &ID3D12Resource) -> bool {
 /// submission if the memory changed. Leaves the texture in the copy
 /// destination state.
 pub(crate) fn upload(list: &HostList, resource: This, texture: &ID3D12Resource) {
+    upload_inner(list, resource, texture, false);
+}
+
+/// Records an unconditional upload of any unwritten title-memory contents for
+/// `resource` before a partial GPU write (`CopyTextureRegion` / partial
+/// `ResolveSubresource`) transitions the resource to `HOST_WRITTEN`.
+pub(crate) fn upload_before_partial_gpu_write(
+    list: &HostList,
+    resource: This,
+    texture: &ID3D12Resource,
+) {
+    upload_inner(list, resource, texture, true);
+}
+
+fn upload_inner(
+    list: &HostList,
+    resource: This,
+    texture: &ID3D12Resource,
+    force_for_partial_gpu_write: bool,
+) {
     let gen_before = if crate::heap_worker::in_worker() {
         gpu_write_gen(resource as usize)
     } else {
@@ -747,7 +769,7 @@ pub(crate) fn upload(list: &HostList, resource: This, texture: &ID3D12Resource) 
         .is_some_and(|set| set.contains(&(resource as usize)));
     // shortcut: a texture the host copied into keeps the host's contents
     // even if the title later writes its memory too.
-    if host_written || !list.first_use(resource as usize) {
+    if host_written || (!force_for_partial_gpu_write && !list.first_use(resource as usize)) {
         return;
     }
     let Some(staging) = staging(resource, texture) else {
@@ -785,7 +807,7 @@ pub(crate) fn upload(list: &HostList, resource: This, texture: &ID3D12Resource) 
     // at submission is left, and what it finds changed the next list that
     // samples the texture uploads (a frame late where every list of the
     // frame was recorded before that check).
-    if staging.uploaded.load(Relaxed) && !staging.dirty.load(Relaxed) {
+    if !force_for_partial_gpu_write && staging.uploaded.load(Relaxed) && !staging.dirty.load(Relaxed) {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexSkipped, 1);
         list.defer_texture(staging, crate::resource::hold(resource));

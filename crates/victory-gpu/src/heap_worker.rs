@@ -148,9 +148,16 @@ impl HeldHeap {
         HeldHeap(this)
     }
 
-    /// Holds `this` alive if it still has at least one live COM reference.
+    /// Holds `this` alive if it is a registered shader-visible heap with at
+    /// least one live COM reference.
     #[cfg(windows)]
     pub(crate) fn from_alive(this: This) -> Option<Self> {
+        crate::descriptor::shader_heap_alive(this)
+    }
+
+    /// Holds `this` alive when the caller already holds `SHADER_HEAPS.read()`.
+    #[cfg(windows)]
+    pub(crate) fn from_alive_under_shader_heaps(this: This) -> Option<Self> {
         crate::object::add_ref_alive(this).then_some(HeldHeap(this))
     }
 
@@ -359,7 +366,7 @@ pub(crate) fn publish_pending(
                 };
                 if is_alias {
                     if let Some(src) = crate::resource::alias_of(tex) {
-                        let _ = crate::texture::alias(fl, tex, src);
+                        let _ = crate::texture::alias(fl, tex, src.ptr());
                     }
                 } else if let Some(ht) = crate::resource::host_copy(tex)
                     && crate::texture::title_written(&ht.texture)
@@ -1813,5 +1820,436 @@ mod tests {
             "Flight::ahead_lease must drop once flight settles and land() recycles it"
         );
         crate::resource::test_release_resource(tex_c2);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn partial_gpu_write_mid_publish_and_alias_source_release_stay_sound() {
+        use victory_shader::{ResourceType, RootType, UsedResource};
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R8G8B8A8_UNORM,
+        };
+
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+
+        let leftover = take_pending();
+        if !leftover.is_empty() {
+            let (lists, guards, heap_guards) = publish_pending(leftover);
+            let order: Vec<usize> = (0..lists.len()).collect();
+            crate::list::recycle(
+                lists.into_iter().map(crate::list::Detached::ours).collect(),
+                &order,
+            );
+            drop((guards, heap_guards));
+        }
+
+        // (a) Partial CopyTextureRegion while an initial worker upload batch is open:
+        // the first partial GPU write must upload untouched title texels first so
+        // unaffected texels retain 0x55 while (0..2,0..2) becomes 0xCC and (3,3) becomes
+        // 0x99, and the open worker batch must yield without overwriting GPU writes while
+        // still delivering unaffected survivor `tex_surv` (0x77).
+        let vh_a = crate::descriptor::test_create_heap(0, 4, 0, 0);
+        let heap_a = crate::descriptor::heap(vh_a);
+        let tex_src_c =
+            crate::resource::test_filled_texture(4, 4, DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32);
+        let tex_src_9 =
+            crate::resource::test_filled_texture(4, 4, DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32);
+        let tex_dst =
+            crate::resource::test_filled_texture(4, 4, DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32);
+        let tex_surv =
+            crate::resource::test_filled_texture(4, 4, DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32);
+        // SAFETY: each 4x4 RGBA8 filled texture backs at least 64 bytes.
+        unsafe {
+            std::ptr::write_bytes(crate::resource::test_texture_data(tex_src_c), 0xCC, 64);
+            std::ptr::write_bytes(crate::resource::test_texture_data(tex_src_9), 0x99, 64);
+            std::ptr::write_bytes(crate::resource::test_texture_data(tex_dst), 0x55, 64);
+            std::ptr::write_bytes(crate::resource::test_texture_data(tex_surv), 0x77, 64);
+        }
+
+        for src_tex in [tex_src_c, tex_src_9] {
+            let ht = crate::resource::host_copy(src_tex).expect("src host copy");
+            let list = host.new_list().expect("src upload list");
+            crate::texture::upload(&list, src_tex, &ht.texture);
+            crate::list::ensure_state(&list, src_tex, 0xC0);
+            list.refresh_textures_ahead();
+            list.close();
+            host.execute(&[&list]);
+        }
+
+        let ht_dst = crate::resource::host_copy(tex_dst).expect("dst host copy");
+        let ht_surv = crate::resource::host_copy(tex_surv).expect("surv host copy");
+        let open_batch = with_worker_scope(|| {
+            let mut batch = Batch::new(heap_a);
+            let list = batch.list().expect("worker upload list");
+            crate::texture::upload(list, tex_dst, &ht_dst.texture);
+            crate::texture::upload(list, tex_surv, &ht_surv.texture);
+            crate::list::ensure_state(list, tex_dst, 0xC0);
+            crate::list::ensure_state(list, tex_surv, 0xC0);
+            batch.take_worker_made();
+            batch
+        });
+
+        let box_2x2: [u32; 6] = [0, 0, 0, 2, 2, 1];
+        let list_p1 = host.new_list().expect("partial copy 1");
+        crate::list::record_copy_texture_region(
+            &list_p1,
+            crate::list::CopyLocation::subresource(tex_dst, 0),
+            0,
+            0,
+            0,
+            crate::list::CopyLocation::subresource(tex_src_c, 0),
+            &box_2x2,
+        );
+        crate::list::ensure_state(&list_p1, tex_dst, 0xC0);
+        list_p1.close();
+        host.execute(&[&list_p1]);
+
+        let box_1x1: [u32; 6] = [0, 0, 0, 1, 1, 1];
+        let list_p2 = host.new_list().expect("partial copy 2");
+        crate::list::record_copy_texture_region(
+            &list_p2,
+            crate::list::CopyLocation::subresource(tex_dst, 0),
+            3,
+            3,
+            0,
+            crate::list::CopyLocation::subresource(tex_src_9, 0),
+            &box_1x1,
+        );
+        crate::list::ensure_state(&list_p2, tex_dst, 0xC0);
+        list_p2.close();
+        host.execute(&[&list_p2]);
+
+        drop(open_batch);
+        let list_p3 = host.new_list().expect("flush pending");
+        list_p3.close();
+        host.execute(&[&list_p3]);
+        // SAFETY: live device query after partial writes + superseded flush.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+
+        let read_tex_pixels = |tex: This| -> Vec<u8> {
+            let readback_heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_READBACK,
+                ..Default::default()
+            };
+            let readback_desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: 1024,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut readback: Option<ID3D12Resource> = None;
+            // SAFETY: creating plain 1 KiB readback buffer on live device.
+            unsafe {
+                host.device
+                    .CreateCommittedResource(
+                        &readback_heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &readback_desc,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        None,
+                        &mut readback,
+                    )
+                    .expect("create readback");
+            }
+            let readback = readback.expect("readback buffer");
+            let host_img = crate::resource::host_resource(tex).expect("host image");
+            let (_, before) = crate::resource::host_transition(tex, 0x800).expect("transition");
+            let back = host.new_list().expect("readback list");
+            let dst = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some(readback.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                            Width: 4,
+                            Height: 4,
+                            Depth: 1,
+                            RowPitch: 256,
+                        },
+                    },
+                },
+            };
+            let src = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some(host_img.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            // SAFETY: open command list, live resources.
+            unsafe {
+                back.list.ResourceBarrier(&[crate::host::transition(
+                    host_img,
+                    D3D12_RESOURCE_STATES(before as i32),
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                back.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+            }
+            back.close();
+            host.execute(&[&back]);
+            let mut mapped = std::ptr::null_mut();
+            // SAFETY: 1024-byte readback buffer mapped after fence wait.
+            let out = unsafe {
+                readback
+                    .Map(0, Some(&D3D12_RANGE { Begin: 0, End: 1024 }), Some(&mut mapped))
+                    .expect("map readback");
+                std::slice::from_raw_parts(mapped.cast::<u8>(), 1024).to_vec()
+            };
+            // SAFETY: unmap readback buffer before drop.
+            unsafe { readback.Unmap(0, None) };
+            std::mem::forget(dst.pResource);
+            std::mem::forget(src.pResource);
+            out
+        };
+
+        let dst_bytes = read_tex_pixels(tex_dst);
+        for y in 0..4usize {
+            for x in 0..4usize {
+                let at = y * 256 + x * 4;
+                let expect = if x < 2 && y < 2 {
+                    0xCC
+                } else if x == 3 && y == 3 {
+                    0x99
+                } else {
+                    0x55
+                };
+                assert_eq!(
+                    &dst_bytes[at..at + 4],
+                    &[expect; 4],
+                    "tex_dst pixel ({x},{y}) expected {expect:#x}"
+                );
+            }
+        }
+        let surv_bytes = read_tex_pixels(tex_surv);
+        for y in 0..4usize {
+            let at = y * 256;
+            assert!(
+                surv_bytes[at..at + 16].iter().all(|&b| b == 0x77),
+                "tex_surv row {y} must receive 0x77"
+            );
+        }
+
+        for tex in [tex_src_c, tex_src_9, tex_dst, tex_surv] {
+            crate::resource::test_release_resource(tex);
+        }
+        crate::descriptor::test_release_heap(vh_a);
+
+        // (b1) Mid-publication race inside `hold_ahead_pending_for_repair` for a dynamic table
+        // slot: falling through `ahead_pending` clearance must materialize the real SRV instead
+        // of caching a null descriptor.
+        let vh_b1 = crate::descriptor::test_create_heap(0, 8, 0, 0);
+        let heap_b1 = crate::descriptor::heap(vh_b1);
+        let host_b1 = heap_b1.host().expect("host heap b1");
+        let cb_buf = crate::resource::test_uav_buffer(256);
+        let cb_ptr = crate::resource::test_texture_data(cb_buf) as u64;
+        let h_cbv = heap_b1.handle(0).expect("cbv slot");
+        let h_srv = heap_b1.handle(1).expect("srv slot");
+        let cbv_desc = [cb_ptr as u32, (cb_ptr >> 32) as u32, 256, 0];
+        crate::descriptor::create_cbv(std::ptr::null(), &cbv_desc, h_cbv);
+        let tex_b1 =
+            crate::resource::test_filled_texture(4, 4, DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32);
+        // SAFETY: 4x4 RGBA8 filled texture backs at least 64 bytes.
+        unsafe { std::ptr::write_bytes(crate::resource::test_texture_data(tex_b1), 0x66, 64) };
+        crate::descriptor::create_srv(std::ptr::null(), tex_b1, std::ptr::null(), h_srv);
+
+        with_worker_scope(|| {
+            let mut batch = Batch::new(heap_b1);
+            let list = batch.list().expect("worker list b1");
+            let ht = crate::resource::host_copy(tex_b1).expect("worker host copy b1");
+            crate::texture::upload(list, tex_b1, &ht.texture);
+            batch.take_worker_made();
+            let (_, key) = crate::descriptor::view_and_key(h_srv).expect("view b1");
+            batch.publish(1, h_srv, key, crate::resource::hold(tex_b1));
+        });
+
+        let race_b1_ran = Arc::new(AtomicBool::new(false));
+        let race_b1_cb = Arc::clone(&race_b1_ran);
+        let tex_b1_addr = tex_b1 as usize;
+        crate::resource::set_test_on_hold_ahead_pending_hook(Some(Arc::new(move |addr| {
+            if addr == tex_b1_addr && !race_b1_cb.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                let pending = take_pending();
+                let (lists, guards, heap_guards) = publish_pending(pending);
+                if let Some(h) = crate::host::host() {
+                    let refs: Vec<&HostList> = lists.iter().collect();
+                    h.execute(&refs);
+                }
+                let order: Vec<usize> = (0..lists.len()).collect();
+                crate::list::recycle(
+                    lists.into_iter().map(crate::list::Detached::ours).collect(),
+                    &order,
+                );
+                drop((guards, heap_guards));
+            }
+        })));
+
+        let used_dyn = [
+            UsedResource {
+                kind: ResourceType::Cbv,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 0,
+                slot: 0,
+            },
+            UsedResource {
+                kind: ResourceType::Srv,
+                root: RootType::Table,
+                table_offset_dwords: 8,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 0,
+                slot: 0,
+            },
+        ];
+        let list_b1 = host.new_list().expect("draw list b1");
+        let mut state_b1 = crate::draw::State::default();
+        state_b1.set_heaps(&[vh_b1]);
+        state_b1.set_table(false, 0, h_cbv);
+        let made_b1 = state_b1.tables(&list_b1, &used_dyn, &[], false);
+        crate::resource::set_test_on_hold_ahead_pending_hook(None);
+
+        assert!(race_b1_ran.load(std::sync::atomic::Ordering::Acquire), "b1 hook must run");
+        assert_eq!(made_b1.len(), 1);
+        assert_ne!(made_b1[0].1, u32::MAX, "dynamic table must not fail/drop");
+        let dyn_first = made_b1[0].1 / 32;
+        assert!(
+            host_b1.test_has_kept(dyn_first + 1),
+            "dynamic SRV slot must materialize real view when publication races hold acquisition"
+        );
+        list_b1.close();
+        host.execute(&[&list_b1]);
+        state_b1.tables_done();
+        drop(list_b1);
+        crate::resource::test_release_resource(tex_b1);
+        crate::resource::test_release_resource(cb_buf);
+        crate::descriptor::test_release_heap(vh_b1);
+
+        // (b2) Mid-publication race inside `hold_ahead_pending_for_repair` for a mirrored title
+        // slot: falling through must materialize the real view before marking `made[0]`.
+        let vh_b2 = crate::descriptor::test_create_heap(0, 4, 0, 0);
+        let heap_b2 = crate::descriptor::heap(vh_b2);
+        let host_b2 = heap_b2.host().expect("host heap b2");
+        let h_mir = heap_b2.handle(0).expect("mir slot");
+        let tex_b2 =
+            crate::resource::test_filled_texture(4, 4, DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32);
+        // SAFETY: 4x4 RGBA8 filled texture backs at least 64 bytes.
+        unsafe { std::ptr::write_bytes(crate::resource::test_texture_data(tex_b2), 0x88, 64) };
+        crate::descriptor::create_srv(std::ptr::null(), tex_b2, std::ptr::null(), h_mir);
+
+        with_worker_scope(|| {
+            let mut batch = Batch::new(heap_b2);
+            let list = batch.list().expect("worker list b2");
+            let ht = crate::resource::host_copy(tex_b2).expect("worker host copy b2");
+            crate::texture::upload(list, tex_b2, &ht.texture);
+            batch.take_worker_made();
+            let (_, key) = crate::descriptor::view_and_key(h_mir).expect("view b2");
+            batch.publish(0, h_mir, key, crate::resource::hold(tex_b2));
+        });
+
+        let race_b2_ran = Arc::new(AtomicBool::new(false));
+        let race_b2_cb = Arc::clone(&race_b2_ran);
+        let race_b2_worker: Arc<std::sync::Mutex<Option<std::thread::JoinHandle<()>>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let race_b2_worker_cb = Arc::clone(&race_b2_worker);
+        let tex_b2_addr = tex_b2 as usize;
+        crate::resource::set_test_on_hold_ahead_pending_hook(Some(Arc::new(move |addr| {
+            if addr == tex_b2_addr && !race_b2_cb.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                // `mirror_for_draw` holds `host_b2.made`, which `host_b2.publish` inside
+                // `publish_pending` also locks; publish on a concurrent thread so it clears
+                // `ahead_pending` mid-check and completes `host.publish` once `made` drops.
+                let jh = std::thread::spawn(|| {
+                    let pending = take_pending();
+                    let (lists, guards, heap_guards) = publish_pending(pending);
+                    if let Some(h) = crate::host::host() {
+                        let refs: Vec<&HostList> = lists.iter().collect();
+                        h.execute(&refs);
+                    }
+                    let order: Vec<usize> = (0..lists.len()).collect();
+                    crate::list::recycle(
+                        lists.into_iter().map(crate::list::Detached::ours).collect(),
+                        &order,
+                    );
+                    drop((guards, heap_guards));
+                });
+                *race_b2_worker_cb.lock().unwrap_or_else(|e| e.into_inner()) = Some(jh);
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while crate::resource::is_ahead_pending(addr as This) {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "timed out waiting for publish_pending to clear ahead_pending"
+                    );
+                    std::thread::yield_now();
+                }
+            }
+        })));
+
+        let mirrored = host_b2.mirror_for_draw(0, h_mir);
+        crate::resource::set_test_on_hold_ahead_pending_hook(None);
+        if let Some(jh) = race_b2_worker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            jh.join().expect("race_b2 worker join");
+        }
+        assert!(race_b2_ran.load(std::sync::atomic::Ordering::Acquire), "b2 hook must run");
+        assert!(
+            matches!(mirrored, Some((_, None))),
+            "mirrored slot must materialize rather than stay deferred after publication"
+        );
+        assert!(host_b2.made(0), "mirrored slot must be marked made");
+        assert!(
+            host_b2.test_has_kept(0),
+            "mirrored title slot must keep a real SRV rather than null when publication wins"
+        );
+        crate::resource::test_release_resource(tex_b2);
+        crate::descriptor::test_release_heap(vh_b2);
+
+        // (c) `alias_of` returns retained `Held` source across title release, and `texture::alias`
+        // keeps host D3D12 COM objects alive across GPU execution.
+        let tex_uav_src =
+            crate::resource::test_uav_texture(4, 4, DXGI_FORMAT_R32_UINT.0 as u32);
+        assert!(
+            crate::resource::host_resource(tex_uav_src).is_some(),
+            "source UAV host texture must exist"
+        );
+        let src_addr = crate::resource::test_texture_data(tex_uav_src) as u64;
+        let placed_words =
+            crate::resource::test_placed_texture_words(4, 4, DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32);
+        let tex_alias =
+            crate::resource::texture_at(src_addr, &placed_words).expect("placed alias texture");
+        assert!(
+            crate::resource::host_resource(tex_alias).is_some(),
+            "placed alias host texture must exist"
+        );
+        let held_src =
+            crate::resource::alias_of(tex_alias).expect("alias_of must retain live source");
+        crate::resource::test_release_resource(tex_uav_src);
+        let list_alias = host.new_list().expect("alias list");
+        assert!(crate::texture::alias(&list_alias, tex_alias, held_src.ptr()));
+        drop(held_src);
+        assert!(
+            crate::resource::hold(tex_uav_src).is_none(),
+            "source title Resource must drop once sole Held token is released"
+        );
+        list_alias.close();
+        host.execute(&[&list_alias]);
+        // SAFETY: live device query after alias copy with kept D3D12 resources.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+        drop(list_alias);
+        assert!(crate::resource::alias_of(tex_alias).is_none());
     }
 }
