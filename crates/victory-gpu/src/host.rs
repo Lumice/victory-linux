@@ -4152,31 +4152,38 @@ impl Host {
         const RESULTS: u64 = 1 << 20;
         let (differs, data) = self.shared_buffer(RESULTS).ok_or_else(windows::core::Error::empty)?;
         name(&differs, || "card compare results".into());
-        // SAFETY: the blob's own bytes; the root signature is inside the
-        // shader. Wine's d3dcompiler_47 can fail here as it does on the
-        // clamp; DXC beside the exe is the same fallback (§ patch 1).
-        let dxc;
-        unsafe {
-            let bytes: &[u8] = match compiled {
-                Ok(()) => {
-                    let code = code.ok_or_else(windows::core::Error::empty)?;
-                    std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize())
+        // Wine's d3dcompiler_47 can fail here as it does on the clamp; DXC
+        // beside the exe is the same fallback (§ patch 1).
+        let bytes: Vec<u8> = match compiled {
+            Ok(()) => {
+                let code = code.ok_or_else(windows::core::Error::empty)?;
+                // SAFETY: the blob's own bytes, copied while `code` is alive.
+                unsafe {
+                    std::slice::from_raw_parts(
+                        code.GetBufferPointer().cast::<u8>(),
+                        code.GetBufferSize(),
+                    )
+                    .to_vec()
                 }
-                Err(e) => {
-                    if let Some(errors) = &errors {
-                        // SAFETY: the blob's own bytes.
-                        let text = std::slice::from_raw_parts(
+            }
+            Err(e) => {
+                if let Some(errors) = &errors {
+                    // SAFETY: the blob's own bytes, read while `errors` is alive.
+                    let text = unsafe {
+                        std::slice::from_raw_parts(
                             errors.GetBufferPointer().cast::<u8>(),
                             errors.GetBufferSize(),
-                        );
-                        tracing::warn!("card compare: {}", String::from_utf8_lossy(text).trim());
-                    }
-                    tracing::info!(error = %e, "the system compiler refused the card compare; trying DXC");
-                    dxc = crate::indirect::dxc_compile(CARD_COMPARE)?;
-                    &dxc
+                        )
+                    };
+                    tracing::warn!("card compare: {}", String::from_utf8_lossy(text).trim());
                 }
-            };
-            let root: ID3D12RootSignature = self.device.CreateRootSignature(0, bytes)?;
+                tracing::info!(error = %e, "the system compiler refused the card compare; trying DXC");
+                crate::indirect::dxc_compile(CARD_COMPARE)?
+            }
+        };
+        // SAFETY: owned shader bytes; the root signature is inside the shader.
+        let (root, pso) = unsafe {
+            let root: ID3D12RootSignature = self.device.CreateRootSignature(0, &bytes)?;
             let pso: ID3D12PipelineState = self.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&root),
                 CS: D3D12_SHADER_BYTECODE {
@@ -4185,19 +4192,20 @@ impl Host {
                 },
                 ..Default::default()
             })?;
-            Ok(CardWork {
-                sync: vec![list()?],
-                check: vec![list()?],
-                fetch: list()?,
-                root,
-                pso,
-                differs: (differs, data as usize, RESULTS),
-                fetched: None,
-                taken: 0,
-                out: 0,
-                inflight: if inflight_fetch() { self.make_card_inflight(RESULTS) } else { None },
-            })
-        }
+            (root, pso)
+        };
+        Ok(CardWork {
+            sync: vec![list()?],
+            check: vec![list()?],
+            fetch: list()?,
+            root,
+            pso,
+            differs: (differs, data as usize, RESULTS),
+            fetched: None,
+            taken: 0,
+            out: 0,
+            inflight: if inflight_fetch() { self.make_card_inflight(RESULTS) } else { None },
+        })
     }
 
     /// [`CardInflight`] for `results` bytes of the compare's results; `None`

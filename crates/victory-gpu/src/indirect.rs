@@ -308,29 +308,36 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
             Some(&mut errors),
         )
     };
-    // SAFETY: the blob's own bytes; the root signature is inside the shader.
-    unsafe {
-        let dxc;
-        let bytes: &[u8] = match compiled {
-            Ok(()) => {
-                let code = code.ok_or_else(windows::core::Error::empty)?;
-                std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize())
+    let bytes: Vec<u8> = match compiled {
+        Ok(()) => {
+            let code = code.ok_or_else(windows::core::Error::empty)?;
+            // SAFETY: the blob's own bytes, copied while `code` is alive.
+            unsafe {
+                std::slice::from_raw_parts(
+                    code.GetBufferPointer().cast::<u8>(),
+                    code.GetBufferSize(),
+                )
+                .to_vec()
             }
-            Err(e) => {
-                if let Some(errors) = &errors {
-                    // SAFETY: the blob's own bytes.
-                    let text = std::slice::from_raw_parts(
+        }
+        Err(e) => {
+            if let Some(errors) = &errors {
+                // SAFETY: the blob's own bytes, read while `errors` is alive.
+                let text = unsafe {
+                    std::slice::from_raw_parts(
                         errors.GetBufferPointer().cast::<u8>(),
                         errors.GetBufferSize(),
-                    );
-                    tracing::warn!("argument clamp: {}", String::from_utf8_lossy(text).trim());
-                }
-                tracing::info!(error = %e, "the system compiler refused the clamp; trying DXC");
-                dxc = dxc_compile(source)?;
-                &dxc
+                    )
+                };
+                tracing::warn!("argument clamp: {}", String::from_utf8_lossy(text).trim());
             }
-        };
-        let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
+            tracing::info!(error = %e, "the system compiler refused the clamp; trying DXC");
+            dxc_compile(source)?
+        }
+    };
+    // SAFETY: owned shader bytes; the root signature is inside the shader.
+    unsafe {
+        let root: ID3D12RootSignature = device.CreateRootSignature(0, &bytes)?;
         let pso = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::transmute_copy(&root),
             CS: D3D12_SHADER_BYTECODE {
