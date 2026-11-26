@@ -4128,9 +4128,10 @@ impl Host {
         use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
         use windows::Win32::Graphics::Direct3D::ID3DBlob;
         let mut code: Option<ID3DBlob> = None;
+        let mut errors: Option<ID3DBlob> = None;
         // SAFETY: the source and names live through the call; the out
-        // pointer is ours.
-        unsafe {
+        // pointers are ours.
+        let compiled = unsafe {
             D3DCompile(
                 CARD_COMPARE.as_ptr().cast(),
                 CARD_COMPARE.len(),
@@ -4142,10 +4143,9 @@ impl Host {
                 0,
                 0,
                 &mut code,
-                None,
-            )?;
-        }
-        let code = code.ok_or_else(windows::core::Error::empty)?;
+                Some(&mut errors),
+            )
+        };
         let list = || self.make_prelude().ok_or_else(windows::core::Error::empty);
         // A megabyte of results: 262,144 pieces, 16 GB of declared ranges
         // in one submission.
@@ -4153,9 +4153,29 @@ impl Host {
         let (differs, data) = self.shared_buffer(RESULTS).ok_or_else(windows::core::Error::empty)?;
         name(&differs, || "card compare results".into());
         // SAFETY: the blob's own bytes; the root signature is inside the
-        // shader.
+        // shader. Wine's d3dcompiler_47 can fail here as it does on the
+        // clamp; DXC beside the exe is the same fallback (§ patch 1).
+        let dxc;
         unsafe {
-            let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
+            let bytes: &[u8] = match compiled {
+                Ok(()) => {
+                    let code = code.ok_or_else(windows::core::Error::empty)?;
+                    std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize())
+                }
+                Err(e) => {
+                    if let Some(errors) = &errors {
+                        // SAFETY: the blob's own bytes.
+                        let text = std::slice::from_raw_parts(
+                            errors.GetBufferPointer().cast::<u8>(),
+                            errors.GetBufferSize(),
+                        );
+                        tracing::warn!("card compare: {}", String::from_utf8_lossy(text).trim());
+                    }
+                    tracing::info!(error = %e, "the system compiler refused the card compare; trying DXC");
+                    dxc = crate::indirect::dxc_compile(CARD_COMPARE)?;
+                    &dxc
+                }
+            };
             let root: ID3D12RootSignature = self.device.CreateRootSignature(0, bytes)?;
             let pso: ID3D12PipelineState = self.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&root),

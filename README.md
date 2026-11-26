@@ -1,13 +1,12 @@
 # VIctory on Linux — NVIDIA 8 GB, ready to run
 
 A VIctory build tuned for **8 GB NVIDIA cards on Linux under Proton**, plus the
-three shader fixes that took it from "audio and subtitles only" to the prison
+shader and layer fixes that took it from "audio and subtitles only" to the prison
 cell actually rendering on an RTX 3070.
 
 Based on [`soldsawn/victory-nvidia-8gb`](https://github.com/soldsawn/victory-nvidia-8gb)
 (fxceless/victory-fork `ca8829f`) with its 8 GB preset — a 1080p resolution cap,
-mip dropping, and the async/copy switches — and the DXC clamp, quad-read and
-mesh-index fixes below.
+mip dropping, and the async/copy switches — plus the fixes below.
 
 **This repository contains no game files.** You need your own copy of the title.
 
@@ -79,7 +78,7 @@ plus the Linux runtime settings `VKD3D_CONFIG=descriptor_heap` and
 Override anything by exporting it before `run-linux.sh`; the script does not
 clobber variables you set.
 
-## The three fixes in this tree
+## The fixes in this tree
 
 See [`docs/PATCHES.md`](docs/PATCHES.md). In short:
 
@@ -89,10 +88,21 @@ See [`docs/PATCHES.md`](docs/PATCHES.md). In short:
    `dropped 3790/frame: indirect kind 10: not bounded (no clamp)`.
 2. **Quad reads include helper lanes** — a derivative taken by hand at a
    triangle's edge was the whole value; edges showed as lines on skin, glass
-   and car paint (belobug `094ea1a`).
+   and car paint (belobug `094ea1a`). A helper lane's `v_readfirstlane` also
+   reads its own value now (Neptune_VI `aee44cd`).
 3. **Mesh expanded-primitive indices masked to 9 bits** — GFX10 packs three
    9-bit vertex indices; bit 9/19/29 are edge flags, not index bits
    (zm0kiemedia/Neptune_VI `afbfcb5`).
+4. **Card-compare shader compiles with DXC** — Wine rejects its `Load4`; without
+   it every frame snapshotted ~850 MB of title memory (copy-back 35 MB/frame).
+   With it: ~2.3 MB/frame.
+5. **Typed buffer views use the shader's float format** — integer-format views
+   converted the bits a shader stored (meshlet culling's packed list).
+6. **`v_div_fixup_f32` NaN/sign priority** — `0 / x` and `x / Inf` stay qNaN,
+   not signed zero (Neptune_VI `6ad18d6`).
+7. **Signature rows share one interpolation mode** — an integer element or
+   `SV_IsFrontFace` makes its row `constant`; unread siblings take the used
+   element's mode.
 
 ## Findings
 

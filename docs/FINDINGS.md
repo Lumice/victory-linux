@@ -62,10 +62,24 @@ pool for 13–14 GB; the PC mirrors it).
 
 ## Open defect: head/face
 
-The body renders; the head is a hair/skin blob with no face. It is not a
-dropped draw (the ~347 drops/frame are the ray-tracing builder, which is off).
-Applied so far: quad reads with helper lanes (patch 2), mesh index mask
-(patch 3). Candidates listed in `docs/PATCHES.md`.
+With the Mandy save (straight into a character scene) the body, arms, hands and
+clothes render; the **head mesh is absent** — eyes and teeth (separate meshes)
+draw, so it is not alpha, hair or skin shading. The ~347 drops/frame are the
+ray-tracing builder, which is off. Applied so far: quad reads with helper lanes,
+helper-lane `v_readfirstlane`, mesh index mask, typed-buffer formats, row
+interpolation, `v_div_fixup`. Candidates left in `docs/PATCHES.md`.
+
+## Copy-back and pipeline waits (same evening)
+
+The card-compare shader (patch 4) had never initialised under Wine, so every
+frame snapshotted ~850 MB of title memory: copy back 35 MB/frame, ~150 ms. With
+the DXC fallback it is ~2.3 MB/frame; the frame line dropped to ~600 ms, now
+mostly waiting on host pipelines that are still being made.
+
+`VICTORY_PIPELINE_WAIT_MS=50` (the default budget is 500 ms per frame) reached
+**5.2 fps, 191 ms/frame** in the same scene but dropped ~1,886 pipelines/frame
+and ended in `device removed` (0x887A0005). Not safe until the pipelines that
+never finish are found and fixed.
 
 ## Forks and what each contributes
 

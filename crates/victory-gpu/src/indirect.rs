@@ -251,7 +251,7 @@ fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
 /// beside the executable: Wine's d3dcompiler_47 rejects the clamp's
 /// `InterlockedAdd` (E5005), and without a clamp every indirect draw is
 /// dropped. From VIctory's tree.
-fn dxc_compile(source: &str) -> windows::core::Result<Vec<u8>> {
+pub(crate) fn dxc_compile(source: &str) -> windows::core::Result<Vec<u8>> {
     use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     use windows::core::{Interface, w};
     type Create = unsafe extern "system" fn(

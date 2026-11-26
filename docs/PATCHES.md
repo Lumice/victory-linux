@@ -1,7 +1,7 @@
 # Patches in this tree
 
 Base: `soldsawn/victory-nvidia-8gb` @ `7b7b952` (fxceless/victory-fork
-`ca8829f`). Three changes on top, each small and independent.
+`ca8829f`). Seven changes on top, each small and independent.
 
 ## 1. The indirect-argument clamp compiles with DXC (required for any 3D)
 
@@ -34,15 +34,18 @@ from VIctory's own tree.
 
 ## 2. A pixel's quad is read through quad reads, helper lanes included
 
-**File:** `crates/victory-shader/src/emit/lower.rs` (16 lines)
+**File:** `crates/victory-shader/src/emit/lower.rs` (~40 lines)
 
 At a triangle's edge the quad's other pixels are helper lanes; a read lane
 gives 0 from them, so a derivative taken by hand was the whole value and the
 edges showed as lines on skin, glass and car paint. Adds `helpers_read(quad)`
 (pixel shaders always include helpers) and uses it wherever the old code only
-used quad reads for mesh pipelines.
+used quad reads for mesh pipelines. Also ports `helper_reads_own`: a helper
+lane's `v_readfirstlane` takes its own value, so a waterfall loop no longer
+runs to its limit in helper lanes with a bogus descriptor.
 
-Source: belobug `094ea1a`, also in `byartesao/victory-giga-fork`.
+Source: belobug `094ea1a`, also in `byartesao/victory-giga-fork`; helper-lane
+read from Neptune_VI `aee44cd`/`0601955`.
 
 ## 3. Mesh expanded-primitive vertex indices masked to 9 bits
 
@@ -54,13 +57,53 @@ bits and fed wrong vertices to mesh pipelines (head/face are mesh draws).
 
 Source: `zm0kiemedia/Neptune_VI` `afbfcb5`.
 
+## 4. The card-compare shader compiles with DXC too
+
+**Files:** `crates/victory-gpu/src/host.rs`, `crates/victory-gpu/src/indirect.rs`
+
+The GPU-side compare that gates copy-back is compiled with `D3DCompile` for the
+same reason as the clamp, and Wine's `d3dcompiler_47` rejects it:
+
+```
+card compare: E5005: Method 'Load4' is not defined on type 'RWByteAddressBuffer'
+```
+
+Without it the compare never initialised and the CPU snapshotted title memory
+every frame (~850 MB; copy-back backlog 35 MB/frame). With the DXC fallback the
+copy-back dropped to ~2.3 MB/frame and the scene settled at ~2 fps.
+
+## 5. Typed buffer views use the format the shader declares
+
+**File:** `crates/victory-gpu/src/descriptor/host.rs` (~20 lines)
+
+Translated shaders declare typed buffer loads/stores as 32-bit float. A view in
+an `R32_*INT` format converts values, so a store of an integer's bits as a float
+wrote the integer the float rounds to (zero for most). The view now uses the
+float format of the same width, so bits move unchanged (meshlet culling appends
+packed meshlet numbers through an `R32_UINT` list).
+
+## 6. `v_div_fixup_f32` keeps qNaN below `make_zero`
+
+**File:** `crates/victory-shader/src/emit/lower.rs`
+
+The old select order turned `0 / x` and `x / Inf` (qNaN from
+`v_div_scale_f32` / `v_fma_f32(-Inf, 0, 1)`) into signed zero. The selects now
+follow the ISA priority: NaNs, invalid 0/0 and Inf/Inf, Inf/0 and 0/Inf, then
+signed zero, then the quotient (overflow to signed Inf). Ported from
+Neptune_VI `6ad18d6`.
+
+## 7. Signature rows share one interpolation mode
+
+**File:** `crates/victory-shader/src/emit/shader.rs` (~70 lines, with a test)
+
+DXIL requires every element packed into a signature row to declare the same
+interpolation mode. One integer or `SV_IsFrontFace` element forces the row to
+`constant`; otherwise a used element's mode wins over unread siblings in the
+same row. Without this, a row mixing modes is rejected or misread.
+
 ## Not yet applied (known candidates for the open head/face defect)
 
-- `aee44cd` (Neptune_VI): a helper lane's `v_readfirstlane` reads its own
-  value. soldsawn lowers `v_readfirstlane` through the paired-wave path, so the
-  patch needs a port rather than a cherry-pick.
 - `da1f7e9` (fxceless): textures picked by index looked at again after upload —
   soldsawn already carries this feature (`233a65f`).
-- `6ad18d6` (Neptune_VI): `v_div_fixup_f32` producing ±Infinity.
 - victory-giga: blend-shape skinning and hair programs (named in its README,
   no single commit identified).
