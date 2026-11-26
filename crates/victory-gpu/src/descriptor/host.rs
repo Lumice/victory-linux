@@ -92,6 +92,24 @@ pub(crate) struct HostHeap {
     placed: std::sync::Arc<Mutex<Spans>>,
 }
 
+/// Diagnostics, since the last line (`crate::copystat::log`): why
+/// [`HostHeap::dynamic`] refused a table. 0: fewer slots were free than it
+/// asked (the ring is full: nothing to search); 1: enough were free but a
+/// search for a table no longer had failed since the last release, so none
+/// was made (`too_long`); 2: a search found no run of free slots that long
+/// (the free slots lie apart). 3: tables that got a run lying across the
+/// place the search starts from, which the search missed before it went on
+/// past that place.
+#[cfg(feature = "diagnostics")]
+pub(crate) static DYNAMIC_WHY: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Diagnostics: the fewest free dynamic slots [`HostHeap::dynamic`] saw
+/// since the last line (`u32::MAX`: it was not called).
+#[cfg(feature = "diagnostics")]
+pub(crate) static DYNAMIC_LOW: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(u32::MAX);
+
 /// The spans of every view heap made ([`HostHeap::placed`]), for the
 /// texture code, which has no heap at hand ([`next_start`],
 /// [`first_viewed`]).
@@ -1049,6 +1067,82 @@ fn null_sampler(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     unsafe { host.device.CreateSampler(&desc, at) };
 }
 
+/// Searches `taken` (`0..dynamic`) from `next` for `n` consecutive free dynamic
+/// slots, including free runs straddling `next` (`(cursor..end).chain(0..(cursor + n - 1).min(end))`).
+/// Returns `Ok((first_offset, crossed_cursor))` on success or `Err(cause)`
+/// (`0`: fewer free slots than `n`; `1`: `too_long` shortcut; `2`: fragmented).
+pub(crate) fn dynamic_take(
+    next: &mut u32,
+    taken: &mut [bool],
+    dynamic: u32,
+    free_slots: &std::sync::atomic::AtomicU32,
+    too_long: &std::sync::atomic::AtomicU32,
+    n: u32,
+) -> Result<(u32, bool), usize> {
+    let free = free_slots.load(std::sync::atomic::Ordering::Relaxed);
+    let room = free >= n;
+    let enough = room && n < too_long.load(std::sync::atomic::Ordering::Relaxed);
+    let n_usize = n as usize;
+    // Search from `next` on, then from the start and on past `next` by
+    // n - 1 slots: a free run that lies across `next` is found only
+    // there (the first part sees its end, the second its start; upstream
+    // c1c32819e9). Without that such a table was refused with room for
+    // it, and `too_long` then refused every table as long until the
+    // next release.
+    let (cursor, end) = (*next as usize, dynamic as usize);
+    let starts = (cursor..end).chain(0..(cursor + n_usize - 1).min(end));
+    let mut run = 0;
+    let mut found = None;
+    let mut last = usize::MAX;
+    for (step, at) in starts.enumerate().take(if enough { usize::MAX } else { 0 }) {
+        // A run cannot wrap past the end.
+        if at != last.wrapping_add(1) {
+            run = 0;
+        }
+        last = at;
+        run = if taken[at] { 0 } else { run + 1 };
+        if run == n_usize {
+            found = Some((at + 1 - n_usize, step >= end));
+            break;
+        }
+    }
+    let Some((first, crossed)) = found else {
+        if enough {
+            too_long.fetch_min(n, std::sync::atomic::Ordering::Relaxed);
+        }
+        return Err(if !room {
+            0
+        } else if !enough {
+            1
+        } else {
+            2
+        });
+    };
+    taken[first..first + n_usize].fill(true);
+    free_slots.fetch_sub(n, std::sync::atomic::Ordering::Relaxed);
+    *next = ((first + n_usize) % end) as u32;
+    Ok((first as u32, crossed))
+}
+
+/// Gives back `n` consecutive dynamic slots starting at `at` inside `taken`
+/// and resets `too_long` so future searches are not skipped.
+pub(crate) fn dynamic_release(
+    taken: &mut [bool],
+    dynamic: u32,
+    free_slots: &std::sync::atomic::AtomicU32,
+    too_long: &std::sync::atomic::AtomicU32,
+    at: u32,
+    n: u32,
+) {
+    let end = (at + n).min(dynamic) as usize;
+    if let Some(slots) = taken.get_mut(at as usize..end) {
+        let given = slots.iter().filter(|taken| **taken).count() as u32;
+        free_slots.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
+        too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+        slots.fill(false);
+    }
+}
+
 impl HostHeap {
     /// `n` consecutive free dynamic slots (view heaps only), taken until
     /// [`HostHeap::release`]: the first's index.
@@ -1060,48 +1154,46 @@ impl HostHeap {
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicAsked, 1);
-        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let (next, taken) = &mut *guard;
-        let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n
-            && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
-        let n = n as usize;
-        // Search from `next` on, then from the start.
-        let starts = (*next as usize..self.dynamic as usize).chain(0..*next as usize);
-        let mut run = 0;
-        let mut found = None;
-        let mut last = usize::MAX;
-        for at in starts.take(if enough { DYNAMIC as usize } else { 0 }) {
-            // A run cannot wrap past the end.
-            if at != last.wrapping_add(1) {
-                run = 0;
+        #[cfg(feature = "diagnostics")]
+        DYNAMIC_LOW.fetch_min(
+            self.free.load(std::sync::atomic::Ordering::Relaxed),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        let res = {
+            let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+            let (next, taken) = &mut *guard;
+            dynamic_take(next, taken, self.dynamic, &self.free, &self.too_long, n)
+        };
+        let first = match res {
+            Ok((first, crossed)) => {
+                // Past `next` in the second part: a run across it.
+                #[cfg(feature = "diagnostics")]
+                if crossed {
+                    DYNAMIC_WHY[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                #[cfg(not(feature = "diagnostics"))]
+                let _ = crossed;
+                first
             }
-            last = at;
-            run = if taken[at] { 0 } else { run + 1 };
-            if run == n {
-                found = Some(at + 1 - n);
-                break;
+            Err(cause) => {
+                #[cfg(feature = "diagnostics")]
+                DYNAMIC_WHY[cause].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                #[cfg(not(feature = "diagnostics"))]
+                let _ = cause;
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| tracing::warn!(n, "no free dynamic descriptor slots: a table is not made"));
+                #[cfg(feature = "diagnostics")]
+                {
+                    use crate::copystat::{C, add};
+                    add(C::DynamicRefused, 1);
+                    add(C::DynamicNs, started.elapsed().as_nanos() as u64);
+                }
+                return None;
             }
-        }
-        let Some(first) = found else {
-            if enough {
-                self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
-            }
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!(n, "no free dynamic descriptor slots: a table is not made"));
-            #[cfg(feature = "diagnostics")]
-            {
-                use crate::copystat::{C, add};
-                add(C::DynamicRefused, 1);
-                add(C::DynamicNs, started.elapsed().as_nanos() as u64);
-            }
-            return None;
         };
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
-        taken[first..first + n].fill(true);
-        self.free.fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed);
-        *next = ((first + n) % DYNAMIC as usize) as u32;
-        Some(self.count + first as u32)
+        Some(self.count + first)
     }
 
     /// The title slots this heap has host slots for; fewer than the title's
@@ -1631,13 +1723,7 @@ impl HostHeap {
             return;
         };
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let end = (at + n).min(self.dynamic) as usize;
-        if let Some(slots) = guard.1.get_mut(at as usize..end) {
-            let given = slots.iter().filter(|taken| **taken).count() as u32;
-            self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
-            self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
-            slots.fill(false);
-        }
+        dynamic_release(&mut guard.1, self.dynamic, &self.free, &self.too_long, at, n);
     }
 
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
@@ -3614,6 +3700,94 @@ mod tests {
         // Long after the last table, a write is due at once.
         heap.queue_texture(2, true, false, frame + 3 + TABLED_FRAMES);
         assert_eq!(slots(frame + 3 + TABLED_FRAMES), [2]);
+    }
+
+    #[test]
+    fn a_free_run_across_the_place_the_search_starts_from_is_found() {
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return; // no host GPU
+        };
+        // Slots 0..8 and 8..16 of the ring: the search now starts at 16.
+        assert_eq!((heap.dynamic(8), heap.dynamic(8)), (Some(4), Some(12)));
+        // Everything after them, so that only what is given back is free.
+        let rest = heap.dynamic - 16;
+        assert_eq!(heap.dynamic(rest), Some(4 + 16));
+        // The search starts at 0 again. Slots 0..16 back, then 0..12 taken:
+        // it starts at 12, with 12..16 free.
+        heap.release(4, 16);
+        assert_eq!(heap.dynamic(12), Some(4));
+        // 10..12 back: the free run 10..16 lies across 12. Six slots fit
+        // only there.
+        heap.release(4 + 10, 2);
+        assert_eq!(heap.dynamic(6), Some(4 + 10));
+        // And nothing is found where nothing is.
+        assert_eq!(heap.dynamic(1), None);
+    }
+
+    #[test]
+    fn dynamic_ring_finds_free_run_across_cursor_and_tracks_refusal_causes_on_cpu() {
+        use std::sync::atomic::AtomicU32;
+        let dyn_cap = super::DYNAMIC;
+        let mut taken = vec![false; dyn_cap as usize];
+        let mut next = 0u32;
+        let free = AtomicU32::new(dyn_cap);
+        let too_long = AtomicU32::new(u32::MAX);
+
+        assert_eq!(
+            super::dynamic_take(&mut next, &mut taken, dyn_cap, &free, &too_long, 8),
+            Ok((0, false))
+        );
+        assert_eq!(
+            super::dynamic_take(&mut next, &mut taken, dyn_cap, &free, &too_long, 8),
+            Ok((8, false))
+        );
+        let rest = dyn_cap - 16;
+        assert_eq!(
+            super::dynamic_take(&mut next, &mut taken, dyn_cap, &free, &too_long, rest),
+            Ok((16, false))
+        );
+        assert_eq!(next, 0);
+
+        super::dynamic_release(&mut taken, dyn_cap, &free, &too_long, 0, 16);
+        assert_eq!(
+            super::dynamic_take(&mut next, &mut taken, dyn_cap, &free, &too_long, 12),
+            Ok((0, false))
+        );
+        assert_eq!(next, 12);
+        // Only 4 free slots remain (12..16): room == false -> cause 0.
+        assert_eq!(
+            super::dynamic_take(&mut next, &mut taken, dyn_cap, &free, &too_long, 6),
+            Err(0)
+        );
+
+        // Give back 10..12 so 10..16 is free across cursor 12 (`crossed = true`).
+        super::dynamic_release(&mut taken, dyn_cap, &free, &too_long, 10, 2);
+        assert_eq!(
+            super::dynamic_take(&mut next, &mut taken, dyn_cap, &free, &too_long, 6),
+            Ok((10, true))
+        );
+        assert_eq!(
+            super::dynamic_take(&mut next, &mut taken, dyn_cap, &free, &too_long, 1),
+            Err(0)
+        );
+
+        // Fragmented refusal (cause 2 -> sets too_long) and shortcut refusal (cause 1).
+        super::dynamic_release(&mut taken, dyn_cap, &free, &too_long, 0, 2);
+        super::dynamic_release(&mut taken, dyn_cap, &free, &too_long, 4, 2);
+        assert_eq!(
+            super::dynamic_take(&mut next, &mut taken, dyn_cap, &free, &too_long, 3),
+            Err(2)
+        );
+        assert_eq!(
+            super::dynamic_take(&mut next, &mut taken, dyn_cap, &free, &too_long, 4),
+            Err(1)
+        );
+        // Merging 2..4 resets `too_long` and admits 4 contiguous slots at 0.
+        super::dynamic_release(&mut taken, dyn_cap, &free, &too_long, 2, 2);
+        assert_eq!(
+            super::dynamic_take(&mut next, &mut taken, dyn_cap, &free, &too_long, 4),
+            Ok((0, false))
+        );
     }
 
     #[test]
