@@ -95,6 +95,13 @@ pub(crate) struct Shader {
     /// ([`Shader::walks`]).
     #[cfg(windows)]
     walks: OnceLock<bool>,
+    /// Its result gets the ambient light ([`crate::ambient::PROGRAM`]).
+    #[cfg(windows)]
+    pub(crate) resolves_light: bool,
+    /// It writes the title's reflections for the last time in a frame
+    /// ([`crate::ambient::REFLECTED`]).
+    #[cfg(windows)]
+    pub(crate) ends_reflections: bool,
     #[cfg(all(windows, test))]
     translate_attempts: std::sync::atomic::AtomicU8,
     #[cfg(all(windows, test))]
@@ -157,6 +164,14 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 translate_cv: std::sync::Condvar::new(),
                 #[cfg(windows)]
                 walks: OnceLock::new(),
+                #[cfg(windows)]
+                resolves_light: bytes
+                    .windows(crate::ambient::PROGRAM.len())
+                    .any(|w| w == crate::ambient::PROGRAM),
+                #[cfg(windows)]
+                ends_reflections: bytes
+                    .windows(crate::ambient::REFLECTED.len())
+                    .any(|w| w == crate::ambient::REFLECTED),
                 #[cfg(all(windows, test))]
                 translate_attempts: std::sync::atomic::AtomicU8::new(0),
                 #[cfg(all(windows, test))]
@@ -196,6 +211,8 @@ impl Shader {
             translate_state: Mutex::default(),
             translate_cv: std::sync::Condvar::new(),
             walks: OnceLock::new(),
+            resolves_light: false,
+            ends_reflections: false,
             translate_attempts: std::sync::atomic::AtomicU8::new(0),
             translate_hook: hook,
             translate_override: None,
@@ -218,6 +235,8 @@ impl Shader {
             translate_state: Mutex::default(),
             translate_cv: std::sync::Condvar::new(),
             walks: OnceLock::new(),
+            resolves_light: false,
+            ends_reflections: false,
             translate_attempts: std::sync::atomic::AtomicU8::new(0),
             translate_hook: None,
             translate_override: Some(override_fn),

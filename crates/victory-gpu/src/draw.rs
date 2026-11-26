@@ -2581,6 +2581,120 @@ impl State {
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        self.ambient(list, p);
+    }
+
+    /// `ClearUnorderedAccessViewUint` or `...Float` (`float`): the view the
+    /// title made at `cpu` (its CPU handle; the GPU one names the same view
+    /// in the bound heap) cleared to `values` on the host, through a
+    /// dynamic slot of the bound view heap that the list holds until reset.
+    /// The AMD upscaler DLL clears its buffers and textures this way.
+    /// (After upstream Marvisak/VIctory 0b35b7f.)
+    pub(crate) fn clear_unordered(
+        &mut self,
+        list: &HostList,
+        cpu: u64,
+        values: [u32; 4],
+        float: bool,
+        rects: &[RECT],
+    ) {
+        let Some(view @ View::Unordered(..)) = crate::descriptor::view(cpu) else {
+            once!("an unordered access clear of a slot without a view");
+            return;
+        };
+        let heap = (self.heaps[0] != 0).then(|| crate::descriptor::heap(self.heaps[0] as This));
+        let (Some(heap), Some(host)) = (heap, crate::host::host()) else {
+            once!("an unordered access clear without a bound view heap");
+            return;
+        };
+        let Some(visible) = heap.host() else { return };
+        let Some(slot) = visible.dynamic(1) else {
+            return;
+        };
+        let Some((at, resource)) = host.clear_view().and_then(|at| {
+            visible.make_clear_view(slot, &view, at).map(|resource| (at, resource))
+        }) else {
+            visible.release(slot, 1);
+            once!("an unordered access clear of a view the host cannot make");
+            return;
+        };
+        self.dynamic
+            .push((std::ptr::from_ref(heap) as usize, slot, 1));
+        // What the clear writes to a buffer's host copy goes back to title
+        // memory, as a shader's stores do.
+        self.window = None;
+        list.gather_close();
+        let stores = STORES.replace(true);
+        readable(list, ResourceType::Uav, &view);
+        STORES.set(stores);
+        let _ = self.bind_heaps(list, false);
+        list.keep(&resource);
+        let gpu = visible.gpu_handle(slot);
+        // SAFETY: an open list; both slots view the live resource.
+        unsafe {
+            if float {
+                let values = values.map(f32::from_bits);
+                list.list
+                    .ClearUnorderedAccessViewFloat(gpu, at, &resource, &values, rects);
+            } else {
+                list.list
+                    .ClearUnorderedAccessViewUint(gpu, at, &resource, &values, rects);
+            }
+        }
+    }
+
+    /// After a dispatch of `p`: the ambient light (`crate::ambient`), if it
+    /// is the program that resolves the indirect light or the last that
+    /// writes reflections. If a pass was recorded, the list's heaps, root
+    /// signature and pipeline are ours, so the next draw or dispatch sets
+    /// the title's again.
+    fn ambient(&mut self, list: &HostList, p: &HostPipeline) {
+        if crate::ambient::level().is_none() {
+            return;
+        }
+        let Some(stage) = p
+            .stages
+            .first()
+            .filter(|s| s.shader.resolves_light || s.shader.ends_reflections)
+        else {
+            return;
+        };
+        let view = |kind: ResourceType, (slot, offset): (u8, u32)| {
+            let u = stage.translated().used.iter().find(|u| {
+                u.kind == kind
+                    && u.root == RootType::Table
+                    && (u.slot, u.table_offset_dwords) == (slot, offset)
+            })?;
+            let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(u.slot)) else {
+                return None;
+            };
+            crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4)
+        };
+        let recorded = if stage.shader.resolves_light {
+            match view(ResourceType::Uav, crate::ambient::LIGHT) {
+                Some(View::Unordered(light, ..)) if light != 0 => {
+                    let depth = match view(ResourceType::Srv, crate::ambient::DEPTH) {
+                        Some(View::Shader(r, _)) if r != 0 => Some(r as This),
+                        _ => None,
+                    };
+                    crate::ambient::raise(list, light as This, depth)
+                }
+                _ => {
+                    once!("no ambient light: the light resolve's tables are not as expected");
+                    false
+                }
+            }
+        } else {
+            match view(ResourceType::Uav, crate::ambient::REFLECTIONS) {
+                Some(View::Unordered(r, ..)) if r != 0 => crate::ambient::hold(list, r as This),
+                _ => false,
+            }
+        };
+        if recorded {
+            self.host_pipeline = 0;
+            self.host_roots = [0; 2];
+            self.host_heaps = None;
+        }
     }
 
     /// What a draw or dispatch runs, for the device-removed report
@@ -3115,7 +3229,7 @@ impl State {
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
                         let Some((gpu, to)) = list.scratch(u64::from(size)) else {
-                            host.make_null(index);
+                            host.null_constant_at(index);
                             continue;
                         };
                         list.defer_fill(to, address as *const u8, size as usize);
@@ -3144,7 +3258,11 @@ impl State {
                         }
                     }
                     None => {
-                        host.make_null(index);
+                        if used.is_some_and(|u| u.kind == ResourceType::Cbv) {
+                            host.null_constant_at(index);
+                        } else {
+                            host.make_null(index);
+                        }
                         if used.is_some() {
                             once!(slot, "a table entry without a view");
                         }
@@ -3707,6 +3825,7 @@ impl State {
         // back (`crate::indirect`).
         if kind == DISPATCH {
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            self.ambient(list, p);
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
@@ -5360,5 +5479,141 @@ void main() {
         unsafe {
             assert_ne!(VirtualFree(heap_mem.cast(), 0, MEM_RELEASE), 0);
         }
+    }
+
+    /// `clear_unordered` clears a uint buffer UAV (`ClearUnorderedAccessViewUint`,
+    /// written back to title memory) and a float 2D texture UAV
+    /// (`ClearUnorderedAccessViewFloat`).
+    #[test]
+    fn clear_unordered_clears_uint_buffer_and_float_texture() {
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32G32B32A32_FLOAT,
+        };
+
+        let Some(host) = crate::host::test_host() else {
+            return;
+        };
+        crate::host::verify_test_adapter(host, "clear_unordered_clears_uint_buffer_and_float_texture");
+
+        let vh = crate::descriptor::test_create_heap(0, 8, 0, 0);
+        let heap = crate::descriptor::heap(vh);
+        let h_buf = heap.handle(0).expect("buffer UAV handle");
+        let h_tex = heap.handle(1).expect("texture UAV handle");
+
+        let buf = crate::resource::test_uav_buffer(256);
+        let (buf_ptr, buf_len) = crate::resource::buffer_bytes(buf).expect("title buffer bytes");
+        assert_eq!(buf_len, 256);
+        // SAFETY: committed title buffer of 256 bytes, exclusively ours in this test.
+        unsafe { std::ptr::write_bytes(buf_ptr, 0x11, 256) };
+        let tex = crate::resource::test_uav_texture(4, 4, DXGI_FORMAT_R32G32B32A32_FLOAT.0 as u32);
+
+        let uav_words = |desc: &D3D12_UNORDERED_ACCESS_VIEW_DESC| -> [u32; 10] {
+            const _: () = assert!(size_of::<D3D12_UNORDERED_ACCESS_VIEW_DESC>() == size_of::<[u32; 10]>());
+            // SAFETY: layout-identical 40-byte UAV description.
+            unsafe { std::ptr::from_ref(desc).cast::<[u32; 10]>().read_unaligned() }
+        };
+        let buf_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_UAV {
+                    FirstElement: 0,
+                    NumElements: 64,
+                    StructureByteStride: 0,
+                    CounterOffsetInBytes: 0,
+                    Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                },
+            },
+        };
+        let tex_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+            ..Default::default()
+        };
+        crate::descriptor::create_uav(std::ptr::null(), buf, std::ptr::null(), &uav_words(&buf_desc), h_buf);
+        crate::descriptor::create_uav(std::ptr::null(), tex, std::ptr::null(), &uav_words(&tex_desc), h_tex);
+
+        let list = host.new_list().expect("clear list");
+        let mut state = State::default();
+        state.set_heaps(&[vh]);
+        state.clear_unordered(&list, h_buf, [0xDEAD_BEEF; 4], false, &[]);
+        let float_bits = [1.25f32, -2.5f32, 0.5f32, 1.0f32].map(f32::to_bits);
+        state.clear_unordered(&list, h_tex, float_bits, true, &[]);
+        list.close();
+        host.execute(&[&list]);
+        // Wait for any deferred copy-back / GPU execution to finish (execute is synchronous).
+        // SAFETY: plain device query after execute.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+
+        // Check title buffer received the uint clear write-back.
+        // SAFETY: `buf_ptr` covers 256 bytes of committed test buffer.
+        let cleared_words = unsafe { std::slice::from_raw_parts(buf_ptr.cast::<u32>(), 64) };
+        assert!(
+            cleared_words.iter().all(|&w| w == 0xDEAD_BEEF),
+            "expected buffer UAV uint clear 0xdeadbeef, got {:#x}",
+            cleared_words[0]
+        );
+
+        // Read back the host texture copy to verify the float clear values.
+        let host_tex = crate::resource::host_resource(tex).expect("host texture copy");
+        let readback = host.read_back_buffer(1024).expect("texture readback");
+        let rb_list = host.new_list().expect("readback list");
+        let barrier = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                    pResource: std::mem::ManuallyDrop::new(Some(host_tex.clone())),
+                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                }),
+            },
+        };
+        // SAFETY: open list; `host_tex` was transitioned to UNORDERED_ACCESS by `clear_unordered`.
+        unsafe {
+            rb_list.list.ResourceBarrier(&[barrier]);
+            let dst = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some(readback.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                            Width: 4,
+                            Height: 4,
+                            Depth: 1,
+                            RowPitch: 256,
+                        },
+                    },
+                },
+            };
+            let src = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some(host_tex.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            rb_list.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+        }
+        rb_list.close();
+        host.execute(&[&rb_list]);
+        // SAFETY: `host.execute` completed; map first texel row.
+        unsafe {
+            let mut mapped = std::ptr::null_mut();
+            readback
+                .Map(0, Some(&D3D12_RANGE { Begin: 0, End: 64 }), Some(&mut mapped))
+                .expect("map texture readback");
+            let rgba = std::slice::from_raw_parts(mapped.cast::<f32>(), 4);
+            assert_eq!(rgba, [1.25f32, -2.5f32, 0.5f32, 1.0f32]);
+            readback.Unmap(0, None);
+        }
+
+        state.tables_done();
+        drop(list);
+        drop(rb_list);
+        crate::resource::test_release_resource(buf);
+        crate::resource::test_release_resource(tex);
+        crate::descriptor::test_release_heap(vh);
     }
 }

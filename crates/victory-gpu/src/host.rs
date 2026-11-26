@@ -891,6 +891,39 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
 }
 
 #[cfg(test)]
+pub(crate) fn verify_test_adapter(host: &Host, test_name: &str) {
+    // SAFETY: plain DXGI adapter query on a live device LUID.
+    let (luid, desc) = unsafe {
+        let luid = host.device.GetAdapterLuid();
+        let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))
+            .expect("DXGI factory for test adapter check");
+        let desc = factory
+            .EnumAdapterByLuid::<IDXGIAdapter1>(luid)
+            .expect("adapter for host device LUID")
+            .GetDesc1()
+            .expect("DXGI adapter description");
+        (luid, desc)
+    };
+    let name_len = desc
+        .Description
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(desc.Description.len());
+    let adapter_name = String::from_utf16_lossy(&desc.Description[..name_len]);
+    eprintln!(
+        "{test_name}: D3D12 adapter={adapter_name:?} vendor={:#06x} device={:#06x} luid=({:#x},{:#x}) flags={:#x}",
+        desc.VendorId, desc.DeviceId, luid.HighPart, luid.LowPart, desc.Flags
+    );
+    if std::env::var_os("VICTORY_TEST_ON_CARD").is_some_and(|v| v == "1") {
+        assert_eq!(
+            desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32,
+            0,
+            "{test_name} ran on software adapter {adapter_name:?} under VICTORY_TEST_ON_CARD=1"
+        );
+    }
+}
+
+#[cfg(test)]
 mod tests {
     #[test]
     fn sparse_copies_preserve_islands_and_observe_remaps() {
@@ -2786,6 +2819,8 @@ struct Deferred {
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
     kept: Vec<windows::core::IUnknown>,
+    /// Shared Rust leases kept alive until the list is reset.
+    leases: Vec<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
     refreshed: std::collections::HashSet<(usize, usize, usize)>,
@@ -6823,6 +6858,30 @@ impl Host {
         }
     }
 
+    /// CPU-only UAV descriptor for this recording thread. It can be reused
+    /// once the clear has been recorded. Other threads may still be preparing
+    /// older lists when this thread records its next clear.
+    pub(crate) fn clear_view(&self) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+        thread_local! {
+            static HEAP: std::cell::OnceCell<Option<ID3D12DescriptorHeap>> =
+                const { std::cell::OnceCell::new() };
+        }
+        HEAP.with(|slot| {
+            let heap = slot.get_or_init(|| {
+                // SAFETY: the device is live and the description is initialized.
+                unsafe {
+                    self.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        NumDescriptors: 1,
+                        ..Default::default()
+                    })
+                }.ok()
+            }).as_ref()?;
+            // SAFETY: the thread owns the heap throughout recording.
+            Some(unsafe { heap.GetCPUDescriptorHandleForHeapStart() })
+        })
+    }
+
     /// A host depth view of `resource`, valid until it is recorded.
     pub(crate) fn dsv(
         &self,
@@ -7523,6 +7582,7 @@ impl HostList {
             if !(deferred.copies.is_empty()
                 && deferred.uploads.is_empty()
                 && deferred.kept.is_empty()
+                && deferred.leases.is_empty()
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
                 && deferred.backs.is_empty())
@@ -7912,6 +7972,11 @@ impl HostList {
         if let Ok(object) = object.cast::<windows::core::IUnknown>() {
             self.deferred().kept.push(object);
         }
+    }
+
+    /// Keeps a shared Rust lease alive until the list is reset or dropped.
+    pub(crate) fn keep_lease(&self, lease: std::sync::Arc<dyn std::any::Any + Send + Sync>) {
+        self.deferred().leases.push(lease);
     }
 
     /// Whether this is the first time since the reset that the list asks
