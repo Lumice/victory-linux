@@ -572,6 +572,18 @@ static RANGES: std::sync::Mutex<Option<std::collections::HashMap<usize, (u64, Ra
 /// keeps (`VICTORY_HEAP_PASS_MARKED`; nothing while that is unset).
 type Marked = crate::heap_pass::Picked<std::sync::Arc<crate::shadow::Shadow>>;
 static MARKED: std::sync::Mutex<Option<std::collections::HashMap<usize, Marked>>> = std::sync::Mutex::new(None);
+#[cfg(test)]
+static TEST_BEFORE_MARKED_MIRROR: std::sync::Mutex<Option<std::sync::Arc<dyn Fn(u32) + Send + Sync>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn set_test_before_marked_mirror_hook(
+    hook: Option<std::sync::Arc<dyn Fn(u32) + Send + Sync>>,
+) {
+    *TEST_BEFORE_MARKED_MIRROR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = hook;
+}
 pub(crate) static HEAP_BUFFER_MICROS: AtomicU64 = AtomicU64::new(0);
 /// Of [`HEAP_BUFFER_MICROS`], the microseconds of the pass over textures
 /// picked by index that runs inside it (`heap_textures`), and the buffer
@@ -1868,23 +1880,34 @@ impl State {
                 ranges.forget(index);
                 continue;
             };
-            // Read fault-safely before the slot is made: a placed descriptor page
-            // temporarily inaccessible retains an `orphans(..., None)` marker and
-            // clears its host view/fingerprint without losing `buffers` membership,
-            // so restored read access rediscovers even unchanged descriptor bytes.
-            let Some(record) = crate::descriptor::try_record_at(handle) else {
-                let in_host = host.clear_unreadable(index);
-                if ranges.is_tracked(index) || in_host {
-                    ranges.orphan(index, None, None);
-                } else {
-                    ranges.forget(index);
+            let was_tracked = ranges.is_tracked(index);
+            let prev_record = ranges.record_of(index);
+            #[cfg(test)]
+            if let Some(hook) = TEST_BEFORE_MARKED_MIRROR
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+            {
+                hook(index);
+            }
+            // Read and mirror fault-safely under one `made` lock acquisition: a
+            // temporarily inaccessible page keeps an `orphans(..., None)` marker
+            // even if access vanished between `plan()` and `mirror_record()`.
+            let (record, view) = match host.mirror_record(index, handle, true) {
+                crate::descriptor::host::MirrorRecord::Unreadable { tracked_buffer } => {
+                    if was_tracked || tracked_buffer {
+                        ranges.orphan(index, None, None);
+                    } else {
+                        ranges.forget(index);
+                    }
+                    continue;
                 }
-                continue;
+                crate::descriptor::host::MirrorRecord::Readable { record, view } => (record, view),
             };
             let entry = crate::descriptor::record_entry(record);
-            same += u64::from(ranges.record_of(index) == Some(record));
+            same += u64::from(prev_record == Some(record));
             ranges.forget(index);
-            let Some(view) = host.mirror(index, handle, true) else {
+            let Some(view) = view else {
                 continue;
             };
             // Every 64 views while the device lives (a cheap query).
@@ -4099,21 +4122,27 @@ mod tests {
         const SLOTS_PER_PAGE: usize = PAGE / 32;
         const HEAP_SLOTS: u32 = (2 * SLOTS_PER_PAGE) as u32;
         const READ_SLOTS: &str = r#"
-#define RS "DescriptorTable(SRV(t0)), DescriptorTable(SRV(t1)), UAV(u0)"
+#define RS "RootConstants(num32BitConstants=1, b0), DescriptorTable(SRV(t0)), DescriptorTable(SRV(t1)), SRV(t2), UAV(u0)"
+cbuffer Args : register(b0) { uint slot1_byte_offset; }
 ByteAddressBuffer src0 : register(t0);
 ByteAddressBuffer src1 : register(t1);
+ByteAddressBuffer strides : register(t2);
 RWByteAddressBuffer dst : register(u0);
 [RootSignature(RS)]
 [numthreads(1, 1, 1)]
 void main() {
     dst.Store(0, src0.Load(0));
     dst.Store(4, src1.Load(0));
+    dst.Store(8, strides.Load(0));
+    dst.Store(12, strides.Load(slot1_byte_offset));
 }
 "#;
         struct MarkedReset;
         impl Drop for MarkedReset {
             fn drop(&mut self) {
                 crate::heap_pass::TEST_FORCE_MARKED.store(0, Ordering::Relaxed);
+                crate::descriptor::host::set_test_clear_unreadable_hook(None);
+                set_test_before_marked_mirror_hook(None);
             }
         }
         let _reset = MarkedReset;
@@ -4307,7 +4336,7 @@ void main() {
         let mut state = State::default();
         state.set_heaps(&[h]);
 
-        let run_pass_and_read = |mode: u8, val_a: u32, val_b: u32, pass_only: bool| -> [u32; 2] {
+        let run_pass_and_read = |mode: u8, val_a: u32, val_b: u32, pass_only: bool| -> [u32; 4] {
             crate::heap_pass::TEST_FORCE_MARKED.store(mode, Ordering::Relaxed);
             // SAFETY: writing within private committed buffers `buf_a` and `buf_b`.
             unsafe {
@@ -4316,17 +4345,20 @@ void main() {
             }
             crate::frame::bump_for_test();
             let list = host.new_list().unwrap();
-            assert!(state.heap_buffers(&list).is_some());
+            let strides_gpu = state.heap_buffers(&list).expect("heap_buffers strides SRV");
             if !pass_only {
                 let heaps = [Some(host_heap.heap.clone())];
-                // SAFETY: open list, live heap, root signature, PSO, and UAV output buffer.
+                // SAFETY: open list, live heap, root signature, PSO, strides SRV, and UAV output buffer.
                 unsafe {
                     list.list.SetDescriptorHeaps(&heaps);
                     list.list.SetComputeRootSignature(&root);
                     list.list.SetPipelineState(&pso);
-                    list.list.SetComputeRootDescriptorTable(0, host_heap.gpu_handle(0));
-                    list.list.SetComputeRootDescriptorTable(1, host_heap.gpu_handle(SLOTS_PER_PAGE as u32));
-                    list.list.SetComputeRootUnorderedAccessView(2, uav_out.GetGPUVirtualAddress());
+                    list.list.SetComputeRoot32BitConstant(0, (SLOTS_PER_PAGE * 4) as u32, 0);
+                    list.list.SetComputeRootDescriptorTable(1, host_heap.gpu_handle(0));
+                    list.list
+                        .SetComputeRootDescriptorTable(2, host_heap.gpu_handle(SLOTS_PER_PAGE as u32));
+                    list.list.SetComputeRootShaderResourceView(3, strides_gpu);
+                    list.list.SetComputeRootUnorderedAccessView(4, uav_out.GetGPUVirtualAddress());
                     list.list.Dispatch(1, 1, 1);
                 }
             }
@@ -4334,12 +4366,12 @@ void main() {
             host.execute(&[&list]);
             assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
             if pass_only {
-                return [0, 0];
+                return [0; 4];
             }
             let copy_list = host.new_list().unwrap();
             // SAFETY: previous execute decayed `uav_out` back to COMMON for readback.
             unsafe {
-                copy_list.list.CopyBufferRegion(&readback, 0, &uav_out, 0, 8);
+                copy_list.list.CopyBufferRegion(&readback, 0, &uav_out, 0, 16);
             }
             copy_list.close();
             host.execute(&[&copy_list]);
@@ -4347,18 +4379,27 @@ void main() {
             // SAFETY: 16-byte readback completed and fenced.
             unsafe {
                 readback.Map(0, None, Some(&mut mapped)).unwrap();
-                let words = mapped.cast::<[u32; 2]>().read_unaligned();
+                let words = mapped.cast::<[u32; 4]>().read_unaligned();
                 readback.Unmap(0, None);
                 words
             }
         };
 
         // Parity between marked (`2`) and unmarked (`1`) passes.
-        assert_eq!(run_pass_and_read(2, 0x1111_0001, 0x2222_0002, false), [0x1111_0001, 0x2222_0002]);
+        assert_eq!(
+            run_pass_and_read(2, 0x1111_0001, 0x2222_0002, false),
+            [0x1111_0001, 0x2222_0002, 1, 1]
+        );
         assert!(host_heap.made(0));
         assert!(host_heap.made(SLOTS_PER_PAGE as u32));
-        assert_eq!(run_pass_and_read(1, 0x3333_0003, 0x4444_0004, false), [0x3333_0003, 0x4444_0004]);
-        assert_eq!(run_pass_and_read(2, 0x5555_0005, 0x6666_0006, false), [0x5555_0005, 0x6666_0006]);
+        assert_eq!(
+            run_pass_and_read(1, 0x3333_0003, 0x4444_0004, false),
+            [0x3333_0003, 0x4444_0004, 1, 1]
+        );
+        assert_eq!(
+            run_pass_and_read(2, 0x5555_0005, 0x6666_0006, false),
+            [0x5555_0005, 0x6666_0006, 1, 1]
+        );
 
         // Releasing tabled resource triggers `descriptor::forget` -> next marked pass unmakes slot 2.
         crate::heap_pass::TEST_FORCE_MARKED.store(2, Ordering::Relaxed);
@@ -4384,7 +4425,8 @@ void main() {
         let while_noaccess = run_pass_and_read(2, 0x7777_0007, 0x8888_0008, false);
         assert!(host_heap.made(0));
         assert!(!host_heap.made(SLOTS_PER_PAGE as u32), "inaccessible slot must read null");
-        assert_eq!(while_noaccess, [0x7777_0007, 0]);
+        assert_eq!(host_heap.stride_at(SLOTS_PER_PAGE as u32), Some(0));
+        assert_eq!(while_noaccess, [0x7777_0007, 0, 1, 0]);
         // SAFETY: restores read/write protection on unchanged page 2 descriptor bytes.
         unsafe {
             assert_ne!(VirtualProtect(heap_mem.add(PAGE).cast(), PAGE, PAGE_READWRITE, &mut old_prot), 0);
@@ -4394,10 +4436,14 @@ void main() {
             host_heap.made(SLOTS_PER_PAGE as u32),
             "marked pass must recover unchanged descriptor after restored access without rewrite"
         );
-        assert_eq!(after_restore_marked, [0x1212_0001, 0x3434_0002]);
+        assert_eq!(host_heap.stride_at(SLOTS_PER_PAGE as u32), Some(1));
+        assert_eq!(after_restore_marked, [0x1212_0001, 0x3434_0002, 1, 1]);
 
         // Unmarked pass (`mode = 1`) must also recover unchanged descriptor bytes across `PAGE_NOACCESS` -> `PAGE_READWRITE`.
-        assert_eq!(run_pass_and_read(1, 0x3535_0003, 0x4646_0004, false), [0x3535_0003, 0x4646_0004]);
+        assert_eq!(
+            run_pass_and_read(1, 0x3535_0003, 0x4646_0004, false),
+            [0x3535_0003, 0x4646_0004, 1, 1]
+        );
         // SAFETY: protects page 2 while unmarked pass runs 17 passes (crossing `passes % 16 == 0`).
         unsafe {
             assert_ne!(VirtualProtect(heap_mem.add(PAGE).cast(), PAGE, PAGE_NOACCESS, &mut old_prot), 0);
@@ -4409,8 +4455,12 @@ void main() {
             assert!(state.heap_buffers(&list).is_some());
             list.close();
         }
-        assert_eq!(run_pass_and_read(1, 0x5656_0005, 0x6767_0006, false), [0x5656_0005, 0]);
+        assert_eq!(
+            run_pass_and_read(1, 0x5656_0005, 0x6767_0006, false),
+            [0x5656_0005, 0, 1, 0]
+        );
         assert!(!host_heap.made(SLOTS_PER_PAGE as u32));
+        assert_eq!(host_heap.stride_at(SLOTS_PER_PAGE as u32), Some(0));
         // SAFETY: restores read/write protection on unchanged page 2 descriptor bytes.
         unsafe {
             assert_ne!(VirtualProtect(heap_mem.add(PAGE).cast(), PAGE, PAGE_READWRITE, &mut old_prot), 0);
@@ -4425,8 +4475,138 @@ void main() {
             host_heap.made(SLOTS_PER_PAGE as u32),
             "unmarked pass must recover unchanged descriptor on 16-pass scan after restored access"
         );
-        assert_eq!(run_pass_and_read(1, 0x7878_0007, 0x8989_0008, false), [0x7878_0007, 0x8989_0008]);
-        assert_eq!(run_pass_and_read(2, 0x7979_0009, 0x8A8A_000A, false), [0x7979_0009, 0x8A8A_000A]);
+        assert_eq!(host_heap.stride_at(SLOTS_PER_PAGE as u32), Some(1));
+        assert_eq!(
+            run_pass_and_read(1, 0x7878_0007, 0x8989_0008, false),
+            [0x7878_0007, 0x8989_0008, 1, 1]
+        );
+        assert_eq!(
+            run_pass_and_read(2, 0x7979_0009, 0x8A8A_000A, false),
+            [0x7979_0009, 0x8A8A_000A, 1, 1]
+        );
+
+        // Concurrent `clear_unreadable` vs `mirror` stride race: pausing inside `clear_unreadable`
+        // must serialize against a remirror on another thread so `stride_at` is never overwritten with 0.
+        {
+            use std::sync::{Arc, Condvar, Mutex};
+            use std::sync::atomic::AtomicBool;
+            use std::time::{Duration, Instant};
+
+            let entered = Arc::new(AtomicBool::new(false));
+            let release = Arc::new((Mutex::new(false), Condvar::new()));
+            crate::descriptor::host::set_test_clear_unreadable_hook(Some(Arc::new({
+                let entered = entered.clone();
+                let release = release.clone();
+                move |idx| {
+                    if idx == SLOTS_PER_PAGE as u32 {
+                        entered.store(true, Ordering::Release);
+                        let mut ok = release.0.lock().unwrap();
+                        let t0 = Instant::now();
+                        while !*ok && t0.elapsed() < Duration::from_secs(5) {
+                            ok = release.1.wait_timeout(ok, Duration::from_secs(1)).unwrap().0;
+                        }
+                    }
+                }
+            })));
+            std::thread::scope(|scope| {
+                let clear_t = scope.spawn(|| {
+                    assert!(host_heap.clear_unreadable(SLOTS_PER_PAGE as u32));
+                });
+                let wait_t = Instant::now();
+                while !entered.load(Ordering::Acquire) && wait_t.elapsed() < Duration::from_secs(5) {
+                    std::thread::yield_now();
+                }
+                assert!(entered.load(Ordering::Acquire));
+
+                let handle = slot_handle(SLOTS_PER_PAGE);
+                let mirror_t = scope.spawn(move || {
+                    host_heap.mirror(SLOTS_PER_PAGE as u32, handle, true)
+                });
+                std::thread::sleep(Duration::from_millis(15));
+                *release.0.lock().unwrap() = true;
+                release.1.notify_all();
+                clear_t.join().unwrap();
+                assert!(mirror_t.join().unwrap().is_some());
+            });
+            crate::descriptor::host::set_test_clear_unreadable_hook(None);
+            assert!(host_heap.made(SLOTS_PER_PAGE as u32));
+            assert_eq!(host_heap.stride_at(SLOTS_PER_PAGE as u32), Some(1));
+            assert_eq!(
+                run_pass_and_read(2, 0xAAAA_1001, 0xBBBB_2002, false),
+                [0xAAAA_1001, 0xBBBB_2002, 1, 1]
+            );
+        }
+
+        // Second-read gap: page becomes `PAGE_NOACCESS` AFTER `plan()` read it and right BEFORE
+        // `mirror_record()`. Must keep orphan tracking and recover in ONE pass when access returns.
+        {
+            use std::sync::Arc;
+            use std::sync::atomic::AtomicBool;
+
+            let flipped = Arc::new(AtomicBool::new(false));
+            set_test_before_marked_mirror_hook(Some(Arc::new({
+                let flipped = flipped.clone();
+                let target = heap_mem as usize + PAGE;
+                move |idx| {
+                    if idx == SLOTS_PER_PAGE as u32
+                        && !flipped.swap(true, Ordering::AcqRel)
+                    {
+                        let mut prev = 0u32;
+                        // SAFETY: protects second page of private heap allocation mid-pass.
+                        unsafe {
+                            assert_ne!(VirtualProtect(target as *mut _, PAGE, PAGE_NOACCESS, &mut prev), 0);
+                        }
+                    }
+                }
+            })));
+            // `changed` queue entry triggered when page 2 is still readable for `plan()`
+            // using a distinct `NumElements` so `made[SLOTS_PER_PAGE] != key`.
+            let srv_gap = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_SRV {
+                        FirstElement: 0,
+                        NumElements: (PAGE / 4 - 1) as u32,
+                        StructureByteStride: 0,
+                        Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                    },
+                },
+            };
+            let mut desc_b_gap = [0u32; 16];
+            // SAFETY: `D3D12_SHADER_RESOURCE_VIEW_DESC` fits in 40 bytes (`[u32; 10]`).
+            desc_b_gap[..10].copy_from_slice(&unsafe {
+                std::ptr::from_ref(&srv_gap).cast::<[u32; 10]>().read_unaligned()
+            });
+            desc_b_gap[10] = buf_b as u64 as u32;
+            desc_b_gap[11] = ((buf_b as u64) >> 32) as u32;
+            crate::descriptor::create_placed_srv(
+                std::ptr::null(),
+                &placed_res_desc,
+                &desc_b_gap,
+                slot_handle(SLOTS_PER_PAGE),
+            );
+            let gap_noaccess = run_pass_and_read(2, 0xCCCC_3003, 0xDDDD_4004, false);
+            set_test_before_marked_mirror_hook(None);
+            assert!(flipped.load(Ordering::Acquire));
+            assert!(!host_heap.made(SLOTS_PER_PAGE as u32));
+            assert_eq!(host_heap.stride_at(SLOTS_PER_PAGE as u32), Some(0));
+            assert_eq!(gap_noaccess, [0xCCCC_3003, 0, 1, 0]);
+
+            // Restore read access WITHOUT rewriting descriptor bytes and verify 1-pass recovery.
+            // SAFETY: restores read/write protection on unchanged page 2 descriptor bytes.
+            unsafe {
+                assert_ne!(VirtualProtect(heap_mem.add(PAGE).cast(), PAGE, PAGE_READWRITE, &mut old_prot), 0);
+            }
+            let gap_recovered = run_pass_and_read(2, 0xEEEE_5005, 0xFFFF_6006, false);
+            assert!(
+                host_heap.made(SLOTS_PER_PAGE as u32),
+                "second-read unreadable slot must recover in a single pass once readable"
+            );
+            assert_eq!(host_heap.stride_at(SLOTS_PER_PAGE as u32), Some(1));
+            assert_eq!(gap_recovered, [0xEEEE_5005, 0xFFFF_6006, 1, 1]);
+        }
 
         // Decommit page 2 (slot `SLOTS_PER_PAGE`) and advance through `FULL_EVERY` (256) passes without fault.
         // SAFETY: decommits second page of our private heap allocation.
@@ -4443,7 +4623,8 @@ void main() {
         let after_decommit = run_pass_and_read(2, 0x7777_0007, 0x8888_0008, false);
         assert!(host_heap.made(0));
         assert!(!host_heap.made(SLOTS_PER_PAGE as u32), "decommitted page 2 slot must be cleared without fault");
-        assert_eq!(after_decommit, [0x7777_0007, 0], "decommitted page 2 slot reads zero");
+        assert_eq!(host_heap.stride_at(SLOTS_PER_PAGE as u32), Some(0));
+        assert_eq!(after_decommit, [0x7777_0007, 0, 1, 0], "decommitted page 2 slot reads zero");
 
         // Recommit page 2 (zeroed memory `[0; 3]`): marked pass cleanly drops it, and copying
         // IDENTICAL original `scratch` bytes + `sync_heaps` still re-mirrors it because `copied` was cleared.
@@ -4463,7 +4644,10 @@ void main() {
             std::ptr::copy_nonoverlapping(scratch.as_ptr(), heap_mem.add(PAGE), 32);
         }
         crate::descriptor::sync_heaps();
-        assert_eq!(run_pass_and_read(2, 0x8888_0008, 0x9999_0009, false), [0x8888_0008, 0x9999_0009]);
+        assert_eq!(
+            run_pass_and_read(2, 0x8888_0008, 0x9999_0009, false),
+            [0x8888_0008, 0x9999_0009, 1, 1]
+        );
 
         // Place orphan buffer view in slot 1 before registering `buf_orphan`, then test
         // rewritten placed descriptor (`scratch2`) + advance across `ORPHANS_EVERY` (16).
@@ -4512,7 +4696,10 @@ void main() {
         }
         assert!(host_heap.made(1), "orphan slot must be picked up by pass 16");
         assert!(host_heap.made(SLOTS_PER_PAGE as u32), "recommitted page 2 slot must recover after sync_heaps");
-        assert_eq!(run_pass_and_read(2, 0x9999_0009, 0xAAAA_000A, false), [0x9999_0009, 0xBBBB_000B]);
+        assert_eq!(
+            run_pass_and_read(2, 0x9999_0009, 0xAAAA_000A, false),
+            [0x9999_0009, 0xBBBB_000B, 1, 1]
+        );
 
         // Clean up static test state, shadow entries, descriptor heap, and allocations.
         if let Some(map) = MARKED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
@@ -4548,6 +4735,7 @@ void main() {
             fn drop(&mut self) {
                 FAIL_BIND_HEAPS.with(|c| c.set(0));
                 crate::descriptor::host::FAIL_HOST_HEAP_NEW.with(|c| c.set(0));
+                crate::descriptor::host::FAIL_HOST_HEAP_STRIDES.with(|c| c.set(0));
             }
         }
         let _reset = FailMaskReset;
@@ -4688,8 +4876,29 @@ void main() {
             assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
         }
 
-        // Transient failure INSIDE `HostHeap::new` must NOT poison `Heap::host` or
-        // `get_or_try_init_heap`, and must preserve queued `pending` descriptor writes.
+        // Transient failure INSIDE `HostHeap::new` (both full-heap and stride
+        // upload-buffer failure) must NOT poison `Heap::host` or
+        // `get_or_try_init_heap`, and must preserve queued `pending` writes
+        // so retry binds a working stride SRV and reads the pending descriptor.
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        let retry_page = crate::watch::PAGE;
+        // SAFETY: private write-watched buffer released at the end of the test.
+        let retry_buf = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                retry_page,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        } as *mut u8;
+        assert!(!retry_buf.is_null());
+        // SAFETY: writes within private committed page.
+        unsafe { retry_buf.cast::<u32>().write_volatile(0xCAFE_1234) };
+        crate::shadow::register_buffer(retry_buf as usize, retry_buf as u64, retry_page as u64, false);
+
         let vh_retry = crate::descriptor::test_create_heap(0, 64, 0, 0);
         let sh_retry = crate::descriptor::test_create_heap(1, 16, 0, 0);
         let srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -4698,7 +4907,7 @@ void main() {
             Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
             Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
                 Buffer: D3D12_BUFFER_SRV {
-                    NumElements: 4,
+                    NumElements: (retry_page / 4) as u32,
                     Flags: D3D12_BUFFER_SRV_FLAG_RAW,
                     ..Default::default()
                 },
@@ -4711,13 +4920,14 @@ void main() {
         };
         let mut fake_buf_desc = [0u32; 14];
         fake_buf_desc[0] = 1;
-        fake_buf_desc[4] = 64;
+        fake_buf_desc[4] = retry_page as u32;
         fake_buf_desc[6] = 1;
         fake_buf_desc[7] = 1 | (1 << 16);
         fake_buf_desc[11] = 1;
         let mut desc16 = [0u32; 16];
         desc16[..10].copy_from_slice(&srv_words);
-        desc16[10] = 0x1000;
+        desc16[10] = retry_buf as u64 as u32;
+        desc16[11] = ((retry_buf as u64) >> 32) as u32;
         let pending_handle = crate::descriptor::heap(vh_retry).handle(0).unwrap();
         crate::descriptor::create_placed_srv(std::ptr::null(), &fake_buf_desc, &desc16, pending_handle);
 
@@ -4731,16 +4941,138 @@ void main() {
         );
         assert_eq!(retry_state.host_heaps, None);
         assert_eq!(crate::descriptor::host::FAIL_HOST_HEAP_NEW.with(|c| c.get()), 0);
+
+        crate::descriptor::host::FAIL_HOST_HEAP_STRIDES.with(|c| c.set(1));
+        assert!(
+            !retry_state.bind(&retry_list, &cs, true),
+            "partial stride upload-buffer failure must not cache a strides=None HostHeap"
+        );
+        assert_eq!(retry_state.host_heaps, None);
+        assert_eq!(crate::descriptor::host::FAIL_HOST_HEAP_STRIDES.with(|c| c.get()), 0);
+
         assert!(
             retry_state.bind(&retry_list, &cs, true),
-            "retry after HostHeap::new transient failure must succeed without permanent None cache"
+            "retry after transient heap and stride failures must succeed without permanent None cache"
         );
         assert_eq!(retry_state.host_heaps, Some([vh_retry as usize, sh_retry as usize]));
-        record_op(&retry_list, true);
+        crate::frame::bump_for_test();
+        let strides_gpu = retry_state
+            .heap_buffers(&retry_list)
+            .expect("recovered view heap must expose a valid strides SRV");
+        assert_ne!(strides_gpu, 0);
+        let retry_host_heap = crate::descriptor::heap(vh_retry)
+            .host()
+            .expect("host view heap after retry");
+        assert!(
+            retry_host_heap.made(0),
+            "queued pending descriptor written before failures must be mirrored after recovery"
+        );
+        assert_eq!(retry_host_heap.stride_at(0), Some(1));
+
+        let read_hlsl = crate::host::compile_hlsl(
+            r#"
+#define RS "DescriptorTable(SRV(t0)), SRV(t1), UAV(u0)"
+ByteAddressBuffer pending_buf : register(t0);
+ByteAddressBuffer strides : register(t1);
+RWByteAddressBuffer out_uav : register(u0);
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void main() {
+    out_uav.Store(0, pending_buf.Load(0));
+    out_uav.Store(4, strides.Load(0));
+}
+"#,
+            "retry_pending_verify",
+            "main",
+            "cs_5_1",
+        )
+        .expect("retry verification HLSL");
+        let uav_props = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let uav_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 8,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut retry_uav: Option<ID3D12Resource> = None;
+        // SAFETY: live device creating verification root signature, PSO, and 8-byte UAV.
+        let (r_root, r_pso): (ID3D12RootSignature, ID3D12PipelineState) = unsafe {
+            let root: ID3D12RootSignature = host
+                .device
+                .CreateRootSignature(0, &read_hlsl)
+                .expect("retry root sig");
+            let pso = host
+                .device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: read_hlsl.as_ptr().cast(),
+                        BytecodeLength: read_hlsl.len(),
+                    },
+                    ..Default::default()
+                })
+                .expect("retry pso");
+            host.device
+                .CreateCommittedResource(
+                    &uav_props,
+                    D3D12_HEAP_FLAG_NONE,
+                    &uav_desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut retry_uav,
+                )
+                .expect("retry uav");
+            (root, pso)
+        };
+        let retry_uav = retry_uav.unwrap();
+        let retry_readback = host.read_back_buffer(8).unwrap();
+        let heaps = [Some(retry_host_heap.heap.clone())];
+        // SAFETY: open list with bound heap, root sig, PSO, slot 0 SRV, strides SRV, and UAV.
+        unsafe {
+            retry_list.list.SetDescriptorHeaps(&heaps);
+            retry_list.list.SetComputeRootSignature(&r_root);
+            retry_list.list.SetPipelineState(&r_pso);
+            retry_list
+                .list
+                .SetComputeRootDescriptorTable(0, retry_host_heap.gpu_handle(0));
+            retry_list.list.SetComputeRootShaderResourceView(1, strides_gpu);
+            retry_list
+                .list
+                .SetComputeRootUnorderedAccessView(2, retry_uav.GetGPUVirtualAddress());
+            retry_list.list.Dispatch(1, 1, 1);
+        }
         retry_list.close();
         host.execute(&[&retry_list]);
         // SAFETY: live device query.
         assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+
+        let rb_list = host.new_list().unwrap();
+        // SAFETY: `retry_uav` decayed to COMMON after execute.
+        unsafe {
+            rb_list.list.CopyBufferRegion(&retry_readback, 0, &retry_uav, 0, 8);
+        }
+        rb_list.close();
+        host.execute(&[&rb_list]);
+        let mut mapped = std::ptr::null_mut();
+        // SAFETY: 8-byte readback completed and fenced.
+        let retry_words = unsafe {
+            retry_readback.Map(0, None, Some(&mut mapped)).unwrap();
+            let words = mapped.cast::<[u32; 2]>().read_unaligned();
+            retry_readback.Unmap(0, None);
+            words
+        };
+        assert_eq!(retry_words, [0xCAFE_1234, 1]);
 
         let try_cell: std::sync::OnceLock<crate::descriptor::host::HostHeap> =
             std::sync::OnceLock::new();
@@ -4760,10 +5092,23 @@ void main() {
             "get_or_try_init_heap must succeed after transient HostHeap::new failure"
         );
 
+        let retry_heap_ptr = std::ptr::from_ref(retry_host_heap) as usize;
+        if let Some(map) = MARKED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            map.remove(&retry_heap_ptr);
+        }
+        if let Some(map) = RANGES.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            map.remove(&retry_heap_ptr);
+        }
+        crate::shadow::unregister(retry_buf as usize, retry_buf as u64);
         crate::descriptor::test_release_heap(vh_retry);
         crate::descriptor::test_release_heap(sh_retry);
         crate::descriptor::test_release_heap(vh);
         crate::descriptor::test_release_heap(sh);
+        crate::watch::test_forget_written(retry_buf as usize, retry_page);
+        // SAFETY: private allocation freed after unregistering shadow and releasing heaps.
+        unsafe {
+            VirtualFree(retry_buf.cast(), 0, MEM_RELEASE);
+        }
     }
 
     #[test]

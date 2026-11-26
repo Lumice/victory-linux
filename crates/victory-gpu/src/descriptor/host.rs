@@ -13,6 +13,23 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
 
+/// Outcome of reading and mirroring a descriptor slot under the host `made` lock.
+pub(crate) enum MirrorRecord {
+    Unreadable { tracked_buffer: bool },
+    Readable { record: [u32; 3], view: Option<View> },
+}
+
+#[cfg(test)]
+static TEST_CLEAR_UNREADABLE_HOOK: Mutex<Option<std::sync::Arc<dyn Fn(u32) + Send + Sync>>> =
+    Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn set_test_clear_unreadable_hook(hook: Option<std::sync::Arc<dyn Fn(u32) + Send + Sync>>) {
+    *TEST_CLEAR_UNREADABLE_HOOK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = hook;
+}
+
 pub(crate) struct HostHeap {
     pub(crate) heap: ID3D12DescriptorHeap,
     cpu: usize,
@@ -938,6 +955,26 @@ impl HostHeap {
                 }
             }
         };
+        let strides = if sampler {
+            None
+        } else {
+            #[cfg(test)]
+            if fail_host_heap_strides_once() {
+                return None;
+            }
+            let bytes = u64::from(victory_shader::emit::SLOT_STRIDES_COUNT) * 4;
+            let Some((buffer, data)) = host.upload_buffer(bytes) else {
+                tracing::warn!(bytes, count, "no stride upload buffer for host view heap");
+                return None;
+            };
+            // SAFETY: the buffer's whole mapping; a live buffer.
+            let stride_gpu = unsafe {
+                std::ptr::write_bytes(data, 0, bytes as usize);
+                buffer.GetGPUVirtualAddress()
+            };
+            crate::host::name(&buffer, || "element strides by view heap slot".to_owned());
+            Some((buffer, stride_gpu, data as usize))
+        };
         // SAFETY: a live heap.
         let (cpu, step) = unsafe {
             (
@@ -954,19 +991,6 @@ impl HostHeap {
             u64::from(step),
             sampler,
         ));
-        let strides = (!sampler)
-            .then(|| {
-                let bytes = u64::from(victory_shader::emit::SLOT_STRIDES_COUNT) * 4;
-                let (buffer, data) = host.upload_buffer(bytes)?;
-                // SAFETY: the buffer's whole mapping; a live buffer.
-                let gpu = unsafe {
-                    std::ptr::write_bytes(data, 0, bytes as usize);
-                    buffer.GetGPUVirtualAddress()
-                };
-                crate::host::name(&buffer, || "element strides by view heap slot".to_owned());
-                Some((buffer, gpu, data as usize))
-            })
-            .flatten();
         let h = HostHeap {
             heap,
             cpu,
@@ -1076,11 +1100,27 @@ thread_local! {
     /// Test hook forcing the next `n` calls to [`HostHeap::new`] on this thread to
     /// fail transiently without poisoning `OnceLock` caches.
     pub(crate) static FAIL_HOST_HEAP_NEW: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Test hook forcing the next `n` view-heap stride buffer allocations in
+    /// [`HostHeap::new`] on this thread to fail transiently.
+    pub(crate) static FAIL_HOST_HEAP_STRIDES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
 fn fail_host_heap_new_once() -> bool {
     FAIL_HOST_HEAP_NEW.with(|c| {
+        let rem = c.get();
+        if rem > 0 {
+            c.set(rem - 1);
+            true
+        } else {
+            false
+        }
+    })
+}
+
+#[cfg(test)]
+fn fail_host_heap_strides_once() -> bool {
+    FAIL_HOST_HEAP_STRIDES.with(|c| {
         let rem = c.get();
         if rem > 0 {
             c.set(rem - 1);
@@ -2069,19 +2109,20 @@ impl HostHeap {
     }
 
     /// Clears the host view, stride, and `copied` fingerprint of a slot whose
-    /// title memory is temporarily unreadable without dropping it from `buffers`
-    /// so later passes and unmarked scans rediscover it if bytes return unchanged.
-    /// Returns whether `index` is tracked in `buffers`.
-    pub(crate) fn clear_unreadable(&self, index: u32) -> bool {
-        if index >= self.count {
-            return false;
+    /// title memory is temporarily unreadable while holding `made` so concurrent
+    /// remirrors cannot be partially clobbered.
+    fn clear_unreadable_locked(&self, made: &mut [u64], index: u32) -> bool {
+        if made[index as usize] != 0 {
+            made[index as usize] = 0;
+            self.make_null(index);
         }
+        #[cfg(test)]
+        if let Some(hook) = TEST_CLEAR_UNREADABLE_HOOK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
         {
-            let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
-            if made[index as usize] != 0 {
-                made[index as usize] = 0;
-                self.make_null(index);
-            }
+            hook(index);
         }
         if let Some((_, _, data)) = &self.strides
             && index < victory_shader::emit::SLOT_STRIDES_COUNT
@@ -2105,26 +2146,59 @@ impl HostHeap {
                 .contains(&index)
     }
 
+    /// Clears the host view, stride, and `copied` fingerprint of a slot whose
+    /// title memory is temporarily unreadable without dropping it from `buffers`
+    /// so later passes and unmarked scans rediscover it if bytes return unchanged.
+    /// Returns whether `index` is tracked in `buffers`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn clear_unreadable(&self, index: u32) -> bool {
+        if index >= self.count {
+            return false;
+        }
+        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        self.clear_unreadable_locked(&mut made, index)
+    }
+
+    /// Reads the title record at `handle` and mirrors slot `index` under one
+    /// `made` lock acquisition, clearing unreadable slots atomically with
+    /// descriptor/stride state so retries and marked-pass tracking stay consistent.
+    pub(crate) fn mirror_record(&self, index: u32, handle: u64, for_draw: bool) -> MirrorRecord {
+        if index >= self.count {
+            self.mirror_words(index, handle, [0; 3], for_draw);
+            return MirrorRecord::Readable {
+                record: [0; 3],
+                view: None,
+            };
+        }
+        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(words) = crate::descriptor::try_record_at(handle) else {
+            return MirrorRecord::Unreadable {
+                tracked_buffer: self.clear_unreadable_locked(&mut made, index),
+            };
+        };
+        let view = self.mirror_words_locked(&mut made, index, handle, words, for_draw);
+        MirrorRecord::Readable {
+            record: words,
+            view,
+        }
+    }
+
     /// Makes host slot `index` from the record the title has at `handle`
     /// if it changed since, and returns the view recorded there. Buffer
     /// views are made only for draws (`for_draw`), which also copy their
     /// data: a host copy of a buffer is made on first use.
     pub(crate) fn mirror(&self, index: u32, handle: u64, for_draw: bool) -> Option<View> {
-        if index >= self.count {
-            return self.mirror_words(index, handle, [0; 3], for_draw);
+        match self.mirror_record(index, handle, for_draw) {
+            MirrorRecord::Unreadable { .. } => None,
+            MirrorRecord::Readable { view, .. } => view,
         }
-        let Some(words) = crate::descriptor::try_record_at(handle) else {
-            self.clear_unreadable(index);
-            return None;
-        };
-        self.mirror_words(index, handle, words, for_draw)
     }
 
     fn mirror_words(
         &self,
         index: u32,
         handle: u64,
-        [tag, i, generation]: [u32; 3],
+        words: [u32; 3],
         for_draw: bool,
     ) -> Option<View> {
         if index >= self.count {
@@ -2141,9 +2215,20 @@ impl HostHeap {
             }
             return None;
         }
+        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        self.mirror_words_locked(&mut made, index, handle, words, for_draw)
+    }
+
+    fn mirror_words_locked(
+        &self,
+        made: &mut [u64],
+        index: u32,
+        handle: u64,
+        [tag, i, generation]: [u32; 3],
+        for_draw: bool,
+    ) -> Option<View> {
         // Generations start at 1, so a made slot's key is never 0.
         let key = u64::from(generation) << 32 | u64::from(i);
-        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
         let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
         let Some(view) = view else {
             // Not a view of ours (never written, or of a resource the
@@ -2174,7 +2259,7 @@ impl HostHeap {
             // let go of the host copies they held.
             for stale in self.note_buffer(index, Some(&view), for_draw) {
                 if stale != index {
-                    self.unmake(&mut made, stale);
+                    self.unmake(made, stale);
                 }
             }
             // A view of a texture object that has no host copy yet waits
@@ -2223,6 +2308,16 @@ impl HostHeap {
             .unwrap_or_else(|e| e.into_inner())
             .get(index as usize)
             .is_some_and(|&key| key != 0)
+    }
+
+    /// Reads slot `index`'s current host stride dword from the upload mapping (tests).
+    #[cfg(test)]
+    pub(crate) fn stride_at(&self, index: u32) -> Option<u32> {
+        let (_, _, data) = self.strides.as_ref()?;
+        (index < victory_shader::emit::SLOT_STRIDES_COUNT).then(|| {
+            // SAFETY: inside the stride upload mapping within `SLOT_STRIDES_COUNT`.
+            unsafe { (*data as *const u32).add(index as usize).read_volatile() }
+        })
     }
 
     /// Whether host slot `index` shows `buffer`; `None` if it shows no
@@ -3422,12 +3517,10 @@ mod tests {
     /// A null 3D UAV made on the real device leaves it alive.
     #[test]
     fn null_3d_uav_is_accepted_by_the_device() {
-        let Some(host) = host() else {
+        let Some(host) = crate::host::test_host() else {
             return; // no host GPU
         };
-        let Some(heap) = HostHeap::new(false, 4) else {
-            return;
-        };
+        let heap = HostHeap::new(false, 4).expect("host view heap");
         let view = View::Unordered(0, 0, Some([28, 8, 0, 0, 0, 0, 0, 0, 0, 0]));
         null_for(&view, heap.cpu(0));
         // SAFETY: a plain device query.
@@ -3904,9 +3997,10 @@ mod tests {
 
     #[test]
     fn dynamic_slots_are_held_until_released() {
-        let Some(heap) = HostHeap::new(false, 4) else {
+        if crate::host::test_host().is_none() {
             return; // no host GPU
-        };
+        }
+        let heap = HostHeap::new(false, 4).expect("host view heap");
         let a = heap.dynamic(heap.dynamic - 100).unwrap();
         let b = heap.dynamic(60).unwrap();
         assert_eq!((a, b), (4, 4 + heap.dynamic - 100));

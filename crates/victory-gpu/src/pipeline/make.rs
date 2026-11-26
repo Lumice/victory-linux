@@ -98,6 +98,10 @@ impl Pending {
     }
 
     fn make(&self) {
+        self.make_for(None);
+    }
+
+    fn make_for(&self, expected_seq: Option<u64>) {
         // Build outside `OnceLock` so a replacement worker after an abandoned
         // claim does not block on the stuck initializer inside `get_or_init`.
         if self.made.get().is_none() {
@@ -108,7 +112,13 @@ impl Pending {
             }
             if self.made.get().is_none() {
                 let built = HostPipeline::new(&self.shaders, self.graphics.as_deref());
-                let _ = self.made.set(built);
+                // A timed-out worker finishing with `None` must not overwrite
+                // or block a newer retry attempt's valid result.
+                if expected_seq.is_none_or(|seq| {
+                    built.is_some() || self.claim_seq.load(Ordering::Acquire) == seq
+                }) {
+                    let _ = self.made.set(built);
+                }
             }
         }
         let (lock, done) = &DONE;
@@ -183,6 +193,7 @@ static TARGET_WORKERS: AtomicUsize = AtomicUsize::new(0);
 static LIVE_WORKERS: AtomicUsize = AtomicUsize::new(0);
 static TOTAL_WORKERS: AtomicUsize = AtomicUsize::new(0);
 static NEXT_WORKER_ID: AtomicUsize = AtomicUsize::new(0);
+static LOGGED_POOL_EXHAUSTED: AtomicBool = AtomicBool::new(false);
 
 enum AbandonOutcome {
     Requeued,
@@ -259,7 +270,10 @@ fn try_reserve_live_worker() -> bool {
             Ordering::AcqRel,
             Ordering::Acquire,
         ) {
-            Ok(_) => return true,
+            Ok(_) => {
+                LOGGED_POOL_EXHAUSTED.store(false, Ordering::Relaxed);
+                return true;
+            }
             Err(observed) => cur = observed,
         }
     }
@@ -295,6 +309,62 @@ fn ensure_worker_capacity() {
             break;
         }
     }
+}
+
+/// When every live worker slot AND the replacement-thread cap are occupied by
+/// permanently stuck builds, no worker remains to drain `requested`/`early`; fail
+/// queued jobs cleanly to `None` so frames drop draws instead of stranding.
+fn fail_queued_if_pool_exhausted() -> usize {
+    if !workers() || LIVE_WORKERS.load(Ordering::Acquire) > 0 {
+        return 0;
+    }
+    ensure_worker_capacity();
+    if LIVE_WORKERS.load(Ordering::Acquire) > 0 {
+        return 0;
+    }
+    let mut resolved = 0usize;
+    let mut hit_zero = false;
+    {
+        let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if LIVE_WORKERS.load(Ordering::Acquire) > 0 || !queue.in_flight.is_empty() {
+            return 0;
+        }
+        for cand in std::mem::take(&mut queue.requested)
+            .into_iter()
+            .chain(std::mem::take(&mut queue.early))
+        {
+            if cand.made.get().is_none() {
+                cand.queue_state.store(MAKING, Ordering::Relaxed);
+                cand.claimed_us.store(0, Ordering::Relaxed);
+                cand.claim_seq.store(0, Ordering::Relaxed);
+                let _ = cand.made.set(None);
+                resolved += 1;
+            }
+            if cand.in_waiting.swap(false, Ordering::Relaxed)
+                && WAITING.fetch_sub(1, Ordering::Relaxed) == 1
+            {
+                hit_zero = true;
+            }
+        }
+    }
+    if resolved == 0 {
+        return 0;
+    }
+    {
+        let (lock, done) = &DONE;
+        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        done.notify_all();
+    }
+    LOGGED_POOL_EXHAUSTED.store(true, Ordering::Relaxed);
+    tracing::error!(
+        count = resolved,
+        total_workers = TOTAL_WORKERS.load(Ordering::Acquire),
+        "pipeline worker pool exhausted at replacement cap; resolved queued jobs to none"
+    );
+    if hit_zero {
+        drained();
+    }
+    resolved
 }
 
 /// Scans every active `in_flight` worker claim and retires any worker whose claim
@@ -354,7 +424,8 @@ fn sweep_abandoned(now_us: u64) -> usize {
     if retired > 0 || !requeued.is_empty() || !resolved.is_empty() {
         ensure_worker_capacity();
     }
-    requeued.len() + resolved.len()
+    let cap_resolved = fail_queued_if_pool_exhausted();
+    requeued.len() + resolved.len() + cap_resolved
 }
 
 /// Requeues a `MAKING` claim older than [`abandoned_threshold_us`] at most once so
@@ -393,6 +464,7 @@ fn recover_abandoned(p: &Arc<Pending>, now_us: u64) -> bool {
         abandon_under_queue(&mut queue, p, claimed, None)
     };
     ensure_worker_capacity();
+    let _ = fail_queued_if_pool_exhausted();
     match outcome {
         Some(AbandonOutcome::ResolvedNone) => {
             let (lock, done) = &DONE;
@@ -616,7 +688,7 @@ static AVAILABLE: Condvar = Condvar::new();
 /// Start or promote work for a draw without waiting behind the entire early
 /// list. Queue changes and worker claims happen under the same lock.
 fn start(p: &Arc<Pending>, priority: u8) {
-    if p.queue_state.load(Ordering::Relaxed) >= priority {
+    if p.made.get().is_some() || p.queue_state.load(Ordering::Relaxed) >= priority {
         return;
     }
     if !workers() {
@@ -626,12 +698,53 @@ fn start(p: &Arc<Pending>, priority: u8) {
         }
         return;
     }
-    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(new) = queue.push(p, priority) {
-        if new && !p.in_waiting.swap(true, Ordering::Relaxed) {
-            PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+    if LIVE_WORKERS.load(Ordering::Acquire) == 0 {
+        let _ = sweep_abandoned(crate::host::now_us());
+        ensure_worker_capacity();
+    }
+    let mut hit_zero = false;
+    let resolved_capped = {
+        let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if p.made.get().is_some() {
+            return;
         }
-        AVAILABLE.notify_one();
+        if LIVE_WORKERS.load(Ordering::Acquire) == 0 && queue.in_flight.is_empty() {
+            p.queue_state.store(MAKING, Ordering::Relaxed);
+            p.claimed_us.store(0, Ordering::Relaxed);
+            p.claim_seq.store(0, Ordering::Relaxed);
+            let _ = p.made.set(None);
+            if p.in_waiting.swap(false, Ordering::Relaxed)
+                && WAITING.fetch_sub(1, Ordering::Relaxed) == 1
+            {
+                hit_zero = true;
+            }
+            true
+        } else {
+            if let Some(new) = queue.push(p, priority) {
+                if new && !p.in_waiting.swap(true, Ordering::Relaxed) {
+                    PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+                }
+                AVAILABLE.notify_one();
+            }
+            false
+        }
+    };
+    if resolved_capped {
+        {
+            let (lock, done) = &DONE;
+            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            done.notify_all();
+        }
+        if !LOGGED_POOL_EXHAUSTED.swap(true, Ordering::Relaxed) {
+            tracing::error!(
+                key = %p.key,
+                total_workers = TOTAL_WORKERS.load(Ordering::Acquire),
+                "pipeline worker pool exhausted at replacement cap; answering queued jobs none"
+            );
+        }
+        if hit_zero {
+            drained();
+        }
     }
 }
 
@@ -692,7 +805,7 @@ fn spawn_worker_one(check_cap: bool) -> bool {
                     };
                     prev_seq = Some(seq);
                     let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        job.make()
+                        job.make_for(Some(seq))
                     }));
                     if let Err(e) = &made {
                         let why = e
@@ -718,14 +831,16 @@ fn spawn_worker_one(check_cap: bool) -> bool {
                                 }
                             }
                         }
-                    } else if job.in_waiting.swap(false, Ordering::Relaxed) {
-                        if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
-                            drained();
+                    } else if job.made.get().is_some() {
+                        if job.in_waiting.swap(false, Ordering::Relaxed) {
+                            if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
+                                drained();
+                            } else {
+                                super::library::save(false);
+                            }
                         } else {
                             super::library::save(false);
                         }
-                    } else {
-                        super::library::save(false);
                     }
                     true
                 }));
@@ -999,21 +1114,23 @@ mod tests {
         let _pool_guard = TEST_POOL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let gate_shader = Arc::new((Mutex::new(false), Condvar::new()));
         let gate_pool = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate_cap = Arc::new((Mutex::new(false), Condvar::new()));
         let active_hooks = Arc::new(AtomicUsize::new(0));
 
         struct Reset {
             gate_shader: Arc<(Mutex<bool>, Condvar)>,
             gate_pool: Arc<(Mutex<bool>, Condvar)>,
+            gate_cap: Arc<(Mutex<bool>, Condvar)>,
             active: Arc<AtomicUsize>,
         }
         impl Drop for Reset {
             fn drop(&mut self) {
                 TEST_ABANDONED_US.store(0, Ordering::Release);
                 crate::pipeline::TEST_SHADER_ABANDONED_US.store(0, Ordering::Release);
-                *self.gate_shader.0.lock().unwrap() = true;
-                self.gate_shader.1.notify_all();
-                *self.gate_pool.0.lock().unwrap() = true;
-                self.gate_pool.1.notify_all();
+                for g in [&self.gate_shader, &self.gate_pool, &self.gate_cap] {
+                    *g.0.lock().unwrap() = true;
+                    g.1.notify_all();
+                }
                 let start = Instant::now();
                 while self.active.load(Ordering::Acquire) > 0 && start.elapsed() < Duration::from_secs(10) {
                     std::thread::yield_now();
@@ -1023,6 +1140,7 @@ mod tests {
         let _reset = Reset {
             gate_shader: gate_shader.clone(),
             gate_pool: gate_pool.clone(),
+            gate_cap: gate_cap.clone(),
             active: active_hooks.clone(),
         };
 
@@ -1063,7 +1181,10 @@ mod tests {
                 p
             })
             .collect();
-        let unrelated1 = Arc::new(Pending::new(Vec::new(), None));
+        let mut unrelated1_raw = Pending::new(Vec::new(), None);
+        unrelated1_raw.key = "unrelated-1".to_owned();
+        unrelated1_raw.make_hook = Some(Arc::new(|_| {}));
+        let unrelated1 = Arc::new(unrelated1_raw);
         start(&unrelated1, REQUESTED);
 
         let deadline = Instant::now();
@@ -1082,6 +1203,7 @@ mod tests {
             sweep_abandoned(crate::host::now_us());
         }
         assert!(matches!(unrelated1.made.get(), Some(None)));
+        assert_eq!(unrelated1.test_attempts.load(Ordering::Acquire), 1);
         for p in &deps {
             assert!(matches!(p.made.get(), Some(None)));
         }
@@ -1138,7 +1260,10 @@ mod tests {
         }
         assert!(entered_pool.load(Ordering::Acquire) >= n_workers);
 
-        let unrelated2 = Arc::new(Pending::new(Vec::new(), None));
+        let mut unrelated2_raw = Pending::new(Vec::new(), None);
+        unrelated2_raw.key = "unrelated-2".to_owned();
+        unrelated2_raw.make_hook = Some(Arc::new(|_| {}));
+        let unrelated2 = Arc::new(unrelated2_raw);
         start(&unrelated2, REQUESTED);
 
         let part2_start = Instant::now();
@@ -1153,9 +1278,124 @@ mod tests {
         // completed `unrelated2` and resolved every hung job cleanly after <= 2 attempts.
         assert!(!*gate_pool.0.lock().unwrap());
         assert!(matches!(unrelated2.made.get(), Some(None)));
+        assert_eq!(unrelated2.test_attempts.load(Ordering::Acquire), 1);
         for p in &hung_jobs {
             assert!(matches!(p.made.get(), Some(None)));
             assert!(p.test_attempts.load(Ordering::Acquire) <= 2);
         }
+
+        // Release Part 2 hung pool threads and confirm surplus threads retire before Part 3.
+        *gate_pool.0.lock().unwrap() = true;
+        gate_pool.1.notify_all();
+        let part3_reset_start = Instant::now();
+        while (active_hooks.load(Ordering::Acquire) > 0
+            || LIVE_WORKERS.load(Ordering::Acquire) != n_workers
+            || TOTAL_WORKERS.load(Ordering::Acquire) != n_workers)
+            && part3_reset_start.elapsed() < Duration::from_secs(10)
+        {
+            std::thread::sleep(Duration::from_millis(5));
+            sweep_abandoned(crate::host::now_us());
+        }
+        assert_eq!(LIVE_WORKERS.load(Ordering::Acquire), n_workers);
+        assert_eq!(TOTAL_WORKERS.load(Ordering::Acquire), n_workers);
+
+        // Part 3: Saturate `TARGET_WORKERS + MAX_EXTRA_WORKERS` permanently so `LIVE_WORKERS`
+        // drops to 0 while `TOTAL_WORKERS` hits the cap. Queued `EARLY`/`REQUESTED` jobs and
+        // subsequent `ready()` calls must resolve cleanly in bounded time without stranding.
+        let cap_count = (n_workers + MAX_EXTRA_WORKERS).div_ceil(2) + 2;
+        let hung_cap_jobs: Vec<Arc<Pending>> = (0..cap_count)
+            .map(|i| {
+                let mut p = Pending::new(Vec::new(), None);
+                p.key = format!("cap-stall-{i}");
+                p.make_hook = Some({
+                    let active = active_hooks.clone();
+                    let gate = gate_cap.clone();
+                    Arc::new(move |_| {
+                        active.fetch_add(1, Ordering::AcqRel);
+                        let (lock, cv) = &*gate;
+                        let mut release = lock.lock().unwrap();
+                        let waited = Instant::now();
+                        while !*release && waited.elapsed() < Duration::from_secs(10) {
+                            release = cv.wait_timeout(release, Duration::from_secs(1)).unwrap().0;
+                        }
+                        active.fetch_sub(1, Ordering::AcqRel);
+                    })
+                });
+                let p = Arc::new(p);
+                start(&p, REQUESTED);
+                p
+            })
+            .collect();
+        let mut unrelated_early_raw = Pending::new(Vec::new(), None);
+        unrelated_early_raw.key = "cap-unrelated-early".to_owned();
+        let unrelated_early = Arc::new(unrelated_early_raw);
+        start(&unrelated_early, EARLY);
+        let mut unrelated_req_raw = Pending::new(Vec::new(), None);
+        unrelated_req_raw.key = "cap-unrelated-req".to_owned();
+        let unrelated_req = Arc::new(unrelated_req_raw);
+        start(&unrelated_req, REQUESTED);
+
+        let part3_start = Instant::now();
+        while (TOTAL_WORKERS.load(Ordering::Acquire) < n_workers + MAX_EXTRA_WORKERS
+            || LIVE_WORKERS.load(Ordering::Acquire) > 0
+            || !matches!(unrelated_early.made.get(), Some(None))
+            || !matches!(unrelated_req.made.get(), Some(None))
+            || hung_cap_jobs.iter().any(|p| !matches!(p.made.get(), Some(None))))
+            && part3_start.elapsed() < Duration::from_secs(10)
+        {
+            std::thread::sleep(Duration::from_millis(20));
+            sweep_abandoned(crate::host::now_us());
+        }
+        assert!(!*gate_cap.0.lock().unwrap());
+        assert_eq!(TOTAL_WORKERS.load(Ordering::Acquire), n_workers + MAX_EXTRA_WORKERS);
+        assert_eq!(LIVE_WORKERS.load(Ordering::Acquire), 0);
+        assert!(matches!(unrelated_early.made.get(), Some(None)));
+        assert!(matches!(unrelated_req.made.get(), Some(None)));
+        for p in &hung_cap_jobs {
+            assert!(matches!(p.made.get(), Some(None)));
+        }
+        assert_eq!(waiting(), 0);
+
+        let mut capped_raw = Pending::new(Vec::new(), None);
+        capped_raw.key = "cap-ready-short-circuit".to_owned();
+        let unrelated_while_capped = Arc::new(capped_raw);
+        let capped_call_started = Instant::now();
+        assert!(ready(&unrelated_while_capped).is_none());
+        assert!(
+            capped_call_started.elapsed() < Duration::from_millis(150),
+            "ready() while capped must resolve immediately without stalling wait_budget()"
+        );
+        assert!(matches!(unrelated_while_capped.made.get(), Some(None)));
+        assert_eq!(waiting(), 0);
+
+        // Release `gate_cap` so stalled workers return, reclaim `n_workers` slots cleanly,
+        // retire surplus threads, and verify a fresh job executes normally afterward.
+        *gate_cap.0.lock().unwrap() = true;
+        gate_cap.1.notify_all();
+        let heal_start = Instant::now();
+        while (active_hooks.load(Ordering::Acquire) > 0
+            || LIVE_WORKERS.load(Ordering::Acquire) != n_workers
+            || TOTAL_WORKERS.load(Ordering::Acquire) != n_workers)
+            && heal_start.elapsed() < Duration::from_secs(10)
+        {
+            std::thread::sleep(Duration::from_millis(5));
+            sweep_abandoned(crate::host::now_us());
+        }
+        assert_eq!(LIVE_WORKERS.load(Ordering::Acquire), n_workers);
+        assert_eq!(TOTAL_WORKERS.load(Ordering::Acquire), n_workers);
+
+        let mut healed_raw = Pending::new(Vec::new(), None);
+        healed_raw.key = "cap-healed-job".to_owned();
+        healed_raw.make_hook = Some(Arc::new(|_| {}));
+        let healthy_after_heal = Arc::new(healed_raw);
+        start(&healthy_after_heal, REQUESTED);
+        let heal_job_wait = Instant::now();
+        while !matches!(healthy_after_heal.made.get(), Some(None))
+            && heal_job_wait.elapsed() < Duration::from_secs(5)
+        {
+            std::thread::yield_now();
+        }
+        assert!(matches!(healthy_after_heal.made.get(), Some(None)));
+        assert_eq!(healthy_after_heal.test_attempts.load(Ordering::Acquire), 1);
     }
 }

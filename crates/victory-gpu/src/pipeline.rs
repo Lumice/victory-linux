@@ -60,8 +60,18 @@ pub(crate) struct ComputeHead {
 #[derive(Default)]
 struct TranslateState {
     in_flight: bool,
+    claim_seq: u64,
     claimed_us: u64,
     abandoned_count: u8,
+    terminal_none: bool,
+}
+
+#[cfg(all(windows, test))]
+#[allow(dead_code)]
+pub(crate) enum TestTranslateOutcome {
+    Real,
+    Err(&'static str),
+    StubOk(Vec<u8>),
 }
 
 #[cfg(all(windows, test))]
@@ -89,6 +99,8 @@ pub(crate) struct Shader {
     translate_attempts: std::sync::atomic::AtomicU8,
     #[cfg(all(windows, test))]
     translate_hook: Option<Arc<dyn Fn(u8) + Send + Sync>>,
+    #[cfg(all(windows, test))]
+    translate_override: Option<Arc<dyn Fn(u8) -> TestTranslateOutcome + Send + Sync>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -149,6 +161,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 translate_attempts: std::sync::atomic::AtomicU8::new(0),
                 #[cfg(all(windows, test))]
                 translate_hook: None,
+                #[cfg(all(windows, test))]
+                translate_override: None,
             })
         })
         .clone()
@@ -184,6 +198,29 @@ impl Shader {
             walks: OnceLock::new(),
             translate_attempts: std::sync::atomic::AtomicU8::new(0),
             translate_hook: hook,
+            translate_override: None,
+        })
+    }
+
+    /// Creates an uncached test shader whose attempts can inject deterministic
+    /// errors, panics, or stub translations per attempt index.
+    pub(crate) fn test_with_override(
+        stage: &'static str,
+        hash: &str,
+        container: Vec<u8>,
+        override_fn: Arc<dyn Fn(u8) -> TestTranslateOutcome + Send + Sync>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            stage,
+            hash: hash.to_owned(),
+            container,
+            translated: OnceLock::new(),
+            translate_state: Mutex::default(),
+            translate_cv: std::sync::Condvar::new(),
+            walks: OnceLock::new(),
+            translate_attempts: std::sync::atomic::AtomicU8::new(0),
+            translate_hook: None,
+            translate_override: Some(override_fn),
         })
     }
 
@@ -222,15 +259,22 @@ impl Shader {
                 if let Some(done) = self.translated.get() {
                     return done.as_ref();
                 }
+                if st.terminal_none {
+                    let _ = self.translated.set(None);
+                    self.translate_cv.notify_all();
+                    return None;
+                }
                 if !st.in_flight {
                     if st.abandoned_count >= 2 {
+                        st.terminal_none = true;
                         let _ = self.translated.set(None);
                         self.translate_cv.notify_all();
                         return None;
                     }
                     st.in_flight = true;
+                    st.claim_seq += 1;
                     st.claimed_us = crate::host::now_us().max(1);
-                    break st.claimed_us;
+                    break st.claim_seq;
                 }
                 let now_us = crate::host::now_us();
                 let elapsed = now_us.saturating_sub(st.claimed_us);
@@ -245,16 +289,19 @@ impl Shader {
                 }
                 if st.abandoned_count == 0 {
                     st.abandoned_count = 1;
+                    st.claim_seq += 1;
                     st.claimed_us = now_us.max(1);
                     tracing::warn!(
                         stage = self.stage,
                         hash = %self.hash,
                         "shader translation hung past timeout; trying once more"
                     );
-                    break st.claimed_us;
+                    break st.claim_seq;
                 }
                 st.abandoned_count = 2;
+                st.claim_seq += 1;
                 st.in_flight = false;
+                st.terminal_none = true;
                 let _ = self.translated.set(None);
                 self.translate_cv.notify_all();
                 tracing::error!(
@@ -279,10 +326,11 @@ impl Shader {
                         .translate_state
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
-                    if st.claimed_us == self.claim {
+                    if st.claim_seq == self.claim {
                         st.in_flight = false;
+                        st.terminal_none = true;
+                        let _ = self.shader.translated.set(None);
                     }
-                    let _ = self.shader.translated.set(None);
                     self.shader.translate_cv.notify_all();
                 }
             }
@@ -294,15 +342,52 @@ impl Shader {
         };
 
         #[cfg(test)]
-        if let Some(hook) = &self.translate_hook {
-            let attempt = self
-                .translate_attempts
-                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-            hook(attempt);
-        }
+        let test_override = {
+            let attempt = if self.translate_hook.is_some() || self.translate_override.is_some() {
+                Some(
+                    self.translate_attempts
+                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel),
+                )
+            } else {
+                None
+            };
+            if let Some(hook) = &self.translate_hook {
+                hook(attempt.unwrap());
+            }
+            self.translate_override
+                .as_ref()
+                .map(|over| over(attempt.unwrap()))
+        };
 
         if self.translated.get().is_none() {
-            let done = translate(&self.container);
+            let done = {
+                #[cfg(test)]
+                {
+                    match test_override {
+                        Some(TestTranslateOutcome::Err(msg)) => Err(msg.to_owned()),
+                        Some(TestTranslateOutcome::StubOk(dxil)) => Ok(Translated {
+                            host: victory_shader::emit::HostShader {
+                                stage: victory_shader::HwStage::Cs,
+                                dxil,
+                                user_data: Vec::new(),
+                                samplers: Vec::new(),
+                                static_samplers: Vec::new(),
+                                root_cbvs: Vec::new(),
+                                root_srvs: Vec::new(),
+                                root_uavs: Vec::new(),
+                                root_indexed_views: Vec::new(),
+                            },
+                            used: Vec::new(),
+                            stores: false,
+                        }),
+                        Some(TestTranslateOutcome::Real) | None => translate(&self.container),
+                    }
+                }
+                #[cfg(not(test))]
+                {
+                    translate(&self.container)
+                }
+            };
             // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
             // translated (`.dxil`), by the hash crash reports name it with
             if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE") {
@@ -313,10 +398,6 @@ impl Shader {
                 if let Ok(t) = &done {
                     let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
                 }
-            }
-            if let Ok(t) = &done {
-                KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
             }
             match &done {
                 Ok(t) => tracing::info!(
@@ -333,7 +414,31 @@ impl Shader {
                     "shader does not translate; its pipelines' draws are dropped"
                 ),
             }
-            let _ = self.translated.set(done.ok());
+            let mut st = self
+                .translate_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let is_current = st.claim_seq == my_claim && !st.terminal_none;
+            match done {
+                Ok(t) => {
+                    if is_current {
+                        st.in_flight = false;
+                    }
+                    let dxil_len = t.host.dxil.len() as u64;
+                    if !st.terminal_none && self.translated.set(Some(t)).is_ok() {
+                        KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        KEPT[3].fetch_add(dxil_len, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                Err(_) => {
+                    if is_current {
+                        st.in_flight = false;
+                        st.terminal_none = true;
+                        let _ = self.translated.set(None);
+                    }
+                }
+            }
+            self.translate_cv.notify_all();
         }
 
         guard.finished = true;
@@ -342,7 +447,7 @@ impl Shader {
                 .translate_state
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if st.claimed_us == my_claim {
+            if st.claim_seq == my_claim {
                 st.in_flight = false;
             }
             self.translate_cv.notify_all();
@@ -1113,5 +1218,124 @@ mod tests {
                 (1, 28)
             );
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stale_abandoned_shader_error_and_panic_do_not_override_retry() {
+        use std::sync::Condvar;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        struct TimeoutReset(
+            Arc<(Mutex<bool>, Condvar)>,
+            Arc<(Mutex<bool>, Condvar)>,
+        );
+        impl Drop for TimeoutReset {
+            fn drop(&mut self) {
+                TEST_SHADER_ABANDONED_US.store(0, Ordering::Release);
+                *self.0.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                self.0.1.notify_all();
+                *self.1.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                self.1.1.notify_all();
+            }
+        }
+
+        let run_case = |panic_first: bool, expected_dxil: &'static [u8]| {
+            let a0_entered = Arc::new(AtomicBool::new(false));
+            let a1_entered = Arc::new(AtomicBool::new(false));
+            let gate_a0 = Arc::new((Mutex::new(false), Condvar::new()));
+            let gate_a1 = Arc::new((Mutex::new(false), Condvar::new()));
+            let _reset = TimeoutReset(gate_a0.clone(), gate_a1.clone());
+
+            TEST_SHADER_ABANDONED_US.store(50_000, Ordering::Release);
+
+            let shader = Shader::test_with_override(
+                "compute",
+                "stale_override_test",
+                Vec::new(),
+                Arc::new({
+                    let a0_entered = a0_entered.clone();
+                    let a1_entered = a1_entered.clone();
+                    let gate_a0 = gate_a0.clone();
+                    let gate_a1 = gate_a1.clone();
+                    move |attempt| {
+                        if attempt == 0 {
+                            a0_entered.store(true, Ordering::Release);
+                            let mut release = gate_a0.0.lock().unwrap_or_else(|e| e.into_inner());
+                            let t0 = Instant::now();
+                            while !*release && t0.elapsed() < Duration::from_secs(10) {
+                                release = gate_a0
+                                    .1
+                                    .wait_timeout(release, Duration::from_secs(1))
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .0;
+                            }
+                            drop(release);
+                            if panic_first {
+                                panic!("synthetic stale translation panic");
+                            }
+                            TestTranslateOutcome::Err("synthetic stale error")
+                        } else {
+                            a1_entered.store(true, Ordering::Release);
+                            let mut release = gate_a1.0.lock().unwrap_or_else(|e| e.into_inner());
+                            let t1 = Instant::now();
+                            while !*release && t1.elapsed() < Duration::from_secs(10) {
+                                release = gate_a1
+                                    .1
+                                    .wait_timeout(release, Duration::from_secs(1))
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .0;
+                            }
+                            drop(release);
+                            TestTranslateOutcome::StubOk(expected_dxil.to_vec())
+                        }
+                    }
+                }),
+            );
+
+            let s0 = shader.clone();
+            let t0 = std::thread::spawn(move || {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = s0.translated();
+                }));
+            });
+            let deadline = Instant::now();
+            while !a0_entered.load(Ordering::Acquire) && deadline.elapsed() < Duration::from_secs(5) {
+                std::thread::yield_now();
+            }
+            assert!(a0_entered.load(Ordering::Acquire));
+
+            std::thread::sleep(Duration::from_millis(70));
+            let s1 = shader.clone();
+            let t1 = std::thread::spawn(move || s1.translated().map(|t| t.host.dxil.clone()));
+            while !a1_entered.load(Ordering::Acquire) && deadline.elapsed() < Duration::from_secs(5) {
+                std::thread::yield_now();
+            }
+            assert!(a1_entered.load(Ordering::Acquire));
+
+            // Let stale Attempt 0 finish (error or panic) while Retry Attempt 1 is still gated.
+            *gate_a0.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            gate_a0.1.notify_all();
+            t0.join().unwrap();
+
+            assert!(
+                shader.translated.get().is_none(),
+                "stale failed/panicking attempt must not publish None while retry is in flight"
+            );
+
+            // Release Retry Attempt 1 and verify its translation succeeds and is cached.
+            *gate_a1.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            gate_a1.1.notify_all();
+            let got = t1.join().unwrap();
+            assert_eq!(got.as_deref(), Some(expected_dxil));
+            assert_eq!(
+                shader.translated().map(|t| t.host.dxil.as_slice()),
+                Some(expected_dxil)
+            );
+        };
+
+        run_case(false, b"RETRY_OK_1");
+        run_case(true, b"RETRY_OK_2");
     }
 }
