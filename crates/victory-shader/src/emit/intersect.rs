@@ -37,6 +37,37 @@ thread_local! {
     /// and their directory.)
     pub(in crate::emit) static TEST_MEMORY: std::cell::Cell<Option<(u32, u64)>> =
         const { std::cell::Cell::new(None) };
+    /// The tests' way to translate as with `VICTORY_BVH_NO_HIT=1`
+    /// ([`no_hit`]).
+    pub(in crate::emit) static TEST_NO_HIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn no_hit_enabled(no_hit: Option<&std::ffi::OsStr>, builder: Option<&std::ffi::OsStr>) -> bool {
+    no_hit.is_some_and(|v| v == "1") && builder.is_none_or(|v| v != "1")
+}
+
+/// Whether a node test answers "no hit" and reads nothing
+/// (`VICTORY_BVH_NO_HIT=1`; off by default; never with
+/// `VICTORY_BVH_BUILDER=1`, which has the structures built).
+///
+/// The title's structure builder does not run in the layer unless asked
+/// for, and the title's ray-traced passes run all the same: each node test
+/// then reads whatever bytes lie where a structure would be, in a walk the
+/// title bounds at 65,535 steps a wave. What comes back is not the scene:
+/// it differs from launch to launch, and how long a pass runs depends on
+/// those bytes. With the switch a box node enters no child and any other
+/// node is missed, as in a scene with nothing in it: every ray leaves at
+/// its first test, shadow rays find no occluder, and the answer is the same
+/// in every run. (Ported from Phase 12 / fxceless 96ff1356.)
+fn no_hit() -> bool {
+    #[cfg(test)]
+    if TEST_NO_HIT.get() {
+        return true;
+    }
+    no_hit_enabled(
+        std::env::var_os("VICTORY_BVH_NO_HIT").as_deref(),
+        std::env::var_os("VICTORY_BVH_BUILDER").as_deref(),
+    )
 }
 
 /// Where the instruction's node is.
@@ -134,6 +165,22 @@ impl<'a> Lower<'a> {
             inverse: [f[7], f[8], f[9]],
         };
         let c = self.cur;
+        if no_hit() {
+            // No structures: a box enters no child, anything else is
+            // missed ([`no_hit`]). Nothing is read, and nothing asked of
+            // the directory of title memory.
+            let _ = &ray;
+            let (k4, k6) = (self.s.m.i32(4), self.s.m.i32(6));
+            let pair = self.s.m.bin(c, Bin::And, pointer, k6);
+            let is_box = self.s.m.cmp(c, pred::EQ, pair, k4);
+            let none = self.s.m.i32(bvh::NONE);
+            for (k, miss) in bvh::MISS.into_iter().enumerate() {
+                let miss = self.s.m.i32(miss.to_bits());
+                let r = self.s.m.select(c, is_box, none, miss);
+                self.write(inst, Reg::V(dst + k as u8), r, guard);
+            }
+            return Ok(());
+        }
         let at = match nodes {
             BvhNodes::Resource => {
                 let src = self
@@ -553,5 +600,29 @@ impl<'a> Lower<'a> {
             let f = self.s.m.select(c, hit, out[n], miss[n]);
             self.as_int(f)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+
+    use super::no_hit_enabled;
+
+    #[test]
+    fn bvh_no_hit_defaults_off_and_yields_to_builder() {
+        assert!(!no_hit_enabled(None, None));
+        assert!(!no_hit_enabled(Some(OsStr::new("0")), None));
+        assert!(!no_hit_enabled(Some(OsStr::new("")), None));
+        assert!(no_hit_enabled(Some(OsStr::new("1")), None));
+        assert!(no_hit_enabled(Some(OsStr::new("1")), Some(OsStr::new("0"))));
+        assert!(!no_hit_enabled(Some(OsStr::new("1")), Some(OsStr::new("1"))));
+    }
+
+    #[test]
+    fn bvh_no_hit_joins_translation_fingerprint_switches() {
+        let switches: Vec<&str> = env!("VICTORY_SHADER_SWITCHES").split(',').collect();
+        assert!(switches.contains(&"VICTORY_BVH_NO_HIT"));
+        assert!(switches.contains(&"VICTORY_BVH_BUILDER"));
     }
 }
