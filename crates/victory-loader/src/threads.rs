@@ -74,6 +74,11 @@ unsafe extern "C" {
 /// Set once the process is ending: no more thread notices.
 static EXITING: AtomicBool = AtomicBool::new(false);
 
+/// Whether `detach_all` has started ending the process.
+pub fn is_exiting() -> bool {
+    EXITING.load(Ordering::Acquire)
+}
+
 /// How long title images may take to detach before the process ends anyway
 /// (a thread ended while holding a lock their detach code wants).
 const DETACH_DEADLINE: Duration = Duration::from_secs(5);

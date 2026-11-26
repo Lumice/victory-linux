@@ -20,6 +20,11 @@ pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
 pub use victory_gpu::console;
 
+/// Frames presented by the GPU queue so far (lock-free atomic read).
+pub fn presented_frames() -> u64 {
+    victory_gpu::queue::presented()
+}
+
 use victory_loader::{ImportResolver, Provenance, Resolution};
 use victory_pe::ImportSymbol;
 
