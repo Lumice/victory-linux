@@ -580,7 +580,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
-        if p.graphics.is_none() && compute_waits() {
+        if p.graphics.is_none() && !p.shaders.is_empty() && compute_waits() {
             wait_until_made(p);
         } else {
             wait(p, crate::frame::current());
@@ -1202,7 +1202,7 @@ mod tests {
     #[test]
     fn pending_pipeline_is_recorded_for_the_next_launch() {
         let _pool_guard = TEST_POOL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut p = Pending::new(Vec::new(), None);
+        let mut p = Pending::new(Vec::new(), Some(Box::new(GraphicsState::declaring(24))));
         p.key = "pending-pipeline-test".to_owned();
         // Simulate a worker that has taken the job but cannot finish it yet.
         p.queue_state.store(MAKING, Ordering::Relaxed);
@@ -1212,6 +1212,20 @@ mod tests {
         assert!(ready(&p).is_none());
         assert!(p.made.get().is_none());
         assert!(super::super::library::wanted_early(&p.key));
+    }
+
+    #[test]
+    fn compute_pipeline_waits_until_made_without_blocking_budget() {
+        let _pool_guard = TEST_POOL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let shader = Shader::test_with_hook("compute", "compute_wait_test", Vec::new(), None);
+        let mut raw = Pending::new(vec![shader], None);
+        raw.key = "compute-wait-test".to_owned();
+        raw.make_hook = Some(Arc::new(|_| std::thread::sleep(Duration::from_millis(20))));
+        let p = Arc::new(raw);
+
+        assert!(ready(&p).is_none());
+        assert!(matches!(p.made.get(), Some(None)));
+        assert_eq!(p.test_attempts.load(Ordering::Acquire), 1);
     }
 
     #[test]

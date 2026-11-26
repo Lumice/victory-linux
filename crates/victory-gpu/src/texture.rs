@@ -887,6 +887,7 @@ fn fill_plane(
     {
         return;
     }
+    out.fill(0);
     with_read(len, |read| {
         crate::host::copy_mapped(read.as_mut_ptr(), at as *const u8, len, false);
         if let Err(error) = layout.detile(read, 0, 0, out, pitch, bytes) {
