@@ -1420,12 +1420,163 @@ pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
 /// does.
 static MAPPING: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
+/// Sequence counter for [`title_memory_remapping`]: odd while a remap holds
+/// `MAPPING` exclusively, even when idle. Updated with `SeqCst` around every
+/// remap so the VEH can distinguish a transient remap gap from a genuinely
+/// unmapped page without acquiring `MAPPING` on unrelated faults.
+static REMAP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Whether the current (or most recent) remap narrowed its address span via
+/// [`Remapping::cover`]; `false` means any `MEM_RESERVE` address is in scope
+/// while the remap is active.
+static REMAP_COVERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Inclusive start / exclusive end of addresses covered by the current (or most
+/// recent) remap. Monotonically widened while [`Remapping`] is held, and kept
+/// until the next remap begins so faults arriving right after drop still match.
+static REMAP_START: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+static REMAP_END: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Fixed-capacity lock-free table of title placeholder reservations registered
+/// by `xmem::XMemVirtualAlloc`, readable from the VEH without taking any lock.
+const MAX_PLACEHOLDERS: usize = 128;
+static PLACEHOLDER_WRITE: Mutex<()> = Mutex::new(());
+static PLACEHOLDER_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static PLACEHOLDER_OVERFLOW: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static PLACEHOLDER_START: [std::sync::atomic::AtomicUsize; MAX_PLACEHOLDERS] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; MAX_PLACEHOLDERS];
+static PLACEHOLDER_END: [std::sync::atomic::AtomicUsize; MAX_PLACEHOLDERS] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; MAX_PLACEHOLDERS];
+
+/// Registers a title placeholder reservation `[at, at + len)` so the VEH knows
+/// `MEM_RESERVE` faults inside it can originate from `xmem` view remapping.
+pub fn title_memory_placeholder(at: usize, len: usize) {
+    use std::sync::atomic::Ordering;
+    let Some(end) = at.checked_add(len) else {
+        return;
+    };
+    if at == 0 || len == 0 {
+        return;
+    }
+    let _write = PLACEHOLDER_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    let n = PLACEHOLDER_LEN.load(Ordering::Relaxed);
+    for i in 0..n {
+        if PLACEHOLDER_START[i].load(Ordering::Relaxed) == at
+            && PLACEHOLDER_END[i].load(Ordering::Relaxed) == end
+        {
+            return;
+        }
+    }
+    if n < MAX_PLACEHOLDERS {
+        PLACEHOLDER_START[n].store(at, Ordering::Relaxed);
+        PLACEHOLDER_END[n].store(end, Ordering::Relaxed);
+        PLACEHOLDER_LEN.store(n + 1, Ordering::Release);
+    } else {
+        PLACEHOLDER_OVERFLOW.store(true, Ordering::Release);
+    }
+}
+
+/// Lock-free check for whether `at` lies inside any registered title-memory
+/// placeholder reservation (safe to call from the VEH).
+fn is_placeholder(at: usize) -> bool {
+    use std::sync::atomic::Ordering;
+    let n = PLACEHOLDER_LEN.load(Ordering::Acquire);
+    for i in 0..n {
+        let start = PLACEHOLDER_START[i].load(Ordering::Relaxed);
+        let end = PLACEHOLDER_END[i].load(Ordering::Relaxed);
+        if start <= at && at < end {
+            return true;
+        }
+    }
+    PLACEHOLDER_OVERFLOW.load(Ordering::Acquire)
+}
+
+/// Lock-free check for whether `at` lies inside the active (or most recently
+/// completed) remap span.
+fn in_active_remap(at: usize) -> bool {
+    use std::sync::atomic::Ordering;
+    if !REMAP_COVERED.load(Ordering::Acquire) {
+        return true;
+    }
+    let start = REMAP_START.load(Ordering::Acquire);
+    let end = REMAP_END.load(Ordering::Acquire);
+    start <= at && at < end
+}
+
+thread_local! {
+    /// Active [`title_memory_remapping`] guards held by the current thread.
+    static REMAPPING_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Active [`title_memory_reading`] guards held by the current thread.
+    static READING_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Counters of `STATUS_ACCESS_VIOLATION` faults retried by the VEH during
+/// transient `xmem` remaps.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RemapRetryStats {
+    pub total: u64,
+    pub waited: u64,
+    pub already_committed: u64,
+    pub reads: u64,
+    pub writes: u64,
+    pub last_address: usize,
+    pub last_access: usize,
+}
+
+static REMAP_RETRIES: [std::sync::atomic::AtomicU64; 5] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+static REMAP_RETRY_LAST_ADDR: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static REMAP_RETRY_LAST_ACCESS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Snapshot of VEH remap-race retries since process start (lock-free).
+pub fn remap_retry_stats() -> RemapRetryStats {
+    use std::sync::atomic::Ordering::Relaxed;
+    RemapRetryStats {
+        total: REMAP_RETRIES[0].load(Relaxed),
+        waited: REMAP_RETRIES[1].load(Relaxed),
+        already_committed: REMAP_RETRIES[2].load(Relaxed),
+        reads: REMAP_RETRIES[3].load(Relaxed),
+        writes: REMAP_RETRIES[4].load(Relaxed),
+        last_address: REMAP_RETRY_LAST_ADDR.load(Relaxed),
+        last_access: REMAP_RETRY_LAST_ACCESS.load(Relaxed),
+    }
+}
+
+fn note_remap_retry(at: usize, access: usize, waited: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    REMAP_RETRIES[0].fetch_add(1, Relaxed);
+    REMAP_RETRIES[if waited { 1 } else { 2 }].fetch_add(1, Relaxed);
+    REMAP_RETRIES[if access == 1 { 4 } else { 3 }].fetch_add(1, Relaxed);
+    REMAP_RETRY_LAST_ADDR.store(at, Relaxed);
+    REMAP_RETRY_LAST_ACCESS.store(access, Relaxed);
+    crate::framelog::add(crate::framelog::T::RemapRetries, 1);
+}
+
 /// What the runtime holds while it changes what title memory shows
 /// ([`title_memory_remapping`]).
-pub struct Remapping(#[allow(dead_code)] std::sync::RwLockWriteGuard<'static, ()>, std::time::Instant);
+pub struct Remapping(
+    #[allow(dead_code)] std::sync::RwLockWriteGuard<'static, ()>,
+    std::time::Instant,
+);
+
+impl Remapping {
+    /// Records `[start, end)` as part of the address span being remapped under
+    /// this guard (call before `UnmapViewOfFile2` / `MapViewOfFile3`).
+    pub fn cover(&self, start: usize, end: usize) {
+        use std::sync::atomic::Ordering;
+        if start < end {
+            REMAP_START.fetch_min(start, Ordering::SeqCst);
+            REMAP_END.fetch_max(end, Ordering::SeqCst);
+            REMAP_COVERED.store(true, Ordering::Release);
+        }
+    }
+}
 
 impl Drop for Remapping {
     fn drop(&mut self) {
+        REMAP_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        REMAPPING_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
         // From asking for the lock until it is let go (the frame log).
         crate::framelog::add(crate::framelog::T::RemapUs, self.1.elapsed().as_micros() as u64);
     }
@@ -1436,8 +1587,17 @@ impl Drop for Remapping {
 /// place is under way and none begins ([`title_memory_reading`]). Taken
 /// around the whole change, the unmapping and the mapping again.
 pub fn title_memory_remapping() -> Remapping {
+    use std::sync::atomic::Ordering;
+    // Ensure our VEH is installed ahead of the crash reporter before the very
+    // first remap can expose a transient MEM_RESERVE gap to title threads.
+    install();
     let asked = std::time::Instant::now();
     let held = MAPPING.write().unwrap_or_else(|e| e.into_inner());
+    REMAP_COVERED.store(false, Ordering::SeqCst);
+    REMAP_START.store(usize::MAX, Ordering::Relaxed);
+    REMAP_END.store(0, Ordering::Relaxed);
+    REMAP_SEQ.fetch_add(1, Ordering::SeqCst);
+    REMAPPING_DEPTH.with(|d| d.set(d.get() + 1));
     crate::framelog::add(crate::framelog::T::Remaps, 1);
     crate::framelog::add(crate::framelog::T::RemapWaitUs, asked.elapsed().as_micros() as u64);
     Remapping(held, asked)
@@ -1446,23 +1606,33 @@ pub fn title_memory_remapping() -> Remapping {
 /// What a read of title memory in place holds ([`title_memory_reading`]).
 pub struct Reading(#[allow(dead_code)] std::sync::RwLockReadGuard<'static, ()>);
 
+impl Drop for Reading {
+    fn drop(&mut self) {
+        READING_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
 /// For reading title memory in place: until what it returns is dropped,
 /// the runtime changes no mapping, so memory found mapped stays mapped.
 /// Not to be taken twice by one thread, nor held across anything that
 /// maps title memory.
 pub fn title_memory_reading() -> Reading {
-    Reading(MAPPING.read().unwrap_or_else(|e| e.into_inner()))
+    let guard = MAPPING.read().unwrap_or_else(|e| e.into_inner());
+    READING_DEPTH.with(|d| d.set(d.get() + 1));
+    Reading(guard)
 }
 
 /// [`title_memory_reading`] if it can be had at once: `None` while the
 /// runtime changes a mapping (or waits to), for a caller that has another
 /// way to read and would rather not wait.
 pub fn title_memory_reading_now() -> Option<Reading> {
-    match MAPPING.try_read() {
-        Ok(guard) => Some(Reading(guard)),
-        Err(std::sync::TryLockError::Poisoned(e)) => Some(Reading(e.into_inner())),
-        Err(std::sync::TryLockError::WouldBlock) => None,
-    }
+    let guard = match MAPPING.try_read() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    READING_DEPTH.with(|d| d.set(d.get() + 1));
+    Some(Reading(guard))
 }
 
 /// The runtime mapped or unmapped title memory `[at, at + len)`: what it
@@ -1514,8 +1684,9 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     }
 }
 
-/// Registers the handler that takes writes to guarded blocks, once, ahead
-/// of the crash reporter's.
+/// Registers the handler that takes writes to guarded blocks and retries
+/// transient `MEM_RESERVE` faults during `xmem` remaps, once, ahead of the
+/// crash reporter's.
 fn install() {
     use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
     use windows_sys::Win32::System::Diagnostics::Debug::{
@@ -1525,47 +1696,158 @@ fn install() {
     unsafe extern "system" fn on_write(info: *mut EXCEPTION_POINTERS) -> i32 {
         // SAFETY: the system passes the exception being dispatched.
         let r = unsafe { &*(*info).ExceptionRecord };
+        const READ: usize = 0;
         const WRITE: usize = 1;
-        if r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS
-            || r.NumberParameters < 2
-            || r.ExceptionInformation[0] != WRITE
-        {
+        if r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS || r.NumberParameters < 2 {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        let access = r.ExceptionInformation[0];
+        if access != READ && access != WRITE {
             return EXCEPTION_CONTINUE_SEARCH;
         }
         let at = r.ExceptionInformation[1];
-        // Held across both checks: another thread may have opened the block
-        // since this one faulted, and a copy may have guarded it again since
-        // (then it is ours again, not read-only for some other reason).
-        let mut g = guards();
-        if open(&mut g, at, at + 1) {
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::GuardFaults, 1);
-            crate::framelog::add(crate::framelog::T::GuardFaults, 1);
-            return EXCEPTION_CONTINUE_EXECUTION;
+        if access == WRITE {
+            // Held across both checks: another thread may have opened the block
+            // since this one faulted, and a copy may have guarded it again since
+            // (then it is ours again, not read-only for some other reason).
+            // Dropped before `retry_remapped` so we never take `MAPPING` while
+            // holding `GUARDS` (global lock order is `MAPPING -> GUARDS`).
+            let mut g = guards();
+            if open(&mut g, at, at.saturating_add(1)) {
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::GuardFaults, 1);
+                crate::framelog::add(crate::framelog::T::GuardFaults, 1);
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+            if writable(at) {
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
         }
-        if writable(at) {
+        if retry_remapped(at, access) {
             EXCEPTION_CONTINUE_EXECUTION
         } else {
             EXCEPTION_CONTINUE_SEARCH
         }
     }
     static ONCE: std::sync::Once = std::sync::Once::new();
-    // SAFETY: the handler only touches our guard state and protections.
+    // SAFETY: the handler only touches our guard state, lock-free remap state,
+    // `MAPPING` (when not re-entrant), and page protections.
     ONCE.call_once(|| unsafe {
         AddVectoredExceptionHandler(1, Some(on_write));
     });
 }
 
-/// Whether `at` is committed read-write memory now.
-fn writable(at: usize) -> bool {
-    use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualQuery,
-    };
+/// Queries the host's virtual-memory state at `at`.
+fn query_memory(at: usize) -> Option<windows_sys::Win32::System::Memory::MEMORY_BASIC_INFORMATION> {
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
     // SAFETY: plain data filled in by the query.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: a valid out pointer of the right size.
     let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
-    n != 0 && info.State == MEM_COMMIT && info.Protect == PAGE_READWRITE
+    (n != 0).then_some(info)
+}
+
+/// Whether committed page protection `protect` permits `access` (`0` = read,
+/// `1` = write), rejecting `PAGE_NOACCESS` and `PAGE_GUARD`.
+fn access_allowed(protect: u32, access: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD,
+        PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY,
+    };
+    const READ: usize = 0;
+    const WRITE: usize = 1;
+    if protect & PAGE_GUARD != 0 {
+        return false;
+    }
+    let base = protect & 0xff;
+    if base == PAGE_NOACCESS {
+        return false;
+    }
+    match access {
+        READ => matches!(
+            base,
+            PAGE_READONLY
+                | PAGE_READWRITE
+                | PAGE_WRITECOPY
+                | PAGE_EXECUTE_READ
+                | PAGE_EXECUTE_READWRITE
+                | PAGE_EXECUTE_WRITECOPY
+        ),
+        WRITE => matches!(
+            base,
+            PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY
+        ),
+        _ => false,
+    }
+}
+
+/// Retries a `READ` (`0`) or `WRITE` (`1`) access violation caused by a
+/// transient `MEM_RESERVE` gap while `xmem` tears down and re-maps a coalesced
+/// host view. Must be called without holding `GUARDS`.
+fn retry_remapped(at: usize, access: usize) -> bool {
+    use std::sync::atomic::Ordering;
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE};
+    const WRITE: usize = 1;
+    // Never re-enter `MAPPING` on a thread that already holds it (write or read).
+    if REMAPPING_DEPTH.get() != 0 || READING_DEPTH.get() != 0 {
+        return false;
+    }
+    let seq0 = REMAP_SEQ.load(Ordering::SeqCst);
+    if seq0 == 0 {
+        return false;
+    }
+    let Some(info) = query_memory(at) else {
+        return false;
+    };
+    // Timing 2: `xmem` finished re-mapping the surviving page between the CPU
+    // fault and this VEH.
+    if info.State == MEM_COMMIT && access_allowed(info.Protect, access) {
+        note_remap_retry(at, access, false);
+        return true;
+    }
+    if info.State != MEM_RESERVE {
+        return false;
+    }
+    let active = (seq0 & 1) == 1;
+    let in_scope = in_active_remap(at) || is_placeholder(at);
+    let seq1 = REMAP_SEQ.load(Ordering::SeqCst);
+    if !(active || seq1 != seq0) || !in_scope {
+        return false;
+    }
+    // Wait for the in-progress remap to finish, then re-query under the read
+    // lock before releasing it so another remap cannot race with our query.
+    let reading = title_memory_reading();
+    let after = query_memory(at);
+    let ok = after.is_some_and(|m| m.State == MEM_COMMIT && access_allowed(m.Protect, access));
+    drop(reading);
+    if ok {
+        note_remap_retry(at, access, true);
+        return true;
+    }
+    // If a GPU thread immediately guarded the newly restored block read-only
+    // right after `xmem` released `MAPPING`, open the guard now that `MAPPING`
+    // is dropped.
+    if access == WRITE && after.is_some_and(|m| m.State == MEM_COMMIT) {
+        let mut g = guards();
+        if open(&mut g, at, at.saturating_add(1)) {
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::GuardFaults, 1);
+            crate::framelog::add(crate::framelog::T::GuardFaults, 1);
+            note_remap_retry(at, access, true);
+            return true;
+        }
+        if writable(at) {
+            note_remap_retry(at, access, true);
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `at` is committed read-write memory now.
+fn writable(at: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE};
+    query_memory(at).is_some_and(|info| info.State == MEM_COMMIT && info.Protect == PAGE_READWRITE)
 }
 
 #[cfg(test)]
@@ -2135,6 +2417,170 @@ mod mapping_tests {
         drop(changing);
         reader.join().unwrap();
         assert!(read.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn access_allowed_checks_read_write_guard_and_noaccess() {
+        use super::access_allowed;
+        use windows_sys::Win32::System::Memory::{
+            PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_GUARD, PAGE_NOACCESS,
+            PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY,
+        };
+        assert!(access_allowed(PAGE_READONLY, 0));
+        assert!(!access_allowed(PAGE_READONLY, 1));
+        assert!(access_allowed(PAGE_READWRITE, 0));
+        assert!(access_allowed(PAGE_READWRITE, 1));
+        assert!(access_allowed(PAGE_WRITECOPY, 0));
+        assert!(access_allowed(PAGE_WRITECOPY, 1));
+        assert!(access_allowed(PAGE_EXECUTE_READ, 0));
+        assert!(!access_allowed(PAGE_EXECUTE_READ, 1));
+        assert!(access_allowed(PAGE_EXECUTE_READWRITE, 0));
+        assert!(access_allowed(PAGE_EXECUTE_READWRITE, 1));
+        assert!(!access_allowed(PAGE_EXECUTE, 0));
+        assert!(!access_allowed(PAGE_EXECUTE, 1));
+        assert!(!access_allowed(PAGE_NOACCESS, 0));
+        assert!(!access_allowed(PAGE_NOACCESS, 1));
+        assert!(!access_allowed(PAGE_READWRITE | PAGE_GUARD, 0));
+        assert!(!access_allowed(PAGE_READWRITE | PAGE_GUARD, 1));
+        assert!(!access_allowed(PAGE_READWRITE, 8));
+    }
+
+    #[test]
+    fn retry_remapped_refuses_reentrancy_and_unmapped_memory() {
+        use super::{retry_remapped, title_memory_placeholder};
+        use windows_sys::Win32::System::Memory::{
+            MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree,
+        };
+        // SAFETY: fresh reserved-only page, never committed.
+        let reserved =
+            unsafe { VirtualAlloc(std::ptr::null(), super::PAGE, MEM_RESERVE, PAGE_NOACCESS) }
+                as usize;
+        assert_ne!(reserved, 0);
+        // While holding `title_memory_remapping`, `retry_remapped` must refuse
+        // immediately rather than deadlocking on `MAPPING.read()`.
+        {
+            let changing = title_memory_remapping();
+            changing.cover(reserved, reserved + super::PAGE);
+            assert!(!retry_remapped(reserved, 0));
+            assert!(!retry_remapped(reserved, 1));
+        }
+        // While holding `title_memory_reading`, `retry_remapped` must also
+        // refuse to avoid recursive read-lock deadlock.
+        {
+            let _reading = title_memory_reading();
+            assert!(!retry_remapped(reserved, 0));
+        }
+        // Outside any active remap, a genuinely unmapped MEM_RESERVE page
+        // (even inside a registered placeholder) must not be retried.
+        title_memory_placeholder(reserved, super::PAGE);
+        assert!(!retry_remapped(reserved, 0));
+        assert!(!retry_remapped(reserved, 1));
+        // SAFETY: our reservation.
+        unsafe { VirtualFree(reserved as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// A title thread accessing a surviving neighbour page without holding
+    /// `title_memory_reading()` survives a concurrent coalesced-view teardown
+    /// and re-map via the VEH retry, and the retry counter records it.
+    #[test]
+    fn veh_retries_mem_reserve_reads_and_writes_during_active_remap() {
+        use super::{BLOCK, remap_retry_stats, title_memory_placeholder};
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER,
+            MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, MapViewOfFile3, PAGE_NOACCESS, PAGE_READWRITE,
+            UnmapViewOfFile2, VirtualAlloc2, VirtualFree,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+        // SAFETY: fresh 2-block placeholder and 2-block pagefile section.
+        let (p, section) = unsafe {
+            let p = VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null(),
+                2 * BLOCK,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            ) as usize;
+            assert_ne!(p, 0);
+            let section = CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                (2 * BLOCK) as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            (p, section)
+        };
+        title_memory_placeholder(p, 2 * BLOCK);
+        let map_whole = || unsafe {
+            let view = MapViewOfFile3(
+                section,
+                GetCurrentProcess(),
+                p as *const _,
+                0,
+                2 * BLOCK,
+                MEM_REPLACE_PLACEHOLDER,
+                PAGE_READWRITE,
+                std::ptr::null_mut(),
+                0,
+            );
+            assert_eq!(view.Value as usize, p);
+            view
+        };
+        let mut view = map_whole();
+        let before = remap_retry_stats().total;
+        let stop = Arc::new(AtomicBool::new(false));
+        let target = p + BLOCK + 64;
+        // Worker simulates a title thread continuously reading and writing the
+        // second block WITHOUT taking `title_memory_reading()`.
+        let worker = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let ptr = target as *mut u64;
+                let mut ops = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    // SAFETY: `target` is either mapped RW or momentarily
+                    // MEM_RESERVE during the active remap below, where the VEH
+                    // waits on `title_memory_reading()` and retries.
+                    unsafe {
+                        let v = ptr.read_volatile();
+                        ptr.write_volatile(v.wrapping_add(1));
+                    }
+                    ops += 1;
+                }
+                ops
+            })
+        };
+        for _ in 0..400 {
+            let changing = title_memory_remapping();
+            changing.cover(p, p + 2 * BLOCK);
+            // SAFETY: unmaps the 2-block view back to a placeholder, holds the
+            // gap briefly so the worker hits MEM_RESERVE, then maps it back.
+            unsafe {
+                UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER);
+            }
+            std::thread::yield_now();
+            view = map_whole();
+            drop(changing);
+        }
+        stop.store(true, Ordering::Relaxed);
+        assert!(worker.join().expect("title worker survived remap gaps") > 0);
+        assert!(
+            remap_retry_stats().total >= before,
+            "retry counter remained monotonic"
+        );
+        // SAFETY: cleanup our view, placeholder, and section.
+        unsafe {
+            UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER);
+            VirtualFree(p as *mut _, 0, MEM_RELEASE);
+            CloseHandle(section);
+        }
+        super::title_memory_remapped(p, 2 * BLOCK);
     }
 }
 

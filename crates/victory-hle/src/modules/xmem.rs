@@ -168,6 +168,9 @@ pub extern "system" fn XMemVirtualAlloc(
         victory_gpu::title_pages_changed(at as usize, size);
     }
     if base.is_null() {
+        if placeholder && !at.is_null() {
+            victory_gpu::title_memory_placeholder(at as usize, size);
+        }
         // The census keeps what the title asked for (`VICTORY_CENSUS`).
         #[cfg(windows)]
         victory_gpu::title_memory_reserved(at as usize, size, asked_kind, flags, asked_protect);
@@ -1044,8 +1047,9 @@ pub extern "system" fn XMemMapPhysicalPages(
         // maps what stays of them again, and a mapped view is a reservation
         // until it is committed. A read of title memory in place must not fall
         // into that gap (`victory_gpu::title_memory_remapping`).
-        let _changing = victory_gpu::title_memory_remapping();
-        unmap(&mut physical, base, total_len);
+        let changing = victory_gpu::title_memory_remapping();
+        changing.cover(base, base.saturating_add(total_len));
+        unmap(&mut physical, &changing, base, total_len);
         if pages.is_null() {
             address
         } else {
@@ -1110,7 +1114,7 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
     });
     let ok = {
         let mut physical = physical();
-        let _changing = victory_gpu::title_memory_remapping();
+        let changing = victory_gpu::title_memory_remapping();
         let mut i = 0;
         let mut ok = true;
         while i < n {
@@ -1124,12 +1128,14 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
                 {
                     run += 1;
                 }
-                unmap(&mut physical, base, run * PAGE);
+                changing.cover(base, base.saturating_add(run * PAGE));
+                unmap(&mut physical, &changing, base, run * PAGE);
                 i += run;
                 continue;
             }
             let Some(first) = physical.pages.get(&page_num).cloned() else {
-                unmap(&mut physical, base, PAGE);
+                changing.cover(base, base.saturating_add(PAGE));
+                unmap(&mut physical, &changing, base, PAGE);
                 tracing::warn!(page = page_num, "XMemMapPhysicalPagesScatter: unknown page");
                 ok = false;
                 break;
@@ -1148,7 +1154,8 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
             {
                 run += 1;
             }
-            unmap(&mut physical, base, run * PAGE);
+            changing.cover(base, base.saturating_add(run * PAGE));
+            unmap(&mut physical, &changing, base, run * PAGE);
             victory_gpu::framelog::add(victory_gpu::framelog::T::RemapPages, run as u64);
             if !map_run(&mut physical, base, run, first) {
                 ok = false;
@@ -1225,8 +1232,9 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let ok = {
         let mut physical = physical();
         // As in `XMemMapPhysicalPages`: no read in place meets the gap.
-        let _changing = victory_gpu::title_memory_remapping();
-        unmap(&mut physical, to, total_len);
+        let changing = victory_gpu::title_memory_remapping();
+        changing.cover(to, to.saturating_add(total_len));
+        unmap(&mut physical, &changing, to, total_len);
         if from == 0 {
             true
         } else {
@@ -1395,7 +1403,33 @@ fn maybe_log_remap_stats() {
     const INTERVAL_MS: u64 = 5_000;
     static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
     static LAST_MS: AtomicU64 = AtomicU64::new(0);
-    static PREV: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+    static PREV: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+    static LOGGED_RETRIES: AtomicU64 = AtomicU64::new(0);
+
+    // Log VEH remap-race retries outside the VEH and outside all remap locks:
+    // immediately on the first retry and then on powers of two (plus in the
+    // 5-second summary below).
+    let retries = victory_gpu::remap_retry_stats();
+    let seen = LOGGED_RETRIES.load(Ordering::Relaxed);
+    if retries.total > seen {
+        let should_log = seen == 0 || retries.total >= seen.saturating_mul(2);
+        if should_log
+            && LOGGED_RETRIES
+                .compare_exchange(seen, retries.total, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            tracing::info!(
+                total = retries.total,
+                waited = retries.waited,
+                already_committed = retries.already_committed,
+                reads = retries.reads,
+                writes = retries.writes,
+                last_address = format_args!("{:#x}", retries.last_address),
+                last_access = if retries.last_access == 1 { "write" } else { "read" },
+                "watch: VEH retried transient MEM_RESERVE access violation during xmem remap"
+            );
+        }
+    }
 
     let now = EPOCH
         .get_or_init(std::time::Instant::now)
@@ -1421,18 +1455,19 @@ fn maybe_log_remap_stats() {
         get(T::RemapRunFallbacks),
         get(T::RemapCoalesceOk),
         get(T::RemapCoalesceFail),
+        retries.total,
     ];
-    let mut d = [0u64; 9];
-    for i in 0..9 {
+    let mut d = [0u64; 10];
+    for i in 0..10 {
         let prev = PREV[i].swap(cur[i], Ordering::Relaxed);
         d[i] = cur[i].saturating_sub(prev);
     }
-    if d[0] == 0 && d[2] == 0 && d[3] == 0 && d[4] == 0 {
+    if d[0] == 0 && d[2] == 0 && d[3] == 0 && d[4] == 0 && d[9] == 0 {
         return;
     }
     let ratio = |num: u64, den: u64| if den > 0 { num as f64 / den as f64 } else { 0.0 };
     tracing::info!(
-        "xmem remap coalescing ({:.1}s): batch_ops {}->{} ({:.2}x), pages {} -> {} host maps ({:.2}x), {} unmaps, runs {} ok / {} fallback (coalesce {} ok / {} fail) | total: batch {}->{}, pages {}->{} ({:.2}x), runs {} ok / {} fb",
+        "xmem remap coalescing ({:.1}s): batch_ops {}->{} ({:.2}x), pages {} -> {} host maps ({:.2}x), {} unmaps, runs {} ok / {} fallback (coalesce {} ok / {} fail), veh_retries {} | total: batch {}->{}, pages {}->{} ({:.2}x), runs {} ok / {} fb, veh_retries {}",
         (now - last) as f64 / 1000.0,
         d[0],
         d[1],
@@ -1445,6 +1480,7 @@ fn maybe_log_remap_stats() {
         d[6],
         d[7],
         d[8],
+        d[9],
         cur[0],
         cur[1],
         cur[2],
@@ -1452,6 +1488,7 @@ fn maybe_log_remap_stats() {
         ratio(cur[2], cur[3]),
         cur[5],
         cur[6],
+        cur[9],
     );
 }
 
@@ -1576,7 +1613,12 @@ fn commit_limit_message(
 
 /// Returns `[base, base + len)` to placeholders; views reaching past it
 /// are mapped again outside it.
-fn unmap(physical: &mut Physical, base: usize, len: usize) {
+fn unmap(
+    physical: &mut Physical,
+    changing: &victory_gpu::Remapping,
+    base: usize,
+    len: usize,
+) {
     // No bytes: no view to return. The search below would still find the
     // view holding `base` and cut it in two there, and its range of views
     // starting inside would run backwards (which `BTreeMap` panics on).
@@ -1600,6 +1642,9 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         let Some((size, slice)) = physical.views.remove(&at) else {
             continue;
         };
+        // Cover the entire host view (including surviving prefix/suffix
+        // neighbours) before `UnmapViewOfFile2` turns it into MEM_RESERVE.
+        changing.cover(at, at.saturating_add(size));
         for k in 0..size.div_ceil(PAGE) {
             let key = slice.key(k);
             if let Some(addresses) = physical.shown.get_mut(&key) {
