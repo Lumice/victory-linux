@@ -56,13 +56,46 @@ pub(crate) struct Heap {
     /// descriptor order when a draw first uses them (decision 0007, step
     /// 3); slots written before wait in `pending`.
     #[cfg(windows)]
-    host: std::sync::OnceLock<Option<host::HostHeap>>,
+    host: std::sync::OnceLock<host::HostHeap>,
     #[cfg(windows)]
     pending: std::sync::Mutex<Vec<u32>>,
     /// Changed pages of a placed shader-visible heap. Some titles copy
     /// descriptor records into it as bytes, without a descriptor API call.
     #[cfg(windows)]
     written: Option<crate::watch::Tracked>,
+}
+
+#[cfg(windows)]
+pub(crate) use host::fallback_samplers;
+
+/// Creates a shader-visible descriptor heap for unit/GPU tests (`size > 0`
+/// for a placed heap at `address`, `0` for an owned heap) and returns its
+/// handle.
+#[cfg(all(windows, test))]
+pub(crate) fn test_create_heap(kind: u32, count: u32, address: u64, size: u64) -> This {
+    #[repr(C)]
+    struct Extended(HeapDesc, Placement);
+    let extended = Extended(
+        HeapDesc {
+            kind,
+            count,
+            flags: SHADER_VISIBLE,
+            nodes: 1,
+        },
+        Placement { address, size },
+    );
+    let mut h: This = std::ptr::null();
+    let hr = create_heap(std::ptr::null(), &extended.0, &HEAP_IIDS[0], &mut h);
+    assert_eq!(hr, crate::object::S_OK, "test_create_heap failed: {hr:#x}");
+    h
+}
+
+/// Releases a heap created by [`test_create_heap`].
+#[cfg(all(windows, test))]
+pub(crate) fn test_release_heap(h: This) {
+    if !h.is_null() {
+        crate::object::slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
+    }
 }
 
 pub(crate) fn heap<'a>(this: This) -> &'a Heap {
@@ -82,25 +115,23 @@ impl Heap {
     #[cfg(windows)]
     pub(crate) fn host(&self) -> Option<&host::HostHeap> {
         if let Some(h) = self.host.get() {
-            return h.as_ref();
+            return Some(h);
         }
         if self.desc.flags & SHADER_VISIBLE == 0 || !matches!(self.desc.kind, VIEWS_KIND | SAMPLERS)
         {
             return None;
         }
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        // A recorder can take the fast path as soon as the OnceLock is
-        // initialized. Publish only after replaying the queued writes.
-        self.host
-            .get_or_init(|| {
-                let step = u64::from(increment(self.desc.kind)?);
-                let h = host::HostHeap::new(self.samplers(), self.desc.count)?;
-                for i in pending.drain(..) {
-                    h.mirror(i, self.start + u64::from(i) * step, false);
-                }
-                Some(h)
-            })
-            .as_ref()
+        if let Some(h) = self.host.get() {
+            return Some(h);
+        }
+        let step = u64::from(increment(self.desc.kind)?);
+        let h = host::HostHeap::new(self.samplers(), self.desc.count)?;
+        for i in pending.drain(..) {
+            h.mirror(i, self.start + u64::from(i) * step, false);
+        }
+        let _ = self.host.set(h);
+        self.host.get()
     }
 
     /// The handle of descriptor `index` of this heap.
@@ -163,9 +194,7 @@ fn mirror(handle: u64) {
         None => pending.push(index),
         Some(host) => {
             drop(pending);
-            if let Some(host) = host {
-                host.mirror(index, handle, false);
-            }
+            host.mirror(index, handle, false);
         }
     }
 }
@@ -194,7 +223,7 @@ pub(crate) fn sync_heaps() {
     for &(start, end, at) in heaps.iter() {
         // SAFETY: registered heaps are live (removed when dropped).
         let heap = unsafe { &*(at as *const Heap) };
-        let (Some(Some(host)), Some(written), Some(step)) =
+        let (Some(host), Some(written), Some(step)) =
             (heap.host.get(), &heap.written, increment(heap.desc.kind))
         else {
             continue;
@@ -527,7 +556,7 @@ pub(crate) fn release_dynamic(heap: usize, id: u64, first: u32, n: u32) {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     if heaps.iter().any(|&(_, _, h)| h == heap)
         // SAFETY: registered heaps are live (removed when dropped).
-        && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
+        && let Some(host) = unsafe { &*(heap as *const Heap) }.host.get()
     {
         host.release(id, first, n);
     }
@@ -543,7 +572,7 @@ impl Drop for Heap {
         // Its run of title-memory views goes with it: a heap made later at
         // the same address must not find this one's run (fork pull request
         // #589, AscilCH).
-        if let Some(Some(host)) = self.host.get() {
+        if let Some(host) = self.host.get() {
             crate::memory::forget_heap(host);
         }
     }
@@ -1068,7 +1097,7 @@ pub(crate) fn make_waiting() {
                 Some(View::Shader(r, _) | View::Unordered(r, _, _)) => r == resource,
                 _ => false,
             };
-            if same && let Some(Some(host)) = heap.host.get() {
+            if same && let Some(host) = heap.host.get() {
                 host.mirror(index, handle, true);
             }
         }
@@ -1153,11 +1182,35 @@ pub(crate) fn take_forgotten() -> Option<Vec<u32>> {
 }
 
 /// The record at `handle` (a descriptor slot in title memory): its tag and
-/// two words, read as they are.
+/// two words, read through a fault-safe copy (`None` if `handle` is 0 or
+/// points into unmapped/inaccessible memory).
+pub(crate) fn try_record_at(handle: u64) -> Option<[u32; 3]> {
+    if handle == 0 {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        let mut bytes = [0u8; 12];
+        if !crate::host::read_into_now(handle as *const u8, &mut bytes) {
+            return None;
+        }
+        Some([
+            u32::from_le_bytes(bytes[0..4].try_into().unwrap()),
+            u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
+            u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
+        ])
+    }
+    #[cfg(not(windows))]
+    {
+        // SAFETY: on non-Windows unit targets test handles point to live slices.
+        Some(unsafe { (handle as *const [u32; 3]).read_unaligned() })
+    }
+}
+
+/// The record at `handle` (a descriptor slot in title memory): its tag and
+/// two words, read as they are (`[0; 3]` if unmapped).
 pub(crate) fn record_at(handle: u64) -> [u32; 3] {
-    // SAFETY: the handle is a descriptor slot in title memory, at least 16
-    // bytes.
-    unsafe { (handle as *const [u32; 3]).read_unaligned() }
+    try_record_at(handle).unwrap_or([0; 3])
 }
 
 /// The view table entry a record names, if it names one (not a view named
@@ -1184,11 +1237,7 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
 
 /// The view recorded at `handle`, if one is (and its resource is alive).
 pub(crate) fn view(handle: u64) -> Option<View> {
-    if handle == 0 {
-        return None;
-    }
-    // SAFETY: the handle is a descriptor slot the title passes back.
-    let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+    let [tag, i, generation] = try_record_at(handle)?;
     if tag != VIEW_TAG {
         return None;
     }
@@ -1199,11 +1248,7 @@ pub(crate) fn view(handle: u64) -> Option<View> {
 /// (`host::HostHeap::publish`).
 #[cfg(windows)]
 pub(crate) fn view_and_key(handle: u64) -> Option<(View, u64)> {
-    if handle == 0 {
-        return None;
-    }
-    // SAFETY: as in `view`.
-    let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+    let [tag, i, generation] = try_record_at(handle)?;
     if tag != VIEW_TAG {
         return None;
     }

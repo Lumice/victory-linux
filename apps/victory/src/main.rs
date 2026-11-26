@@ -7,6 +7,7 @@ mod census;
 mod inspect;
 mod run;
 mod shader;
+mod stallwatch;
 mod translate;
 
 use std::path::PathBuf;

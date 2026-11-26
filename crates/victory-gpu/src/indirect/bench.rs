@@ -13,7 +13,7 @@ use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIFactory4,
 };
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
-use windows::core::{Interface, PCSTR};
+use windows::core::Interface;
 
 /// Draws a frame (the title's gameplay frames hold about 3,200 indirect
 /// executions, #107), records a window holds, and how far apart the
@@ -34,29 +34,7 @@ float4 ps() : SV_Target { return float4(1, 0.5, 0.25, 1); }
 "#;
 
 fn compile(entry: &str, target: &str) -> Vec<u8> {
-    let entry = std::ffi::CString::new(entry).unwrap();
-    let target = std::ffi::CString::new(target).unwrap();
-    let mut code: Option<ID3DBlob> = None;
-    // SAFETY: the source and names outlive the call.
-    unsafe {
-        D3DCompile(
-            SHADERS.as_ptr().cast(),
-            SHADERS.len(),
-            s!("bench"),
-            None,
-            None,
-            PCSTR(entry.as_ptr().cast()),
-            PCSTR(target.as_ptr().cast()),
-            0,
-            0,
-            &mut code,
-            None,
-        )
-        .unwrap();
-        let code = code.unwrap();
-        std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize())
-            .to_vec()
-    }
+    crate::host::compile_hlsl(SHADERS, "bench", entry, target).unwrap()
 }
 
 /// The clamp as it was before it charged the budget once per group

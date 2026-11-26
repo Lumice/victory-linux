@@ -571,11 +571,8 @@ pub(crate) fn line(frames: f64) {
 mod tests {
     use super::*;
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
-    use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
-    use windows::Win32::Graphics::Direct3D::ID3DBlob;
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
     use windows::Win32::Graphics::Dxgi::*;
-    use windows::core::s;
 
     /// A lane's busy time counts each moment once: a job sent while the
     /// one before it still ran adds only what came after that one.
@@ -670,24 +667,8 @@ void main() {
                 // queues of a test are kept for them.
                 let second: &'static Second = Box::leak(Box::new(Second::new(&device, bits).expect("copy queues on WARP")));
                 second.clocked();
-                let mut code: Option<ID3DBlob> = None;
-                D3DCompile(
-                    SLOW_STORE.as_ptr().cast(),
-                    SLOW_STORE.len(),
-                    s!("slow store"),
-                    None,
-                    None,
-                    s!("main"),
-                    s!("cs_5_1"),
-                    0,
-                    0,
-                    &mut code,
-                    None,
-                )
-                .expect("the test's shader compiles");
-                let code = code?;
-                let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
-                let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes).ok()?;
+                let bytes = crate::host::compile_hlsl(SLOW_STORE, "slow store", "main", "cs_5_1").ok()?;
+                let root: ID3D12RootSignature = device.CreateRootSignature(0, &bytes).ok()?;
                 let pso: ID3D12PipelineState = device
                     .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
                         pRootSignature: std::mem::transmute_copy(&root),

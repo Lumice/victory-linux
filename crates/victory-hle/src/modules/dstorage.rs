@@ -465,6 +465,61 @@ impl Scheduler {
     }
 }
 
+/// Whether self-submitted PAGE_DESTINATION reads and trailing status entries
+/// stay in `lane.held` until the title calls `Submit` (`VICTORY_DSTORAGE_HOLD=0`
+/// disables holding; on by default).
+fn dstorage_hold() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_DSTORAGE_HOLD").is_none_or(|v| v != "0");
+        if !on {
+            tracing::info!("dstorage: auto-hold disabled (VICTORY_DSTORAGE_HOLD=0)");
+        }
+        on
+    })
+}
+
+/// Non-blocking snapshot of DirectStorage queues/staging state (`stallwatch`).
+pub fn debug_summary() -> String {
+    use std::fmt::Write;
+    let Some(s) = scheduler() else {
+        return "dstorage: uninitialized".into();
+    };
+    let Ok(lanes) = s.lanes.try_lock() else {
+        return "dstorage: lanes=<locked>".into();
+    };
+    let mut out = format!(
+        "dstorage: staged={}/{} starved={} done=(reqs={},bytes={},ms={}) refused={} lanes={}",
+        lanes.staged,
+        lanes.staging,
+        lanes.starved,
+        lanes.done.0,
+        lanes.done.1,
+        lanes.done.2.as_millis(),
+        lanes.refused,
+        lanes.lanes.len(),
+    );
+    let mut ids: Vec<u64> = lanes.lanes.keys().copied().collect();
+    ids.sort_unstable();
+    for id in ids.into_iter().take(16) {
+        if let Some(l) = lanes.lanes.get(&id) {
+            let _ = write!(
+                out,
+                " lane#{id}(c={},unsub={},held={},reads={},run={},stat={},fail={},closed={})",
+                l.class,
+                l.unsubmitted.len(),
+                l.held.len(),
+                l.reads.len(),
+                l.running.len(),
+                l.statuses.len(),
+                l.failures.len(),
+                l.closed,
+            );
+        }
+    }
+    out
+}
+
 /// The walls trace (`VICTORY_WALLS_TRACE`): 0 or unset: off; 1: a line for
 /// every read request that fails, with its file; 2: for every request (the
 /// list of a launch's reads, by file and offset, is what a launch with the
@@ -697,6 +752,7 @@ impl Lanes {
         commands.append(&mut lane.unsubmitted);
         for command in commands {
             let hold = !explicit
+                && dstorage_hold()
                 && match &command {
                     Command::Read(r) => r.options & PAGE_DESTINATION != 0,
                     Command::Status(_) => !lane.held.is_empty(),
@@ -2026,5 +2082,12 @@ mod tests {
         assert_eq!(inflate(&bad_body, &mut out), Err(INVALID_DATA));
         assert_eq!(inflate(&packed, &mut out), Ok(plain.len()));
         assert_eq!(out, plain);
+    }
+
+    #[test]
+    fn debug_summary_is_non_blocking_and_valid() {
+        let s = super::debug_summary();
+        assert!(s.starts_with("dstorage:"), "{s}");
+        assert!(super::dstorage_hold());
     }
 }

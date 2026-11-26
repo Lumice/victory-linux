@@ -94,6 +94,30 @@ pub use host::on_failure;
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_view};
 #[cfg(windows)]
 pub use watch::{
-    title_memory_committed, title_memory_reading, title_memory_remapped, title_memory_remapping, title_memory_written,
+    allocation_span, reading_on_this_thread, title_memory_committed, title_memory_reading,
+    title_memory_remapped, title_memory_remapping, title_memory_written,
     writing as kernel_will_write,
 };
+
+/// Current frame index and a lock-free runtime summary (`stallwatch`).
+#[cfg(windows)]
+pub fn current_frame_and_summary() -> (u64, String) {
+    (frame::current(), draw::summary())
+}
+
+#[cfg(not(windows))]
+pub fn current_frame_and_summary() -> (u64, String) {
+    (0, String::new())
+}
+
+/// Lock-free progress tuple `(frame, submitted, finished)` for `stallwatch`.
+#[cfg(windows)]
+pub fn stall_progress() -> (u64, u64, u64) {
+    let (submitted, finished) = host::progress();
+    (frame::current(), submitted, finished)
+}
+
+#[cfg(not(windows))]
+pub fn stall_progress() -> (u64, u64, u64) {
+    (0, 0, 0)
+}

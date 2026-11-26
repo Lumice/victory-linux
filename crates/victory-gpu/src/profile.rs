@@ -716,14 +716,8 @@ impl Sampler {
         let reuse = self.config.reuse;
         let thread = &mut self.threads[at];
         thread.looks += 1;
-        let mut cycles = 0;
-        // SAFETY: a thread handle of ours and a valid out pointer.
-        if unsafe { QueryThreadCycleTime(thread.handle, &mut cycles) } == 0 {
-            thread.missed += 1;
-            return;
-        }
-        let ran = cycles.saturating_sub(thread.cycles);
-        thread.cycles = cycles;
+        let per_us = self.cycles_per_us;
+        let ran = cycles_since(thread.handle, &mut thread.cycles, per_us);
         // It has not run since the last look: it is where it was. A
         // thread that was suspended for that look ran to be suspended and
         // let go, which is not running its own code.
@@ -986,8 +980,7 @@ impl Sampler {
         }
         let (low, high) = stack_of(handle);
         let mut cycles = 0;
-        // SAFETY: a thread handle of ours and a valid out pointer.
-        unsafe { QueryThreadCycleTime(handle, &mut cycles) };
+        cycles_since(handle, &mut cycles, self.cycles_per_us);
         self.threads.push(Thread {
             id,
             handle,
@@ -1022,6 +1015,7 @@ impl Sampler {
         self.scanned = Instant::now();
         self.round += 1;
         let wanted = self.config.roles;
+        let per_us = self.cycles_per_us;
         for known in &KNOWN_THREADS {
             let id = known.thread.load(Relaxed);
             if id == 0 || id == self.me {
@@ -1083,8 +1077,7 @@ impl Sampler {
                         continue;
                     }
                     let mut cycles = 0;
-                    // SAFETY: a thread handle of ours, a valid out pointer.
-                    unsafe { QueryThreadCycleTime(handle, &mut cycles) };
+                    cycles_since(handle, &mut cycles, per_us);
                     v.insert(Other {
                         handle,
                         cycles,
@@ -1112,11 +1105,7 @@ impl Sampler {
                 }
                 continue;
             }
-            let mut cycles = 0;
-            // SAFETY: a thread handle of ours and a valid out pointer.
-            unsafe { QueryThreadCycleTime(other.handle, &mut cycles) };
-            busy.push((cycles.saturating_sub(other.cycles), id));
-            other.cycles = cycles;
+            busy.push((cycles_since(other.handle, &mut other.cycles, per_us), id));
         }
         // Threads that ended: no longer looked at; what was sampled stays.
         // (A thread we hold a handle to is still listed after its end.)
@@ -1407,6 +1396,38 @@ fn gpr(context: &CONTEXT, n: u8) -> u64 {
         14 => context.R14,
         _ => context.R15,
     }
+}
+
+/// The cycles a thread used since `was`, storing the new mark: its cycle
+/// counter, or its own processor times where the host has none (Wine's
+/// `QueryThreadCycleTime` fails; `GetThreadTimes` works), scaled so that
+/// [`Sampler::cycles_per_us`] still reads them in microseconds.
+fn cycles_since(thread: HANDLE, was: &mut u64, per_us: f64) -> u64 {
+    let mut cycles = 0;
+    // SAFETY: a thread handle of ours and a valid out pointer.
+    if unsafe { QueryThreadCycleTime(thread, &mut cycles) } != 0 {
+        let ran = cycles.saturating_sub(*was);
+        *was = cycles;
+        return ran;
+    }
+    let now = thread_cpu_us(thread);
+    let us = now.saturating_sub(*was);
+    *was = now;
+    (us as f64 * per_us) as u64
+}
+
+/// Microseconds `thread` has spent running in kernel and user mode.
+fn thread_cpu_us(thread: HANDLE) -> u64 {
+    use windows_sys::Win32::Foundation::FILETIME;
+    let zero = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+    // SAFETY: a live thread handle and four valid out pointers.
+    unsafe { GetThreadTimes(thread, &mut created, &mut exited, &mut kernel, &mut user) };
+    let ticks = |t: FILETIME| u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime);
+    (ticks(kernel) + ticks(user)) / 10
 }
 
 /// The processor counter's cycles per microsecond, measured.

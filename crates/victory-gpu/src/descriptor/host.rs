@@ -747,6 +747,7 @@ impl TextureQueue {
 
     fn remove(&mut self, index: u32) {
         self.slots.remove(&index);
+        self.held.remove(&index);
     }
 
     /// Up to `max` slots due at `frame`, each with its write number, in
@@ -802,6 +803,7 @@ impl TextureQueue {
         if let Some(w) = self.same(index, write) {
             w.due = frame + (1u64 << w.looks.min(16)).min(most.max(1));
             w.looks = w.looks.saturating_add(1);
+            w.checked = (0, 0, 0, 0, 0);
         }
     }
 
@@ -841,6 +843,7 @@ impl TextureQueue {
     fn partly(&mut self, index: u32, write: u64, due: u64, mapped: u64) {
         if let Some(w) = self.same(index, write) {
             (w.due, w.looks, w.mapped) = (due, 0, mapped.max(1));
+            w.checked = (0, 0, 0, 0, 0);
         }
     }
 
@@ -915,7 +918,7 @@ impl TextureQueue {
         for w in self.slots.values() {
             if w.mapped > 0 {
                 c[3] += 1;
-            } else if w.looks > 0 {
+            } else if w.looks > 0 && w.checked.2 == 0 {
                 c[2] += 1;
             }
             if w.due <= frame {
@@ -1141,6 +1144,22 @@ impl HostHeap {
                 }
             }
         };
+        let strides = if sampler {
+            None
+        } else {
+            let bytes = u64::from(victory_shader::emit::SLOT_STRIDES_COUNT) * 4;
+            let Some((buffer, data)) = host.upload_buffer(bytes) else {
+                tracing::warn!(bytes, count, "no stride upload buffer for host view heap");
+                return None;
+            };
+            // SAFETY: the buffer's whole mapping; a live buffer.
+            let stride_gpu = unsafe {
+                std::ptr::write_bytes(data, 0, bytes as usize);
+                buffer.GetGPUVirtualAddress()
+            };
+            crate::host::name(&buffer, || "element strides by view heap slot".to_owned());
+            Some((buffer, stride_gpu, data as usize))
+        };
         // SAFETY: a live heap.
         let (cpu, step) = unsafe {
             (
@@ -1157,19 +1176,6 @@ impl HostHeap {
             u64::from(step),
             sampler,
         ));
-        let strides = (!sampler)
-            .then(|| {
-                let bytes = u64::from(victory_shader::emit::SLOT_STRIDES_COUNT) * 4;
-                let (buffer, data) = host.upload_buffer(bytes)?;
-                // SAFETY: the buffer's whole mapping; a live buffer.
-                let gpu = unsafe {
-                    std::ptr::write_bytes(data, 0, bytes as usize);
-                    buffer.GetGPUVirtualAddress()
-                };
-                crate::host::name(&buffer, || "element strides by view heap slot".to_owned());
-                Some((buffer, gpu, data as usize))
-            })
-            .flatten();
         let h = HostHeap {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             heap,
@@ -1261,6 +1267,41 @@ impl HostHeap {
     fn null_sampler(&self, index: u32) {
         null_sampler(self.cpu(index));
     }
+}
+
+/// Initializes a lazily allocated [`HostHeap`] singleton without caching `None`
+/// on transient creation failure.
+pub(crate) fn get_or_try_init_heap<'a>(
+    slot: &'a std::sync::OnceLock<HostHeap>,
+    lock: &Mutex<()>,
+    init: impl FnOnce() -> Option<HostHeap>,
+) -> Option<&'a HostHeap> {
+    if let Some(h) = slot.get() {
+        return Some(h);
+    }
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(h) = slot.get() {
+        return Some(h);
+    }
+    let h = init()?;
+    let _ = slot.set(h);
+    slot.get()
+}
+
+/// A sampler heap of our own, for lists that set a root signature whose
+/// sampler heap is indexed directly (`SAMPLER_HEAP_DIRECTLY_INDEXED`) while
+/// the title binds no sampler heap: D3D12 requires one to be bound first
+/// (the debug layer's id 1419), and breaking that rule removes the device on
+/// NVIDIA. Slot 0 holds a point sampler, so an indexed read of it returns
+/// something defined rather than whatever the memory held.
+pub(crate) fn fallback_samplers() -> Option<&'static HostHeap> {
+    static HEAP: std::sync::OnceLock<HostHeap> = std::sync::OnceLock::new();
+    static INIT: Mutex<()> = Mutex::new(());
+    get_or_try_init_heap(&HEAP, &INIT, || {
+        let heap = HostHeap::new(true, 1)?;
+        null_sampler(heap.cpu(0));
+        Some(heap)
+    })
 }
 
 /// A plain point sampler at `at`.
@@ -1884,6 +1925,7 @@ impl HostHeap {
             if tabled_out() {
                 let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
                 if textures.slots.remove(&index).is_some() {
+                    textures.held.remove(&index);
                     TABLED_WRITES[1].fetch_add(1, Relaxed);
                 }
             }
@@ -2077,12 +2119,50 @@ impl HostHeap {
         self.keep(index, kept.flatten());
     }
 
+    /// The two identical descriptors an unordered access clear needs. Resolve
+    /// the view once so a change to the resource behind it cannot split them.
+    pub(crate) fn make_clear_view(
+        &self,
+        index: u32,
+        view: &View,
+        cpu: D3D12_CPU_DESCRIPTOR_HANDLE,
+    ) -> Option<ID3D12Resource> {
+        let device = &host()?.device;
+        let resource = make(view, cpu).flatten()?;
+        // SAFETY: cpu is a CPU-only view, index a reserved shader-visible slot.
+        unsafe {
+            device.CopyDescriptorsSimple(
+                1,
+                self.cpu(index),
+                cpu,
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            );
+        }
+        self.keep(index, Some(resource.clone()));
+        Some(resource)
+    }
+
     /// Makes slot `index` read nothing: a null view, or a plain sampler.
     pub(crate) fn make_null(&self, index: u32) {
         if self.sampler {
             self.null_sampler(index);
         } else {
             null_view(self.cpu(index));
+        }
+        self.keep(index, None);
+    }
+
+    /// Makes slot `index` a null constant buffer view (zero location and size).
+    pub(crate) fn null_constant_at(&self, index: u32) {
+        if self.sampler {
+            self.null_sampler(index);
+        } else if let Some(host) = host() {
+            let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC::default();
+            // SAFETY: a slot of our heap; a zero location makes a null view.
+            unsafe {
+                host.device
+                    .CreateConstantBufferView(Some(&desc), self.cpu(index))
+            };
         }
         self.keep(index, None);
     }
@@ -2147,15 +2227,28 @@ impl HostHeap {
     /// the host placed after the buffer.
     pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
         let Some(host) = host() else { return };
-        let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
+        // A view's range has to lie inside the buffer: a description that runs
+        // past it is not a valid call, and what a refused creation leaves in
+        // the slot is undefined rather than "whatever was there" -- enough to
+        // keep such a description away from a slot shaders read by index.
+        // SAFETY: a live buffer.
+        let size = unsafe { buffer.GetDesc() }.Width;
+        let (range, cut) = raw_range(size, offset, len);
+        if let Some(cut) = cut {
+            raw_range_count("SRV", cut, offset, len, size);
+        }
+        let Some(range) = range else {
+            self.null_raw_at(index);
+            return;
+        };
         let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,
             ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
             Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
             Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
                 Buffer: D3D12_BUFFER_SRV {
-                    FirstElement: offset / 4,
-                    NumElements: elements,
+                    FirstElement: range.first,
+                    NumElements: range.elements,
                     StructureByteStride: 0,
                     Flags: D3D12_BUFFER_SRV_FLAG_RAW,
                 },
@@ -2182,14 +2275,27 @@ impl HostHeap {
     /// reaching whatever the host placed after the buffer.
     pub(crate) fn raw_uav_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
         let Some(host) = host() else { return };
-        let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
+        // As `raw_at`: the range inside the buffer, or nothing at all. What a
+        // refused description leaves in the slot is undefined: it may leave the
+        // slot unusable, and a dispatch reading it then returns wrong bytes or
+        // faults. Not observed on this machine; recorded as a possibility.
+        // SAFETY: a live buffer.
+        let size = unsafe { buffer.GetDesc() }.Width;
+        let (range, cut) = raw_range(size, offset, len);
+        if let Some(cut) = cut {
+            raw_range_count("UAV", cut, offset, len, size);
+        }
+        let Some(range) = range else {
+            self.null_raw_uav_at(index);
+            return;
+        };
         let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,
             ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
             Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
                 Buffer: D3D12_BUFFER_UAV {
-                    FirstElement: offset / 4,
-                    NumElements: elements,
+                    FirstElement: range.first,
+                    NumElements: range.elements,
                     StructureByteStride: 0,
                     CounterOffsetInBytes: 0,
                     Flags: D3D12_BUFFER_UAV_FLAG_RAW,
@@ -2318,7 +2424,7 @@ impl HostHeap {
             }
             *last = print;
         }
-        self.mirror(index, handle, false);
+        self.mirror_words(index, handle, record_header(record).unwrap_or([0; 3]), false);
         true
     }
 
@@ -2346,7 +2452,7 @@ impl HostHeap {
     ) -> (u64, u64) {
         let (frame, tables) = (crate::frame::current(), sync_tables());
         let mut looked = 0u64;
-        let mut due: Vec<(u32, u64)> = Vec::new();
+        let mut due: Vec<(u32, u64, [u32; 3])> = Vec::new();
         let walking = std::time::Instant::now();
         {
             let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
@@ -2382,16 +2488,18 @@ impl HostHeap {
                     continue;
                 }
                 *last = print;
-                due.push((index as u32, handle));
+                // The header from the bytes read, not from the title's
+                // page in place (it may be unmapped by now).
+                due.push((index as u32, handle, record_header(record).unwrap_or([0; 3])));
             }
         }
         let making = std::time::Instant::now();
-        for &(index, handle) in &due {
+        for &(index, handle, words) in &due {
             #[cfg(feature = "diagnostics")]
             MIRROR_HOW.with(|how| how.set(MIRROR_UNSET));
             #[cfg(feature = "diagnostics")]
             let one = std::time::Instant::now();
-            self.mirror(index, handle, false);
+            self.mirror_words(index, handle, words, false);
             #[cfg(feature = "diagnostics")]
             mirror_counted(one.elapsed().as_micros() as u64);
         }
@@ -2406,13 +2514,14 @@ impl HostHeap {
     /// picked by index was settled when that upload was recorded, and stays
     /// as it is. False if the title wrote the slot again.
     pub(crate) fn publish(&self, index: u32, handle: u64, key: u64) -> bool {
-        // SAFETY: the handle is a descriptor slot in title memory.
-        let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        let Some([tag, i, generation]) = crate::descriptor::try_record_at(handle) else {
+            return false;
+        };
         if tag != VIEW_TAG || u64::from(generation) << 32 | u64::from(i) != key {
             return false;
         }
         PUBLISHING.set(true);
-        let shown = self.mirror(index, handle, true).is_some();
+        let shown = self.mirror_words(index, handle, [tag, i, generation], true).is_some();
         PUBLISHING.set(false);
         shown
     }
@@ -2422,6 +2531,39 @@ impl HostHeap {
     /// views are made only for draws (`for_draw`), which also copy their
     /// data: a host copy of a buffer is made on first use.
     pub(crate) fn mirror(&self, index: u32, handle: u64, for_draw: bool) -> Option<View> {
+        if index >= self.count {
+            return self.mirror_words(index, handle, [0; 3], for_draw);
+        }
+        let Some(words) = crate::descriptor::try_record_at(handle) else {
+            {
+                let mut made = locked(&self.made, 4);
+                if made[index as usize] != 0 {
+                    made[index as usize] = 0;
+                    self.made_now[index as usize].store(0, std::sync::atomic::Ordering::Release);
+                    self.make_null(index);
+                }
+                let _ = self.note_buffer(index, None, false);
+            }
+            if let Some(c) = self
+                .copied
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(index as usize)
+            {
+                *c = 0;
+            }
+            return None;
+        };
+        self.mirror_words(index, handle, words, for_draw)
+    }
+
+    fn mirror_words(
+        &self,
+        index: u32,
+        handle: u64,
+        [tag, i, generation]: [u32; 3],
+        for_draw: bool,
+    ) -> Option<View> {
         if index >= self.count {
             // Diagnostic (NVIDIA heap cap): the highest title slot past the
             // host heap seen so far.
@@ -2436,8 +2578,6 @@ impl HostHeap {
             }
             return None;
         }
-        // SAFETY: the handle is a descriptor slot in title memory.
-        let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
         // Generations start at 1, so a made slot's key is never 0.
         let key = u64::from(generation) << 32 | u64::from(i);
         // Made from this record already ([`heap_locks`]): what the lock
@@ -2952,18 +3092,20 @@ pub(crate) fn buffer_copy(view: &View) -> Option<(std::sync::Arc<crate::shadow::
     // of the copy they find, so that the copy brought up to date is the
     // one the slot shows.
     if let Some((base, width)) = buffer_extent(view)
-        && let Some((first, count, element, stride, unknown)) = buffer_fields(view)
+        && width > 0
+        && let Some(check) = buffer_fields(view)
         && let Some(whole) = crate::shadow::find(base, width)
-        && let Some((start, bytes)) = own_bytes(whole.offset(base), base, first, count, element, stride, unknown)
+        && let Some((start, bytes)) = own_bytes(whole.offset(base), base, width, check)
         && let Some(own) = crate::shadow::exact(start, bytes)
     {
         return Some((own, start, bytes));
     }
     if view_extent()
         && let Some((base, width)) = buffer_extent(view)
+        && width > 0
         // (The console is lax: a view may begin past its buffer's end.)
         && address >= base
-        && address - base < width.max(1)
+        && address - base < width
         && let Some(shadow) = crate::shadow::find(base, width)
     {
         return Some((shadow, address, len));
@@ -3132,39 +3274,93 @@ fn own_copy_on() -> bool {
 /// that copy, where `offset` is not a whole number of elements and the view
 /// cannot be a raw view of the same bytes either ([`raw_window`]:
 /// `unknown`, the view has no format, and `stride` is its structure's).
-/// The host counts a view's first element from its buffer's start, so such
-/// a view has no host view there; it is made on a copy of its own bytes
-/// (`crate::shadow::exact`), where it starts at element 0. `None`: the
-/// view is made on its buffer's copy, as every other.
-fn own_bytes(offset: u64, base: u64, first: u64, count: u32, element: u64, stride: u32, unknown: bool) -> Option<(u64, u64)> {
-    own_bytes_if(own_copy_on(), offset, base, first, count, element, stride, unknown)
+/// Decodes `[tag, i, generation]` from a pre-copied descriptor record slice.
+fn record_header(record: &[u8]) -> Option<[u32; 3]> {
+    let bytes: [u8; 12] = record.get(..12)?.try_into().ok()?;
+    Some([
+        u32::from_le_bytes(bytes[0..4].try_into().unwrap()),
+        u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
+        u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
+    ])
 }
 
-#[allow(clippy::too_many_arguments)]
-fn own_bytes_if(
-    on: bool,
-    offset: u64,
-    base: u64,
+/// Fields of a buffer view validated by [`own_bytes_if`] and [`buffer_view_ok`].
+#[derive(Clone, Copy)]
+struct OwnCheck {
+    format: DXGI_FORMAT,
     first: u64,
     count: u32,
     element: u64,
     stride: u32,
-    unknown: bool,
-) -> Option<(u64, u64)> {
-    if !on || element == 0 || count == 0 || offset.is_multiple_of(element) {
-        return None;
-    }
-    if unknown && raw_window(offset, first, count, stride).is_some() {
-        return None;
-    }
-    let start = base.checked_add(first.checked_mul(element)?)?;
-    Some((start, u64::from(count) * element))
+    raw: bool,
 }
 
-/// Of a buffer view: its first element, its elements, the bytes of one (a
-/// raw view's: 4), its structure's stride, and whether it has no format.
-/// As [`buffer_srv`] and [`buffer_uav`] read them from the same words.
-fn buffer_fields(view: &View) -> Option<(u64, u32, u64, u32, bool)> {
+fn own_check_srv(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> OwnCheck {
+    // SAFETY: a buffer view's union member.
+    let b = unsafe { desc.Anonymous.Buffer };
+    OwnCheck {
+        format: desc.Format,
+        first: b.FirstElement,
+        count: b.NumElements,
+        element: element_size(desc),
+        stride: b.StructureByteStride,
+        raw: b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0,
+    }
+}
+
+fn own_check_uav(desc: &D3D12_UNORDERED_ACCESS_VIEW_DESC) -> OwnCheck {
+    // SAFETY: a buffer view's union member.
+    let b = unsafe { desc.Anonymous.Buffer };
+    let raw = b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0;
+    let element = if b.StructureByteStride > 0 {
+        u64::from(b.StructureByteStride)
+    } else if raw {
+        4
+    } else {
+        crate::resource::element(desc.Format.0 as u32).map_or(0, |(bytes, _)| bytes)
+    };
+    OwnCheck {
+        format: desc.Format,
+        first: b.FirstElement,
+        count: b.NumElements,
+        element,
+        stride: b.StructureByteStride,
+        raw,
+    }
+}
+
+/// The title memory (start, bytes) of a buffer view that cannot be made on
+/// the host copy of its buffer: `count` elements of `element` bytes from
+/// element `first` of the buffer of `width` bytes at `base`, which lies
+/// `offset` bytes into that copy, where `offset` is not a whole number of
+/// elements, the view passes [`buffer_view_ok`] within `width`, and the view
+/// cannot be a raw view of the same bytes either ([`raw_window`]).
+/// `None`: the view is made on its buffer's copy or would be refused by the host.
+fn own_bytes(offset: u64, base: u64, width: u64, check: OwnCheck) -> Option<(u64, u64)> {
+    own_bytes_if(own_copy_on(), offset, base, width, check)
+}
+
+fn own_bytes_if(on: bool, offset: u64, base: u64, width: u64, check: OwnCheck) -> Option<(u64, u64)> {
+    if !on
+        || width == 0
+        || check.element == 0
+        || offset.is_multiple_of(check.element)
+        || !buffer_view_ok(check.format, check.first, check.count, check.stride, check.raw, width)
+    {
+        return None;
+    }
+    if check.format == DXGI_FORMAT_UNKNOWN
+        && raw_window(offset, check.first, check.count, check.stride).is_some()
+    {
+        return None;
+    }
+    let start = base.checked_add(check.first.checked_mul(check.element)?)?;
+    let bytes = u64::from(check.count).checked_mul(check.element)?;
+    Some((start, bytes))
+}
+
+/// Fields of a buffer view, shared across [`buffer_copy`], [`buffer_srv`] and [`buffer_uav`].
+fn buffer_fields(view: &View) -> Option<OwnCheck> {
     const BUFFER: u32 = 1;
     let (words, unordered): (&[u32; 10], bool) = match view {
         View::Shader(_, Some(d)) if d[1] == BUFFER => (d, false),
@@ -3172,24 +3368,11 @@ fn buffer_fields(view: &View) -> Option<(u64, u32, u64, u32, bool)> {
         View::Placed(unordered, resource, d) if resource[0] == BUFFER => (d[..10].try_into().ok()?, *unordered),
         _ => return None,
     };
-    if unordered {
-        let d = uav_desc(words);
-        // SAFETY: a buffer view's union member.
-        let b = unsafe { d.Anonymous.Buffer };
-        let element = if b.StructureByteStride > 0 {
-            u64::from(b.StructureByteStride)
-        } else if b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0 {
-            4
-        } else {
-            crate::resource::element(d.Format.0 as u32).map_or(0, |(bytes, _)| bytes)
-        };
-        Some((b.FirstElement, b.NumElements, element, b.StructureByteStride, d.Format == DXGI_FORMAT_UNKNOWN))
+    Some(if unordered {
+        own_check_uav(&uav_desc(words))
     } else {
-        let d = srv_desc(words);
-        // SAFETY: a buffer view's union member.
-        let b = unsafe { d.Anonymous.Buffer };
-        Some((b.FirstElement, b.NumElements, element_size(&d), b.StructureByteStride, d.Format == DXGI_FORMAT_UNKNOWN))
-    }
+        own_check_srv(&srv_desc(words))
+    })
 }
 
 /// A structured buffer view (`first`, `count` elements of `stride` bytes,
@@ -3261,10 +3444,8 @@ fn buffer_srv(
     // Off the elements of that copy: on a copy of its own bytes, from its
     // element 0 (`own_bytes`).
     let (shadow, offset) = {
-        // SAFETY: a buffer view's union member.
-        let b = unsafe { desc.Anonymous.Buffer };
-        let unknown = desc.Format == DXGI_FORMAT_UNKNOWN;
-        match own_bytes(offset, address, b.FirstElement, b.NumElements, element_size(&desc), b.StructureByteStride, unknown)
+        let check = own_check_srv(&desc);
+        match own_bytes(offset, address, len, check)
             .and_then(|(start, bytes)| crate::shadow::exact(start, bytes))
         {
             Some(own) => {
@@ -3346,20 +3527,17 @@ fn buffer_uav(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> Option<Kept> {
     let shadow = crate::shadow::find(address, len)?;
+    // SAFETY: a live buffer.
+    let flags = unsafe { shadow.buffer.GetDesc() }.Flags;
+    if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
+        once!("unordered access to a buffer whose host copy shaders cannot write");
+        return None;
+    }
     // Off the elements of that copy: on a copy of its own bytes, from its
     // element 0 (`own_bytes`).
     let (shadow, own) = {
-        // SAFETY: a buffer view's union member.
-        let b = unsafe { desc.Anonymous.Buffer };
-        let element = if b.StructureByteStride > 0 {
-            u64::from(b.StructureByteStride)
-        } else if b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0 {
-            4
-        } else {
-            crate::resource::element(desc.Format.0 as u32).map_or(0, |(bytes, _)| bytes)
-        };
-        let unknown = desc.Format == DXGI_FORMAT_UNKNOWN;
-        match own_bytes(shadow.offset(address), address, b.FirstElement, b.NumElements, element, b.StructureByteStride, unknown)
+        let check = own_check_uav(&desc);
+        match own_bytes(shadow.offset(address), address, len, check)
             .and_then(|(start, bytes)| crate::shadow::exact(start, bytes))
         {
             Some(own) => {
@@ -3369,12 +3547,6 @@ fn buffer_uav(
             None => (shadow, false),
         }
     };
-    // SAFETY: a live buffer.
-    let flags = unsafe { shadow.buffer.GetDesc() }.Flags;
-    if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
-        once!("unordered access to a buffer whose host copy shaders cannot write");
-        return None;
-    }
     // SAFETY: a buffer view's union member.
     let buffer = unsafe { &mut desc.Anonymous.Buffer };
     let element = if buffer.StructureByteStride > 0 {
@@ -3929,6 +4101,100 @@ fn null_uav_desc(dimension: Option<u32>) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
     desc
 }
 
+/// Where a raw buffer view starts and how many dwords it covers, both inside
+/// `size` bytes of buffer: `None` when the request has nothing in the buffer.
+///
+/// `FirstElement` is 64-bit and `NumElements` 32-bit, so only the length is cut
+/// at `u32::MAX`; the start is used as asked and never moved. Moving it is what
+/// a clamp would do, and clamping the start of a request that lies entirely past
+/// the buffer turns it into a view of the buffer's tail: 100 bytes of buffer
+/// with an offset of 112 used to view bytes 96 to 99 as if they had been asked
+/// for. A start at or past the last dword is a view of nothing instead.
+///
+/// Callers pass `offset` on 16 bytes: `draw.rs` biases by `offset & 15` on the
+/// UAV path and makes a null view for a root SRV that is not on 16, so a raw
+/// view's start stays on that boundary. An offset off it is refused here too.
+#[derive(Clone, Copy)]
+struct RawRange {
+    first: u64,
+    elements: u32,
+}
+
+/// Why a request lost part of its range, for the counters below.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Cut {
+    /// The start is at or past the buffer's last dword: nothing to view.
+    Past,
+    /// The length was cut to what the buffer holds.
+    Length,
+    /// The title named less than a dword: one element, as before this guard.
+    Short,
+    /// The start is not on the 16 bytes a raw view needs.
+    Unaligned,
+}
+
+fn raw_range(size: u64, offset: u64, len: u64) -> (Option<RawRange>, Option<Cut>) {
+    let words = size / 4;
+    if !offset.is_multiple_of(16) {
+        return (None, Some(Cut::Unaligned));
+    }
+    let asked = offset / 4;
+    if asked >= words {
+        return (None, Some(Cut::Past));
+    }
+    let avail = words - asked;
+    // A length under a dword made one element before this guard. The floor is
+    // kept because nothing was gathered about why the title would ask for less
+    // than a dword; the buffer's end still caps it.
+    let want = (len / 4).max(1);
+    let elements = want.min(avail).min(u64::from(u32::MAX));
+    let cut = if elements < want {
+        Some(Cut::Length)
+    } else if len < 4 {
+        Some(Cut::Short)
+    } else {
+        None
+    };
+    (
+        Some(RawRange {
+            first: asked,
+            elements: elements as u32,
+        }),
+        cut,
+    )
+}
+
+/// Counts what [`raw_range`] refused or cut, by kind (SRV, UAV) and cause, so
+/// that a run can say whether the guard applied at all. One atomic per cell,
+/// said on the first and every 4096th: no lock, nothing per view beyond that.
+fn raw_range_count(kind: &'static str, cut: Cut, offset: u64, len: u64, size: u64) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SRV: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    static UAV: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    let cell = match (kind, cut) {
+        ("SRV", Cut::Past) => &SRV[0],
+        ("SRV", Cut::Length) => &SRV[1],
+        ("SRV", Cut::Short) => &SRV[2],
+        ("SRV", Cut::Unaligned) => &SRV[3],
+        (_, Cut::Past) => &UAV[0],
+        (_, Cut::Length) => &UAV[1],
+        (_, Cut::Short) => &UAV[2],
+        (_, Cut::Unaligned) => &UAV[3],
+    };
+    let n = cell.fetch_add(1, Ordering::Relaxed) + 1;
+    if n == 1 || n % 4096 == 0 {
+        tracing::warn!(
+            kind,
+            cut = ?cut,
+            offset,
+            len,
+            size,
+            seen = n,
+            "a raw buffer view the title's range did not cover"
+        );
+    }
+}
+
 /// A buffer view that reads zeros (raw, as translated shaders mostly read
 /// buffers).
 fn null_buffer_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
@@ -4001,6 +4267,105 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         host.device
             .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at)
     };
+}
+
+#[cfg(test)]
+mod raw_range_tests {
+    use super::*;
+
+    fn rr(size: u64, offset: u64, len: u64) -> (Option<(u64, u32)>, Option<Cut>) {
+        let (range, cut) = raw_range(size, offset, len);
+        (range.map(|v| (v.first, v.elements)), cut)
+    }
+
+    fn range(size: u64, offset: u64, len: u64) -> Option<(u64, u32)> {
+        rr(size, offset, len).0
+    }
+
+    #[test]
+    fn the_range_stays_inside_the_buffer() {
+        assert_eq!(range(1024, 0, 256), Some((0, 64)));
+        assert_eq!(range(1024, 768, 512), Some((192, 64)));
+        assert_eq!(range(1024, 1024, 16), None, "a start at the end");
+        assert_eq!(range(1024, 1040, 16), None, "a start past the end");
+        assert_eq!(range(100, 112, 16), None, "no intersection: never the tail");
+        assert_eq!(range(100, 96, 16), Some((24, 1)), "the last dword");
+        assert_eq!(range(100, 96, 4), Some((24, 1)));
+        assert_eq!(range(0, 0, 16), None, "an empty buffer");
+        assert_eq!(range(3, 0, 16), None, "no whole dword");
+        assert_eq!(range(1024, 0, 0), Some((0, 1)), "the floor of one element stands");
+        assert_eq!(range(1024, 0, 1), Some((0, 1)), "as does a length under a dword");
+        assert_eq!(range(1024, 3, 16), None, "not on 16 bytes");
+        assert_eq!(range(1024, u64::MAX, 16), None, "no wrap, no clamp back");
+        assert_eq!(range(1024, 0, u64::MAX), Some((0, 256)), "the length is cut");
+    }
+
+    #[test]
+    fn the_cause_is_the_one_the_counters_would_report() {
+        assert_eq!(rr(100, 112, 16), (None, Some(Cut::Past)));
+        assert_eq!(rr(1024, 3, 16), (None, Some(Cut::Unaligned)));
+        assert_eq!(rr(1024, 0, 0), (Some((0, 1)), Some(Cut::Short)));
+        assert_eq!(rr(1024, 768, 512), (Some((192, 64)), Some(Cut::Length)));
+        assert_eq!(rr(1024, 0, 256), (Some((0, 64)), None));
+        assert_eq!(rr(1024, 0, 1020), (Some((0, 255)), None), "255 of 256 dwords");
+    }
+
+    #[test]
+    fn a_start_past_32_bits_is_kept() {
+        let size = 1u64 << 40;
+        let offset = (u64::from(u32::MAX) + 10) * 16;
+        let range = range(size, offset, 64).expect("inside the buffer");
+        assert_eq!(range.0, offset / 4);
+        assert!(range.0 > u64::from(u32::MAX));
+        assert_eq!(range.1, 16);
+    }
+
+    #[test]
+    fn the_length_is_cut_at_32_bits() {
+        let size = 1u64 << 40;
+        assert_eq!(range(size, 0, u64::MAX), Some((0, u32::MAX)));
+    }
+
+    #[test]
+    fn an_aligned_start_past_the_buffer_is_refused() {
+        let size = 1u64 << 40;
+        assert_eq!(rr(size, 1u64 << 60, 64), (None, Some(Cut::Past)));
+        assert_eq!(rr(size, size, 64), (None, Some(Cut::Past)));
+        assert_eq!(rr(size, size - 16, 64), (Some((size / 4 - 4, 4)), Some(Cut::Length)));
+    }
+
+    #[test]
+    fn accepted_ranges_hold_their_invariant() {
+        let sizes = [0u64, 1, 3, 4, 100, 1024, 4096, 1 << 30];
+        let offsets = [0u64, 4, 16, 48, 96, 112, 1024, 1040, 4096, u64::MAX];
+        let lens = [0u64, 1, 3, 4, 16, 512, 1 << 20, u64::MAX];
+        for size in sizes {
+            for offset in offsets {
+                for len in lens {
+                    let (range, _) = raw_range(size, offset, len);
+                    let aligned = offset.is_multiple_of(16);
+                    let inside = offset / 4 < size / 4;
+                    match range {
+                        Some(range) => {
+                            assert!(range.elements > 0, "{size} {offset} {len}");
+                            assert_eq!(range.first, offset / 4, "{size} {offset} {len}: the start moved");
+                            assert_eq!(range.first % 4, 0, "a raw view starts on 16 bytes");
+                            assert!(
+                                range.first + u64::from(range.elements) <= size / 4,
+                                "{size} {offset} {len}: {} + {} past the buffer",
+                                range.first,
+                                range.elements
+                            );
+                        }
+                        None => assert!(
+                            !(aligned && inside),
+                            "{size} {offset} {len}: refused though the rules allow it"
+                        ),
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -4906,31 +5271,127 @@ mod record_print_tests {
 }
 
 #[cfg(test)]
+mod recheck_tests {
+    use super::TextureQueue;
+
+    #[test]
+    fn later_and_partly_clear_checked_state_and_census_skips_rechecks() {
+        let mut q = TextureQueue::default();
+        q.written(7, 1, 1, false);
+        let [(idx, w1)] = q.due(1, 16).try_into().expect("one due slot");
+        assert_eq!(idx, 7);
+
+        q.recheck(7, w1, 5, (0x1000, 4096), 0xfeed_face_0001, 0, 1);
+        assert_eq!(q.checked(7), Some((0x1000, 4096, 0xfeed_face_0001, 0, 1)));
+        // Recheck slot is already uploaded whole, not "waiting for its memory" (`away`).
+        assert_eq!(q.census(5), [1, 1, 0, 0, 4]);
+
+        // Unmapping clears `checked` on backoff (`later`).
+        q.later(7, w1, 5, 256);
+        assert!(q.checked(7).is_none());
+
+        // Re-arm recheck, then downgrade to partial (`partly`): clears `checked`.
+        q.recheck(7, w1, 10, (0x1000, 4096), 0xfeed_face_0003, 1, 5);
+        assert!(q.checked(7).is_some());
+        q.partly(7, w1, 11, 512);
+        assert!(q.checked(7).is_none());
+        assert_eq!(q.mapped(7), 512);
+    }
+
+    #[test]
+    fn record_header_decodes_words_without_reading_title_pointer() {
+        let mut rec = [0u8; 32];
+        rec[0..4].copy_from_slice(&super::VIEW_TAG.to_le_bytes());
+        rec[4..8].copy_from_slice(&42u32.to_le_bytes());
+        rec[8..12].copy_from_slice(&7u32.to_le_bytes());
+        assert_eq!(super::record_header(&rec), Some([super::VIEW_TAG, 42, 7]));
+        assert_eq!(super::record_header(&rec[..11]), None);
+    }
+}
+
+#[cfg(test)]
 mod own_copy_tests {
-    use super::own_bytes_if;
+    use super::{OwnCheck, own_bytes_if};
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32G32B32_FLOAT, DXGI_FORMAT_UNKNOWN,
+    };
 
     /// A buffer view gets a copy of its own bytes only when it has no host
-    /// view on its buffer's copy: off that copy's elements, and not a
-    /// structured view that can be a raw view of the same bytes.
+    /// view on its buffer's copy: off that copy's elements, validated by
+    /// `buffer_view_ok` within its title buffer, and not a structured view
+    /// that can be a raw view of the same bytes.
     #[test]
     fn a_view_off_its_copys_elements_gets_its_own_bytes() {
         let base = 0xd_9000_0000u64;
+        let typed = |first, count, element| OwnCheck {
+            format: DXGI_FORMAT_R32G32B32_FLOAT,
+            first,
+            count,
+            element,
+            stride: 0,
+            raw: false,
+        };
+        let structured = OwnCheck {
+            format: DXGI_FORMAT_UNKNOWN,
+            first: 2,
+            count: 4,
+            element: 32,
+            stride: 32,
+            raw: false,
+        };
         // On an element: the buffer's copy (the two cases of every run's
         // log are the ones below).
-        assert_eq!(own_bytes_if(true, 24, base, 3, 10, 12, 0, false), None);
-        assert_eq!(own_bytes_if(true, 0, base, 0, 10, 12, 0, false), None);
+        assert_eq!(own_bytes_if(true, 24, base, 4096, typed(3, 10, 12)), None);
+        assert_eq!(own_bytes_if(true, 0, base, 4096, typed(0, 10, 12)), None);
         // A typed view of 12-byte elements, 5,222,240 bytes into its copy
         // (8 past an element): its own bytes, from its first element.
-        assert_eq!(own_bytes_if(true, 5_222_240, base, 3, 10, 12, 0, false), Some((base + 36, 120)));
+        assert_eq!(own_bytes_if(true, 5_222_240, base, 4096, typed(3, 10, 12)), Some((base + 36, 120)));
         // A structured view of 32-byte elements 8 bytes in: not on 16, so
         // no raw view of the copy either.
-        assert_eq!(own_bytes_if(true, 8, base, 2, 4, 32, 32, true), Some((base + 64, 128)));
+        assert_eq!(own_bytes_if(true, 8, base, 4096, structured), Some((base + 64, 128)));
         // The same 16 bytes in: off its elements, but a raw view of the
         // copy's bytes does (as before).
-        assert_eq!(own_bytes_if(true, 16, base, 2, 4, 32, 32, true), None);
-        // No elements, no size, or the switch off: as before.
-        assert_eq!(own_bytes_if(true, 8, base, 2, 0, 32, 32, true), None);
-        assert_eq!(own_bytes_if(true, 8, base, 2, 4, 0, 0, false), None);
-        assert_eq!(own_bytes_if(false, 8, base, 2, 4, 32, 32, true), None);
+        assert_eq!(own_bytes_if(true, 16, base, 4096, structured), None);
+        // Rejects empty width, out-of-bounds views, invalid strides/formats,
+        // and disabled switch BEFORE exact copy allocation.
+        assert_eq!(own_bytes_if(true, 8, base, 0, structured), None);
+        assert_eq!(own_bytes_if(true, 5_222_240, base, 120, typed(3, 10, 12)), None);
+        assert_eq!(
+            own_bytes_if(
+                true,
+                8,
+                base,
+                4096,
+                OwnCheck {
+                    format: DXGI_FORMAT_R32_TYPELESS,
+                    first: 0,
+                    count: 4,
+                    element: 4,
+                    stride: 0,
+                    raw: false,
+                },
+            ),
+            None
+        );
+        assert_eq!(
+            own_bytes_if(
+                true,
+                8,
+                base,
+                4096,
+                OwnCheck {
+                    format: DXGI_FORMAT_UNKNOWN,
+                    first: 0,
+                    count: 4,
+                    element: 4096,
+                    stride: 4096,
+                    raw: false,
+                },
+            ),
+            None
+        );
+        assert_eq!(own_bytes_if(true, 8, base, 4096, OwnCheck { count: 0, ..structured }), None);
+        assert_eq!(own_bytes_if(true, 8, base, 4096, typed(2, 4, 0)), None);
+        assert_eq!(own_bytes_if(false, 8, base, 4096, structured), None);
     }
 }

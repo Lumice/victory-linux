@@ -54,6 +54,30 @@ pub(crate) struct ComputeHead {
     stage: Bytecode,
 }
 
+/// Coordination state for translating a [`Shader`] without holding a blocking
+/// `OnceLock` initializer lock across workers.
+#[cfg(windows)]
+#[derive(Default)]
+struct TranslateState {
+    in_flight: bool,
+    claim_seq: u64,
+    claimed_us: u64,
+    abandoned_count: u8,
+    terminal_none: bool,
+}
+
+#[cfg(all(windows, test))]
+#[allow(dead_code)]
+pub(crate) enum TestTranslateOutcome {
+    Real,
+    Err(&'static str),
+    StubOk(Vec<u8>),
+}
+
+#[cfg(all(windows, test))]
+pub(crate) static TEST_SHADER_ABANDONED_US: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 /// A shader container a title passed, shared by every pipeline with the
 /// same bytes.
 pub(crate) struct Shader {
@@ -63,10 +87,20 @@ pub(crate) struct Shader {
     container: Vec<u8>,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
+    #[cfg(windows)]
+    translate_state: Mutex<TranslateState>,
+    #[cfg(windows)]
+    translate_cv: std::sync::Condvar,
     /// Whether its code walks the ray-tracing structures, once looked at
     /// ([`Shader::walks`]).
     #[cfg(windows)]
     walks: OnceLock<bool>,
+    #[cfg(all(windows, test))]
+    translate_attempts: std::sync::atomic::AtomicU8,
+    #[cfg(all(windows, test))]
+    translate_hook: Option<Arc<dyn Fn(u8) + Send + Sync>>,
+    #[cfg(all(windows, test))]
+    translate_override: Option<Arc<dyn Fn(u8) -> TestTranslateOutcome + Send + Sync>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -118,7 +152,17 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 #[cfg(windows)]
                 translated: OnceLock::new(),
                 #[cfg(windows)]
+                translate_state: Mutex::default(),
+                #[cfg(windows)]
+                translate_cv: std::sync::Condvar::new(),
+                #[cfg(windows)]
                 walks: OnceLock::new(),
+                #[cfg(all(windows, test))]
+                translate_attempts: std::sync::atomic::AtomicU8::new(0),
+                #[cfg(all(windows, test))]
+                translate_hook: None,
+                #[cfg(all(windows, test))]
+                translate_override: None,
             })
         })
         .clone()
@@ -137,47 +181,283 @@ pub(crate) struct Translated {
     pub(crate) threads: [u32; 3],
 }
 
+#[cfg(all(windows, test))]
+impl Shader {
+    /// Creates an uncached test shader with an optional hook invoked outside
+    /// `OnceLock` on each translation attempt.
+    pub(crate) fn test_with_hook(
+        stage: &'static str,
+        hash: &str,
+        container: Vec<u8>,
+        hook: Option<Arc<dyn Fn(u8) + Send + Sync>>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            stage,
+            hash: hash.to_owned(),
+            container,
+            translated: OnceLock::new(),
+            translate_state: Mutex::default(),
+            translate_cv: std::sync::Condvar::new(),
+            walks: OnceLock::new(),
+            translate_attempts: std::sync::atomic::AtomicU8::new(0),
+            translate_hook: hook,
+            translate_override: None,
+        })
+    }
+
+    /// Creates an uncached test shader whose attempts can inject deterministic
+    /// errors, panics, or stub translations per attempt index.
+    pub(crate) fn test_with_override(
+        stage: &'static str,
+        hash: &str,
+        container: Vec<u8>,
+        override_fn: Arc<dyn Fn(u8) -> TestTranslateOutcome + Send + Sync>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            stage,
+            hash: hash.to_owned(),
+            container,
+            translated: OnceLock::new(),
+            translate_state: Mutex::default(),
+            translate_cv: std::sync::Condvar::new(),
+            walks: OnceLock::new(),
+            translate_attempts: std::sync::atomic::AtomicU8::new(0),
+            translate_hook: None,
+            translate_override: Some(override_fn),
+        })
+    }
+
+    pub(crate) fn test_translate_attempts(&self) -> u8 {
+        self.translate_attempts
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
 #[cfg(windows)]
 impl Shader {
-    /// The translation, made on first use; a shader that does not
-    /// translate is logged once.
+    fn translate_timeout_us() -> u64 {
+        #[cfg(test)]
+        {
+            let override_us = TEST_SHADER_ABANDONED_US.load(std::sync::atomic::Ordering::Relaxed);
+            if override_us > 0 {
+                return override_us;
+            }
+        }
+        make::ABANDONED_US
+    }
+
+    /// The translation, made on first use outside any `OnceLock` lock so a
+    /// hung translation never blocks shared callers indefinitely.
     pub(crate) fn translated(&self) -> Option<&Translated> {
-        self.translated
-            .get_or_init(|| {
-                let done = translate(&self.container);
-                // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
-                // translated (`.dxil`), by the hash crash reports name it with
-                if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE") {
-                    let dir = std::path::PathBuf::from(dir);
-                    let _ = std::fs::create_dir_all(&dir);
-                    let stem = format!("{}.{}", self.hash, self.stage);
-                    let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
-                    if let Ok(t) = &done {
-                        let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
+        if let Some(done) = self.translated.get() {
+            return done.as_ref();
+        }
+        let timeout_us = Self::translate_timeout_us();
+        let my_claim = {
+            let mut st = self
+                .translate_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(done) = self.translated.get() {
+                    return done.as_ref();
+                }
+                if st.terminal_none {
+                    let _ = self.translated.set(None);
+                    self.translate_cv.notify_all();
+                    return None;
+                }
+                if !st.in_flight {
+                    if st.abandoned_count >= 2 {
+                        st.terminal_none = true;
+                        let _ = self.translated.set(None);
+                        self.translate_cv.notify_all();
+                        return None;
+                    }
+                    st.in_flight = true;
+                    st.claim_seq += 1;
+                    st.claimed_us = crate::host::now_us().max(1);
+                    break st.claim_seq;
+                }
+                let now_us = crate::host::now_us();
+                let elapsed = now_us.saturating_sub(st.claimed_us);
+                if elapsed <= timeout_us {
+                    let wait_us = (timeout_us - elapsed).max(1_000);
+                    st = self
+                        .translate_cv
+                        .wait_timeout(st, std::time::Duration::from_micros(wait_us))
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
+                    continue;
+                }
+                if st.abandoned_count == 0 {
+                    st.abandoned_count = 1;
+                    st.claim_seq += 1;
+                    st.claimed_us = now_us.max(1);
+                    tracing::warn!(
+                        stage = self.stage,
+                        hash = %self.hash,
+                        "shader translation hung past timeout; trying once more"
+                    );
+                    break st.claim_seq;
+                }
+                st.abandoned_count = 2;
+                st.claim_seq += 1;
+                st.in_flight = false;
+                st.terminal_none = true;
+                let _ = self.translated.set(None);
+                self.translate_cv.notify_all();
+                tracing::error!(
+                    stage = self.stage,
+                    hash = %self.hash,
+                    "shader translation hung twice past timeout; answered none"
+                );
+                return None;
+            }
+        };
+
+        struct TranslateGuard<'a> {
+            shader: &'a Shader,
+            claim: u64,
+            finished: bool,
+        }
+        impl Drop for TranslateGuard<'_> {
+            fn drop(&mut self) {
+                if !self.finished {
+                    let mut st = self
+                        .shader
+                        .translate_state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if st.claim_seq == self.claim {
+                        st.in_flight = false;
+                        st.terminal_none = true;
+                        let _ = self.shader.translated.set(None);
+                    }
+                    self.shader.translate_cv.notify_all();
+                }
+            }
+        }
+        let mut guard = TranslateGuard {
+            shader: self,
+            claim: my_claim,
+            finished: false,
+        };
+
+        #[cfg(test)]
+        let test_override = {
+            let attempt = if self.translate_hook.is_some() || self.translate_override.is_some() {
+                Some(
+                    self.translate_attempts
+                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel),
+                )
+            } else {
+                None
+            };
+            if let Some(hook) = &self.translate_hook {
+                hook(attempt.unwrap());
+            }
+            self.translate_override
+                .as_ref()
+                .map(|over| over(attempt.unwrap()))
+        };
+
+        if self.translated.get().is_none() {
+            let done = {
+                #[cfg(test)]
+                {
+                    match test_override {
+                        Some(TestTranslateOutcome::Err(msg)) => Err(msg.to_owned()),
+                        Some(TestTranslateOutcome::StubOk(dxil)) => Ok(Translated {
+                            host: victory_shader::emit::HostShader {
+                                stage: victory_shader::HwStage::Cs,
+                                dxil,
+                                user_data: Vec::new(),
+                                samplers: Vec::new(),
+                                static_samplers: Vec::new(),
+                                root_cbvs: Vec::new(),
+                                root_srvs: Vec::new(),
+                                root_uavs: Vec::new(),
+                                root_indexed_views: Vec::new(),
+                                half_views: Vec::new(),
+                            },
+                            used: Vec::new(),
+                            stores: false,
+                            threads: [0; 3],
+                        }),
+                        Some(TestTranslateOutcome::Real) | None => translate(&self.container),
                     }
                 }
+                #[cfg(not(test))]
+                {
+                    translate(&self.container)
+                }
+            };
+            // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
+            // translated (`.dxil`), by the hash crash reports name it with
+            if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE") {
+                let dir = std::path::PathBuf::from(dir);
+                let _ = std::fs::create_dir_all(&dir);
+                let stem = format!("{}.{}", self.hash, self.stage);
+                let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
                 if let Ok(t) = &done {
-                    KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
                 }
-                match &done {
-                    Ok(t) => tracing::info!(
-                        stage = self.stage,
-                        hash = %self.hash,
-                        user_data = t.host.user_data.len(),
-                        samplers = t.host.samplers.len(),
-                        "shader translated"
-                    ),
-                    Err(e) => tracing::warn!(
-                        stage = self.stage,
-                        hash = %self.hash,
-                        error = %e,
-                        "shader does not translate; its pipelines' draws are dropped"
-                    ),
+            }
+            match &done {
+                Ok(t) => tracing::info!(
+                    stage = self.stage,
+                    hash = %self.hash,
+                    user_data = t.host.user_data.len(),
+                    samplers = t.host.samplers.len(),
+                    "shader translated"
+                ),
+                Err(e) => tracing::warn!(
+                    stage = self.stage,
+                    hash = %self.hash,
+                    error = %e,
+                    "shader does not translate; its pipelines' draws are dropped"
+                ),
+            }
+            let mut st = self
+                .translate_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let is_current = st.claim_seq == my_claim && !st.terminal_none;
+            match done {
+                Ok(t) => {
+                    if is_current {
+                        st.in_flight = false;
+                        let dxil_len = t.host.dxil.len() as u64;
+                        if self.translated.set(Some(t)).is_ok() {
+                            KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            KEPT[3].fetch_add(dxil_len, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
                 }
-                done.ok()
-            })
-            .as_ref()
+                Err(_) => {
+                    if is_current {
+                        st.in_flight = false;
+                        st.terminal_none = true;
+                        let _ = self.translated.set(None);
+                    }
+                }
+            }
+            self.translate_cv.notify_all();
+        }
+
+        guard.finished = true;
+        {
+            let mut st = self
+                .translate_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if st.claim_seq == my_claim {
+                st.in_flight = false;
+            }
+            self.translate_cv.notify_all();
+        }
+        self.translated.get().and_then(Option::as_ref)
     }
 }
 
@@ -512,18 +792,18 @@ pub(crate) fn making() -> u64 {
     make::waiting()
 }
 
-/// Draws and dispatches dropped since the last [`take_drops`], by reason
-/// (diagnostics).
-#[cfg(all(windows, feature = "diagnostics"))]
+/// Draws and dispatches dropped since the last [`take_drops`], by reason.
+#[cfg(windows)]
 static DROPS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 
-/// Shader hashes as printed in the pipeline diagnostics.
-#[cfg(all(windows, feature = "diagnostics"))]
+/// Shader hashes as printed in the pipeline diagnostics (comma, whitespace, or newline separated).
+#[cfg(windows)]
 fn parse_skip_hashes(value: &str) -> Vec<String> {
     value
-        .split(',')
+        .split(|c: char| c == ',' || c.is_ascii_whitespace())
         .map(str::trim)
         .filter(|hash| !hash.is_empty())
+        .filter(|hash| !hash.starts_with('#'))
         .filter_map(|hash| {
             if hash.len() == 16 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
                 Some(hash.to_ascii_lowercase())
@@ -538,30 +818,50 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
         .collect()
 }
 
-#[cfg(all(windows, feature = "diagnostics"))]
+/// Reads skip hashes from both `VICTORY_SKIP_PIPELINES` and `VICTORY_SKIP_PIPELINES_FILE`.
+#[cfg(windows)]
+fn parse_skip_sources(inline: &str, file_path: Option<&std::path::Path>) -> Vec<String> {
+    let mut hashes = parse_skip_hashes(inline);
+    if let Some(path) = file_path.filter(|p| !p.as_os_str().is_empty()) {
+        match std::fs::read_to_string(path) {
+            Ok(contents) => hashes.extend(parse_skip_hashes(&contents)),
+            Err(error) => tracing::warn!(path = %path.display(), %error, "VICTORY_SKIP_PIPELINES_FILE unreadable"),
+        }
+    }
+    hashes.sort_unstable();
+    hashes.dedup();
+    hashes
+}
+
+#[cfg(windows)]
 fn skipped_shader(p: &Pipeline) -> Option<&str> {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
     let hashes = HASHES.get_or_init(|| {
         let value = std::env::var("VICTORY_SKIP_PIPELINES").unwrap_or_default();
-        parse_skip_hashes(&value)
+        let file = std::env::var_os("VICTORY_SKIP_PIPELINES_FILE").map(std::path::PathBuf::from);
+        let list = parse_skip_sources(&value, file.as_deref());
+        if !list.is_empty() {
+            tracing::info!(count = list.len(), "pipeline skip list active");
+        }
+        list
     });
     if hashes.is_empty() {
         return None;
     }
     p.shaders
         .iter()
-        .find(|shader| hashes.contains(&shader.hash))
+        .find(|shader| hashes.binary_search(&shader.hash).is_ok())
         .map(|shader| shader.hash.as_str())
 }
 
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 pub(crate) fn is_skipped(this: This) -> bool {
     !this.is_null() && skipped_shader(pipeline(this)).is_some()
 }
 
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped
-/// for want of a host pipeline (diagnostics).
-#[cfg(all(windows, feature = "diagnostics"))]
+/// for want of a host pipeline.
+#[cfg(windows)]
 pub(crate) fn note_drop(this: This) {
     let why = if this.is_null() {
         Some("no pipeline set".to_owned())
@@ -576,16 +876,18 @@ pub(crate) fn note_drop(this: This) {
     }
 }
 
-/// Counts a draw or dispatch dropped for `why` (diagnostics).
-#[cfg(all(windows, feature = "diagnostics"))]
+/// Counts a draw or dispatch dropped for `why`.
+#[cfg(windows)]
 pub(crate) fn note_why(why: String) {
+    #[cfg(feature = "diagnostics")]
     crate::capture::op(0, || format!("DROPPED {why}"));
     let mut drops = DROPS.lock().unwrap_or_else(|e| e.into_inner());
     *drops.get_or_insert_with(HashMap::new).entry(why).or_default() += 1;
 }
 
 /// The drops counted since the last call, most first (diagnostics).
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn take_drops() -> Vec<(String, u64)> {
     let drops = DROPS.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut drops: Vec<(String, u64)> = drops.into_iter().flatten().collect();
@@ -858,7 +1160,7 @@ pub fn save_pipeline_cache() {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     #[test]
     fn skip_hashes_accepts_full_hashes_only() {
         assert!(super::parse_skip_hashes(" , ").is_empty());
@@ -866,6 +1168,29 @@ mod tests {
             super::parse_skip_hashes(" 0123456789ABCDEF, 0123456789abcde, xyz, 0011223344556677,"),
             ["0123456789abcdef", "0011223344556677"]
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn skip_sources_merges_file_and_inline_with_comments() {
+        let dir = std::env::temp_dir().join(format!("victory-skip-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join("skip.txt");
+        std::fs::write(
+            &file,
+            "# comment line\n0123456789ABCDEF\n  0011223344556677\n\n# another\n0123456789abcdef\n",
+        )
+        .unwrap();
+        let merged = super::parse_skip_sources("ffeeddccbbaa9988, 0011223344556677", Some(&file));
+        assert_eq!(
+            merged,
+            [
+                "0011223344556677",
+                "0123456789abcdef",
+                "ffeeddccbbaa9988",
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     use super::*;
@@ -973,5 +1298,135 @@ mod tests {
                 (1, 28)
             );
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stale_abandoned_shader_error_and_panic_do_not_override_retry() {
+        use std::sync::Condvar;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        struct TimeoutReset(
+            Arc<(Mutex<bool>, Condvar)>,
+            Arc<(Mutex<bool>, Condvar)>,
+        );
+        impl Drop for TimeoutReset {
+            fn drop(&mut self) {
+                TEST_SHADER_ABANDONED_US.store(0, Ordering::Release);
+                *self.0.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                self.0.1.notify_all();
+                *self.1.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                self.1.1.notify_all();
+            }
+        }
+
+        #[derive(Clone, Copy)]
+        enum StaleOutcome {
+            Err,
+            Panic,
+            StaleOk,
+        }
+
+        let run_case = |stale_outcome: StaleOutcome, expected_dxil: &'static [u8]| {
+            let a0_entered = Arc::new(AtomicBool::new(false));
+            let a1_entered = Arc::new(AtomicBool::new(false));
+            let gate_a0 = Arc::new((Mutex::new(false), Condvar::new()));
+            let gate_a1 = Arc::new((Mutex::new(false), Condvar::new()));
+            let _reset = TimeoutReset(gate_a0.clone(), gate_a1.clone());
+
+            TEST_SHADER_ABANDONED_US.store(50_000, Ordering::Release);
+
+            let shader = Shader::test_with_override(
+                "compute",
+                "stale_override_test",
+                Vec::new(),
+                Arc::new({
+                    let a0_entered = a0_entered.clone();
+                    let a1_entered = a1_entered.clone();
+                    let gate_a0 = gate_a0.clone();
+                    let gate_a1 = gate_a1.clone();
+                    move |attempt| {
+                        if attempt == 0 {
+                            a0_entered.store(true, Ordering::Release);
+                            let mut release = gate_a0.0.lock().unwrap_or_else(|e| e.into_inner());
+                            let t0 = Instant::now();
+                            while !*release && t0.elapsed() < Duration::from_secs(10) {
+                                release = gate_a0
+                                    .1
+                                    .wait_timeout(release, Duration::from_secs(1))
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .0;
+                            }
+                            drop(release);
+                            match stale_outcome {
+                                StaleOutcome::Err => TestTranslateOutcome::Err("synthetic stale error"),
+                                StaleOutcome::Panic => panic!("synthetic stale translation panic"),
+                                StaleOutcome::StaleOk => {
+                                    TestTranslateOutcome::StubOk(b"STALE_OK".to_vec())
+                                }
+                            }
+                        } else {
+                            a1_entered.store(true, Ordering::Release);
+                            let mut release = gate_a1.0.lock().unwrap_or_else(|e| e.into_inner());
+                            let t1 = Instant::now();
+                            while !*release && t1.elapsed() < Duration::from_secs(10) {
+                                release = gate_a1
+                                    .1
+                                    .wait_timeout(release, Duration::from_secs(1))
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .0;
+                            }
+                            drop(release);
+                            TestTranslateOutcome::StubOk(expected_dxil.to_vec())
+                        }
+                    }
+                }),
+            );
+
+            let s0 = shader.clone();
+            let t0 = std::thread::spawn(move || {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = s0.translated();
+                }));
+            });
+            let deadline = Instant::now();
+            while !a0_entered.load(Ordering::Acquire) && deadline.elapsed() < Duration::from_secs(5) {
+                std::thread::yield_now();
+            }
+            assert!(a0_entered.load(Ordering::Acquire));
+
+            std::thread::sleep(Duration::from_millis(70));
+            let s1 = shader.clone();
+            let t1 = std::thread::spawn(move || s1.translated().map(|t| t.host.dxil.clone()));
+            while !a1_entered.load(Ordering::Acquire) && deadline.elapsed() < Duration::from_secs(5) {
+                std::thread::yield_now();
+            }
+            assert!(a1_entered.load(Ordering::Acquire));
+
+            // Let stale Attempt 0 finish (error, panic, or stale Ok) while Retry Attempt 1 is still gated.
+            *gate_a0.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            gate_a0.1.notify_all();
+            t0.join().unwrap();
+
+            assert!(
+                shader.translated.get().is_none(),
+                "stale abandoned attempt must not publish while retry is in flight"
+            );
+
+            // Release Retry Attempt 1 and verify its translation succeeds and is cached.
+            *gate_a1.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            gate_a1.1.notify_all();
+            let got = t1.join().unwrap();
+            assert_eq!(got.as_deref(), Some(expected_dxil));
+            assert_eq!(
+                shader.translated().map(|t| t.host.dxil.as_slice()),
+                Some(expected_dxil)
+            );
+        };
+
+        run_case(StaleOutcome::Err, b"RETRY_OK_1");
+        run_case(StaleOutcome::Panic, b"RETRY_OK_2");
+        run_case(StaleOutcome::StaleOk, b"RETRY_OK_3");
     }
 }
