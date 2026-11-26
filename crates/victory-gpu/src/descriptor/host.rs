@@ -30,6 +30,19 @@ pub(crate) fn set_test_clear_unreadable_hook(hook: Option<std::sync::Arc<dyn Fn(
         .unwrap_or_else(|e| e.into_inner()) = hook;
 }
 
+#[cfg(test)]
+static TEST_AFTER_COPIED_SNAPSHOT_HOOK: Mutex<Option<std::sync::Arc<dyn Fn(u32) + Send + Sync>>> =
+    Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn set_test_after_copied_snapshot_hook(
+    hook: Option<std::sync::Arc<dyn Fn(u32) + Send + Sync>>,
+) {
+    *TEST_AFTER_COPIED_SNAPSHOT_HOOK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = hook;
+}
+
 pub(crate) struct HostHeap {
     pub(crate) heap: ID3D12DescriptorHeap,
     cpu: usize,
@@ -2025,17 +2038,15 @@ impl HostHeap {
             if copied.is_empty() {
                 copied.resize(self.count as usize, 0);
             }
-            let Some(last) = copied.get_mut(index as usize) else {
+            let Some(&last) = copied.get(index as usize) else {
                 return false;
             };
             // A slot never looked at that holds nothing: as it was.
-            if *last == print || (*last == 0 && record[..n].iter().all(|&b| b == 0)) {
+            if last == print || (last == 0 && record[..n].iter().all(|&b| b == 0)) {
                 return false;
             }
-            *last = print;
         }
-        self.mirror_words(index, handle, record_header(record).unwrap_or([0; 3]), false);
-        true
+        self.mirror_copied_slot(index, handle, record_header(record).unwrap_or([0; 3]), print)
     }
 
     /// [`HostHeap::mirror_copied`] for every record of one changed page of
@@ -2062,7 +2073,7 @@ impl HostHeap {
     ) -> (u64, u64) {
         let (frame, tables) = (crate::frame::current(), sync_tables());
         let mut looked = 0u64;
-        let mut due: Vec<(u32, u64, [u32; 3])> = Vec::new();
+        let mut due: Vec<(u32, u64, [u32; 3], u64)> = Vec::new();
         {
             let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
             if copied.is_empty() {
@@ -2080,14 +2091,14 @@ impl HostHeap {
                 };
                 looked += 1;
                 // None past the host heap's slots, as `mirror_copied`.
-                let Some(last) = copied.get_mut(index as usize) else {
+                let Some(&last) = copied.get(index as usize) else {
                     continue;
                 };
                 // Never 0, which is "never looked at".
                 let print = record_print(record) | 1;
                 // The record last seen, or a slot never looked at that
                 // holds nothing: as it was.
-                if *last == print || (*last == 0 && record.iter().all(|&b| b == 0)) {
+                if last == print || (last == 0 && record.iter().all(|&b| b == 0)) {
                     continue;
                 }
                 // A table's slot lately: left to its draws, and looked at
@@ -2096,16 +2107,60 @@ impl HostHeap {
                     COPIED_TABLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     continue;
                 }
-                *last = print;
-                // The header from the bytes read, not from the title's
-                // page in place (it may be unmapped by now).
-                due.push((index as u32, handle, record_header(record).unwrap_or([0; 3])));
+                due.push((
+                    index as u32,
+                    handle,
+                    record_header(record).unwrap_or([0; 3]),
+                    print,
+                ));
             }
         }
-        for &(index, handle, words) in &due {
-            self.mirror_words(index, handle, words, false);
+        let mut mirrored = 0u64;
+        for &(index, handle, words, print) in &due {
+            if self.mirror_copied_slot(index, handle, words, print) {
+                mirrored += 1;
+            }
         }
-        (looked, due.len() as u64)
+        (looked, mirrored)
+    }
+
+    /// Revalidates `handle` under `self.made` before applying a page-copied
+    /// descriptor snapshot so a concurrent unreadable clear cannot be undone
+    /// by stale bytes captured before page protection changed.
+    fn mirror_copied_slot(
+        &self,
+        index: u32,
+        handle: u64,
+        snapshot_words: [u32; 3],
+        print: u64,
+    ) -> bool {
+        if index >= self.count {
+            return false;
+        }
+        #[cfg(test)]
+        if let Some(hook) = TEST_AFTER_COPIED_SNAPSHOT_HOOK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            hook(index);
+        }
+        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(live_words) = crate::descriptor::try_record_at(handle) else {
+            let _ = self.clear_unreadable_locked(&mut made, index);
+            return false;
+        };
+        let view = self.mirror_words_locked(&mut made, index, handle, live_words, false);
+        if view.is_some() {
+            let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+            if copied.is_empty() {
+                copied.resize(self.count as usize, 0);
+            }
+            if let Some(last) = copied.get_mut(index as usize) {
+                *last = if live_words == snapshot_words { print } else { 0 };
+            }
+        }
+        true
     }
 
     /// Clears the host view, stride, and `copied` fingerprint of a slot whose
@@ -2177,6 +2232,16 @@ impl HostHeap {
             };
         };
         let view = self.mirror_words_locked(&mut made, index, handle, words, for_draw);
+        if !for_draw
+            && view.is_some()
+            && let Some(c) = self
+                .copied
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(index as usize)
+        {
+            *c = 0;
+        }
         MirrorRecord::Readable {
             record: words,
             view,
@@ -2246,11 +2311,9 @@ impl HostHeap {
             if made[index as usize] != 0 {
                 made[index as usize] = 0;
                 self.make_null(index);
-                let _ = self.note_buffer(index, None, false);
-            } else if for_draw {
-                // Left for later and stale since: out of the sets and the stride table.
-                let _ = self.note_buffer(index, None, false);
             }
+            // Also drop deferred/unmade buffer and texture tracking on `!for_draw` overwrites.
+            let _ = self.note_buffer(index, None, false);
             return None;
         };
         if made[index as usize] != key {

@@ -29,6 +29,9 @@ pub(crate) struct Pending {
     pub(crate) graphics: Option<Box<GraphicsState>>,
     queue_state: AtomicU8,
     made: OnceLock<Option<HostPipeline>>,
+    /// Serializes `claim_seq` transitions with `made.set(...)` so an abandoned
+    /// worker cannot publish a stale result after passing the claim check.
+    publish_lock: Mutex<()>,
     /// Monotonic claim sequence identifying the active worker attempt.
     claim_seq: AtomicU64,
     /// When a worker claimed it ([`crate::host::now_us`]); 0 until then.
@@ -45,6 +48,8 @@ pub(crate) struct Pending {
     test_attempts: AtomicU8,
     #[cfg(test)]
     make_hook: Option<Arc<dyn Fn(u8) + Send + Sync>>,
+    #[cfg(test)]
+    before_publish_hook: Option<Arc<dyn Fn(Option<u64>, bool) + Send + Sync>>,
 }
 
 /// Time in microseconds before a `MAKING` claim is treated as abandoned.
@@ -53,6 +58,9 @@ pub(crate) const ABANDONED_US: u64 = 120_000_000;
 /// Test override for [`abandoned_threshold_us`] (`0` disables override).
 #[cfg(test)]
 pub(crate) static TEST_ABANDONED_US: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+static TEST_DRAINED_HOOK: Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(None);
 
 fn abandoned_threshold_us() -> u64 {
     #[cfg(test)]
@@ -84,6 +92,7 @@ impl Pending {
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
             made: OnceLock::new(),
+            publish_lock: Mutex::new(()),
             claim_seq: AtomicU64::new(0),
             claimed_us: AtomicU64::new(0),
             abandoned_count: AtomicU8::new(0),
@@ -94,6 +103,8 @@ impl Pending {
             test_attempts: AtomicU8::new(0),
             #[cfg(test)]
             make_hook: None,
+            #[cfg(test)]
+            before_publish_hook: None,
         }
     }
 
@@ -112,8 +123,14 @@ impl Pending {
             }
             if self.made.get().is_none() {
                 let built = HostPipeline::new(&self.shaders, self.graphics.as_deref());
-                // A timed-out worker finishing with `None` must not overwrite
-                // or block a newer retry attempt's valid result.
+                #[cfg(test)]
+                if let Some(hook) = &self.before_publish_hook {
+                    hook(expected_seq, built.is_some());
+                }
+                // Serialize `claim_seq` checks with `made.set(...)` under `publish_lock`
+                // so a timed-out worker cannot pass the check right before an abandon
+                // and overwrite a retry's slot with `None`.
+                let _pub_guard = self.publish_lock.lock().unwrap_or_else(|e| e.into_inner());
                 if expected_seq.is_none_or(|seq| {
                     built.is_some() || self.claim_seq.load(Ordering::Acquire) == seq
                 }) {
@@ -197,7 +214,7 @@ static LOGGED_POOL_EXHAUSTED: AtomicBool = AtomicBool::new(false);
 
 enum AbandonOutcome {
     Requeued,
-    ResolvedNone,
+    ResolvedNone { hit_zero_waiting: bool },
 }
 
 fn abandon_under_queue(
@@ -206,6 +223,7 @@ fn abandon_under_queue(
     claimed: u64,
     expect_seq: Option<u64>,
 ) -> Option<AbandonOutcome> {
+    let _pub_guard = p.publish_lock.lock().unwrap_or_else(|e| e.into_inner());
     if p.made.get().is_some()
         || p.queue_state.load(Ordering::Relaxed) != MAKING
         || p.claimed_us.load(Ordering::Relaxed) != claimed
@@ -250,12 +268,9 @@ fn abandon_under_queue(
         p.claimed_us.store(0, Ordering::Relaxed);
         p.claim_seq.store(0, Ordering::Relaxed);
         let _ = p.made.set(None);
-        if p.in_waiting.swap(false, Ordering::Relaxed)
-            && WAITING.fetch_sub(1, Ordering::Relaxed) == 1
-        {
-            drained();
-        }
-        Some(AbandonOutcome::ResolvedNone)
+        let hit_zero_waiting = p.in_waiting.swap(false, Ordering::Relaxed)
+            && WAITING.fetch_sub(1, Ordering::Relaxed) == 1;
+        Some(AbandonOutcome::ResolvedNone { hit_zero_waiting })
     }
 }
 
@@ -333,12 +348,15 @@ fn fail_queued_if_pool_exhausted() -> usize {
             .into_iter()
             .chain(std::mem::take(&mut queue.early))
         {
-            if cand.made.get().is_none() {
-                cand.queue_state.store(MAKING, Ordering::Relaxed);
-                cand.claimed_us.store(0, Ordering::Relaxed);
-                cand.claim_seq.store(0, Ordering::Relaxed);
-                let _ = cand.made.set(None);
-                resolved += 1;
+            {
+                let _pub_guard = cand.publish_lock.lock().unwrap_or_else(|e| e.into_inner());
+                if cand.made.get().is_none() {
+                    cand.queue_state.store(MAKING, Ordering::Relaxed);
+                    cand.claimed_us.store(0, Ordering::Relaxed);
+                    cand.claim_seq.store(0, Ordering::Relaxed);
+                    let _ = cand.made.set(None);
+                    resolved += 1;
+                }
             }
             if cand.in_waiting.swap(false, Ordering::Relaxed)
                 && WAITING.fetch_sub(1, Ordering::Relaxed) == 1
@@ -378,6 +396,7 @@ fn sweep_abandoned(now_us: u64) -> usize {
     let threshold = abandoned_threshold_us();
     let mut requeued = Vec::new();
     let mut resolved = Vec::new();
+    let mut hit_zero_waiting = false;
     let mut retired = 0usize;
     {
         let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -398,7 +417,10 @@ fn sweep_abandoned(now_us: u64) -> usize {
             if cand.made.get().is_none() && cand.claim_seq.load(Ordering::Relaxed) == seq {
                 match abandon_under_queue(&mut queue, &cand, worker_claimed_us, Some(seq)) {
                     Some(AbandonOutcome::Requeued) => requeued.push(cand),
-                    Some(AbandonOutcome::ResolvedNone) => resolved.push(cand),
+                    Some(AbandonOutcome::ResolvedNone { hit_zero_waiting: hit }) => {
+                        hit_zero_waiting |= hit;
+                        resolved.push(cand);
+                    }
                     None => {}
                 }
             }
@@ -425,6 +447,9 @@ fn sweep_abandoned(now_us: u64) -> usize {
         ensure_worker_capacity();
     }
     let cap_resolved = fail_queued_if_pool_exhausted();
+    if hit_zero_waiting && cap_resolved == 0 {
+        drained();
+    }
     requeued.len() + resolved.len() + cap_resolved
 }
 
@@ -452,7 +477,10 @@ fn recover_abandoned(p: &Arc<Pending>, now_us: u64) -> bool {
                 p.make();
                 return true;
             }
-            let _ = p.made.set(None);
+            {
+                let _pub_guard = p.publish_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = p.made.set(None);
+            }
             let (lock, done) = &DONE;
             let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
             done.notify_all();
@@ -464,12 +492,17 @@ fn recover_abandoned(p: &Arc<Pending>, now_us: u64) -> bool {
         abandon_under_queue(&mut queue, p, claimed, None)
     };
     ensure_worker_capacity();
-    let _ = fail_queued_if_pool_exhausted();
+    let cap_resolved = fail_queued_if_pool_exhausted();
     match outcome {
-        Some(AbandonOutcome::ResolvedNone) => {
-            let (lock, done) = &DONE;
-            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-            done.notify_all();
+        Some(AbandonOutcome::ResolvedNone { hit_zero_waiting }) => {
+            {
+                let (lock, done) = &DONE;
+                let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+                done.notify_all();
+            }
+            if hit_zero_waiting && cap_resolved == 0 {
+                drained();
+            }
             tracing::error!(
                 key = %p.key,
                 "a pipeline hung two workers past the timeout; answered none"
@@ -674,9 +707,12 @@ impl Queue {
         })?;
         let seq = NEXT_CLAIM_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
         let claimed_at = crate::host::now_us().max(1);
-        p.queue_state.store(MAKING, Ordering::Relaxed);
-        p.claim_seq.store(seq, Ordering::Release);
-        p.claimed_us.store(claimed_at, Ordering::Release);
+        {
+            let _pub_guard = p.publish_lock.lock().unwrap_or_else(|e| e.into_inner());
+            p.queue_state.store(MAKING, Ordering::Relaxed);
+            p.claim_seq.store(seq, Ordering::Release);
+            p.claimed_us.store(claimed_at, Ordering::Release);
+        }
         self.in_flight.push((p.clone(), seq, claimed_at));
         Some((p, seq))
     }
@@ -709,10 +745,16 @@ fn start(p: &Arc<Pending>, priority: u8) {
             return;
         }
         if LIVE_WORKERS.load(Ordering::Acquire) == 0 && queue.in_flight.is_empty() {
-            p.queue_state.store(MAKING, Ordering::Relaxed);
-            p.claimed_us.store(0, Ordering::Relaxed);
-            p.claim_seq.store(0, Ordering::Relaxed);
-            let _ = p.made.set(None);
+            {
+                let _pub_guard = p.publish_lock.lock().unwrap_or_else(|e| e.into_inner());
+                if p.made.get().is_some() {
+                    return;
+                }
+                p.queue_state.store(MAKING, Ordering::Relaxed);
+                p.claimed_us.store(0, Ordering::Relaxed);
+                p.claim_seq.store(0, Ordering::Relaxed);
+                let _ = p.made.set(None);
+            }
             if p.in_waiting.swap(false, Ordering::Relaxed)
                 && WAITING.fetch_sub(1, Ordering::Relaxed) == 1
             {
@@ -818,11 +860,22 @@ fn spawn_worker_one(check_cap: bool) -> bool {
                             key = %job.key,
                             "a pipeline worker panicked; the pipeline is answered none"
                         );
-                        if job.claim_seq.load(Ordering::Acquire) == seq {
-                            let _ = job.made.set(None);
-                            let (lock, done) = &DONE;
-                            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-                            done.notify_all();
+                        #[cfg(test)]
+                        if let Some(hook) = &job.before_publish_hook {
+                            hook(Some(seq), false);
+                        }
+                        let published = {
+                            let _pub_guard =
+                                job.publish_lock.lock().unwrap_or_else(|e| e.into_inner());
+                            job.claim_seq.load(Ordering::Acquire) == seq
+                                && job.made.set(None).is_ok()
+                        };
+                        if published {
+                            {
+                                let (lock, done) = &DONE;
+                                let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+                                done.notify_all();
+                            }
                             if job.in_waiting.swap(false, Ordering::Relaxed) {
                                 if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
                                     drained();
@@ -831,15 +884,24 @@ fn spawn_worker_one(check_cap: bool) -> bool {
                                 }
                             }
                         }
-                    } else if job.made.get().is_some() {
-                        if job.in_waiting.swap(false, Ordering::Relaxed) {
-                            if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
-                                drained();
+                    } else {
+                        let resolved_here = {
+                            let _pub_guard =
+                                job.publish_lock.lock().unwrap_or_else(|e| e.into_inner());
+                            job.made.get().is_some()
+                                && (job.claim_seq.load(Ordering::Acquire) == seq
+                                    || job.made.get().is_some_and(Option::is_some))
+                        };
+                        if resolved_here {
+                            if job.in_waiting.swap(false, Ordering::Relaxed) {
+                                if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
+                                    drained();
+                                } else {
+                                    super::library::save(false);
+                                }
                             } else {
                                 super::library::save(false);
                             }
-                        } else {
-                            super::library::save(false);
                         }
                     }
                     true
@@ -894,6 +956,14 @@ static PEAK: AtomicU64 = AtomicU64::new(0);
 /// The workers ran out of work: logged after a batch of 10 or more, and
 /// the cache saved (at most every 20 s).
 fn drained() {
+    #[cfg(test)]
+    if let Some(hook) = TEST_DRAINED_HOOK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    {
+        hook();
+    }
     use super::library::{EARLY, LOADED, MADE};
     if PEAK.swap(0, Ordering::Relaxed) >= 10 {
         tracing::info!(
@@ -1397,5 +1467,292 @@ mod tests {
         }
         assert!(matches!(healthy_after_heal.made.get(), Some(None)));
         assert_eq!(healthy_after_heal.test_attempts.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn abandoned_worker_paused_before_publish_cannot_clobber_retry() {
+        use std::sync::atomic::AtomicUsize;
+
+        let _pool_guard = TEST_POOL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(workers(), "worker pool must start");
+
+        for panic_first in [false, true] {
+            let active = Arc::new(AtomicUsize::new(0));
+            let first_seq = Arc::new(AtomicU64::new(0));
+            let a0_paused = Arc::new(AtomicBool::new(false));
+            let a0_resumed = Arc::new(AtomicBool::new(false));
+            let a1_paused = Arc::new(AtomicBool::new(false));
+            let gate0 = Arc::new((Mutex::new(false), Condvar::new()));
+            let gate1 = Arc::new((Mutex::new(false), Condvar::new()));
+
+            struct GateReset(
+                Arc<(Mutex<bool>, Condvar)>,
+                Arc<(Mutex<bool>, Condvar)>,
+                Arc<AtomicUsize>,
+            );
+            impl Drop for GateReset {
+                fn drop(&mut self) {
+                    for g in [&self.0, &self.1] {
+                        *g.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                        g.1.notify_all();
+                    }
+                    let t0 = Instant::now();
+                    while self.2.load(Ordering::Acquire) > 0
+                        && t0.elapsed() < Duration::from_secs(10)
+                    {
+                        std::thread::yield_now();
+                    }
+                }
+            }
+            let _reset = GateReset(gate0.clone(), gate1.clone(), active.clone());
+
+            let mut raw = Pending::new(Vec::new(), None);
+            raw.key = format!("publish-race-{panic_first}");
+            if panic_first {
+                raw.make_hook = Some(Arc::new(|attempt| {
+                    if attempt == 0 {
+                        panic!("synthetic worker panic before publish");
+                    }
+                }));
+            }
+            raw.before_publish_hook = Some({
+                let active = active.clone();
+                let first_seq = first_seq.clone();
+                let a0_paused = a0_paused.clone();
+                let a0_resumed = a0_resumed.clone();
+                let a1_paused = a1_paused.clone();
+                let gate0 = gate0.clone();
+                let gate1 = gate1.clone();
+                Arc::new(move |seq_opt, _built_some| {
+                    active.fetch_add(1, Ordering::AcqRel);
+                    let seq = seq_opt.expect("worker sequence");
+                    let is_first = match first_seq.compare_exchange(
+                        0,
+                        seq,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => true,
+                        Err(cur) => cur == seq,
+                    };
+                    let (paused, gate) = if is_first {
+                        (&a0_paused, &gate0)
+                    } else {
+                        (&a1_paused, &gate1)
+                    };
+                    paused.store(true, Ordering::Release);
+                    let mut release = gate.0.lock().unwrap_or_else(|e| e.into_inner());
+                    let t0 = Instant::now();
+                    while !*release && t0.elapsed() < Duration::from_secs(10) {
+                        release = gate
+                            .1
+                            .wait_timeout(release, Duration::from_secs(1))
+                            .unwrap_or_else(|e| e.into_inner())
+                            .0;
+                    }
+                    if is_first {
+                        a0_resumed.store(true, Ordering::Release);
+                    }
+                    active.fetch_sub(1, Ordering::AcqRel);
+                })
+            });
+            let p = Arc::new(raw);
+            start(&p, REQUESTED);
+
+            let wait0 = Instant::now();
+            while (!a0_paused.load(Ordering::Acquire) || p.claimed_us.load(Ordering::Acquire) == 0)
+                && wait0.elapsed() < Duration::from_secs(5)
+            {
+                std::thread::yield_now();
+            }
+            assert!(a0_paused.load(Ordering::Acquire));
+
+            let c0 = p.claimed_us.load(Ordering::Acquire);
+            assert!(recover_abandoned(&p, c0 + ABANDONED_US + 1));
+
+            let wait1 = Instant::now();
+            while (!a1_paused.load(Ordering::Acquire) || p.claimed_us.load(Ordering::Acquire) == 0)
+                && wait1.elapsed() < Duration::from_secs(5)
+            {
+                std::thread::yield_now();
+            }
+            assert!(a1_paused.load(Ordering::Acquire));
+
+            // Let stale Attempt 0 finish its publish path while Retry Attempt 1 is paused.
+            *gate0.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            gate0.1.notify_all();
+            let wait_resumed = Instant::now();
+            while !a0_resumed.load(Ordering::Acquire)
+                && wait_resumed.elapsed() < Duration::from_secs(5)
+            {
+                std::thread::yield_now();
+            }
+            assert!(a0_resumed.load(Ordering::Acquire));
+            std::thread::sleep(Duration::from_millis(25));
+
+            assert!(
+                p.made.get().is_none(),
+                "stale attempt must not publish None after losing claim_seq under publish_lock"
+            );
+            assert!(p.in_waiting.load(Ordering::Relaxed));
+
+            // Now let Retry Attempt 1 publish and finish waiting.
+            *gate1.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            gate1.1.notify_all();
+            let wait_done = Instant::now();
+            while (p.made.get().is_none() || p.in_waiting.load(Ordering::Relaxed))
+                && wait_done.elapsed() < Duration::from_secs(5)
+            {
+                std::thread::yield_now();
+            }
+            assert!(matches!(p.made.get(), Some(None)));
+            assert!(!p.in_waiting.load(Ordering::Relaxed));
+        }
+    }
+
+    #[test]
+    fn second_timeout_abandonment_runs_drained_outside_queue_lock() {
+        use std::sync::atomic::AtomicUsize;
+
+        let _pool_guard = TEST_POOL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(workers(), "worker pool must start");
+        let wait_zero = Instant::now();
+        while waiting() > 0 && wait_zero.elapsed() < Duration::from_secs(5) {
+            std::thread::yield_now();
+        }
+        assert_eq!(waiting(), 0);
+
+        let gate_sweep = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate_recover = Arc::new((Mutex::new(false), Condvar::new()));
+        let active = Arc::new(AtomicUsize::new(0));
+        let drained_calls = Arc::new(AtomicUsize::new(0));
+
+        struct DrainedReset {
+            gates: [Arc<(Mutex<bool>, Condvar)>; 2],
+            active: Arc<AtomicUsize>,
+        }
+        impl Drop for DrainedReset {
+            fn drop(&mut self) {
+                TEST_ABANDONED_US.store(0, Ordering::Release);
+                *TEST_DRAINED_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                for g in &self.gates {
+                    *g.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                    g.1.notify_all();
+                }
+                let t0 = Instant::now();
+                while self.active.load(Ordering::Acquire) > 0
+                    && t0.elapsed() < Duration::from_secs(10)
+                {
+                    std::thread::yield_now();
+                }
+            }
+        }
+        let _reset = DrainedReset {
+            gates: [gate_sweep.clone(), gate_recover.clone()],
+            active: active.clone(),
+        };
+
+        *TEST_DRAINED_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new({
+            let drained_calls = drained_calls.clone();
+            move || {
+                assert!(
+                    QUEUE.try_lock().is_ok(),
+                    "drained() must run after dropping QUEUE lock"
+                );
+                drained_calls.fetch_add(1, Ordering::AcqRel);
+            }
+        }));
+
+        // Case 1: second timeout via `sweep_abandoned`.
+        TEST_ABANDONED_US.store(50_000, Ordering::Release);
+        let mut sweep_raw = Pending::new(Vec::new(), None);
+        sweep_raw.key = "drained-outside-queue-sweep".to_owned();
+        sweep_raw.make_hook = Some({
+            let active = active.clone();
+            let gate = gate_sweep.clone();
+            Arc::new(move |_| {
+                active.fetch_add(1, Ordering::AcqRel);
+                let mut release = gate.0.lock().unwrap_or_else(|e| e.into_inner());
+                let t0 = Instant::now();
+                while !*release && t0.elapsed() < Duration::from_secs(10) {
+                    release = gate
+                        .1
+                        .wait_timeout(release, Duration::from_secs(1))
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
+                }
+                active.fetch_sub(1, Ordering::AcqRel);
+            })
+        });
+        let p_sweep = Arc::new(sweep_raw);
+        start(&p_sweep, REQUESTED);
+        let t0 = Instant::now();
+        while p_sweep.test_attempts.load(Ordering::Acquire) < 1
+            && t0.elapsed() < Duration::from_secs(5)
+        {
+            std::thread::yield_now();
+        }
+        assert_eq!(p_sweep.test_attempts.load(Ordering::Acquire), 1);
+        std::thread::sleep(Duration::from_millis(70));
+        sweep_abandoned(crate::host::now_us());
+
+        while p_sweep.test_attempts.load(Ordering::Acquire) < 2
+            && t0.elapsed() < Duration::from_secs(5)
+        {
+            std::thread::yield_now();
+        }
+        assert_eq!(p_sweep.test_attempts.load(Ordering::Acquire), 2);
+        std::thread::sleep(Duration::from_millis(70));
+        let before_sweep = drained_calls.load(Ordering::Acquire);
+        sweep_abandoned(crate::host::now_us());
+        assert_eq!(drained_calls.load(Ordering::Acquire), before_sweep + 1);
+        assert!(matches!(p_sweep.made.get(), Some(None)));
+        assert_eq!(waiting(), 0);
+
+        // Case 2: second timeout via `recover_abandoned`.
+        TEST_ABANDONED_US.store(0, Ordering::Release);
+        let mut recover_raw = Pending::new(Vec::new(), None);
+        recover_raw.key = "drained-outside-queue-recover".to_owned();
+        recover_raw.make_hook = Some({
+            let active = active.clone();
+            let gate = gate_recover.clone();
+            Arc::new(move |_| {
+                active.fetch_add(1, Ordering::AcqRel);
+                let mut release = gate.0.lock().unwrap_or_else(|e| e.into_inner());
+                let t0 = Instant::now();
+                while !*release && t0.elapsed() < Duration::from_secs(10) {
+                    release = gate
+                        .1
+                        .wait_timeout(release, Duration::from_secs(1))
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
+                }
+                active.fetch_sub(1, Ordering::AcqRel);
+            })
+        });
+        let p_recover = Arc::new(recover_raw);
+        start(&p_recover, REQUESTED);
+        let t1 = Instant::now();
+        while (p_recover.test_attempts.load(Ordering::Acquire) < 1
+            || p_recover.claimed_us.load(Ordering::Acquire) == 0)
+            && t1.elapsed() < Duration::from_secs(5)
+        {
+            std::thread::yield_now();
+        }
+        let c0 = p_recover.claimed_us.load(Ordering::Acquire);
+        assert!(recover_abandoned(&p_recover, c0 + ABANDONED_US + 1));
+
+        while (p_recover.test_attempts.load(Ordering::Acquire) < 2
+            || p_recover.claimed_us.load(Ordering::Acquire) == 0)
+            && t1.elapsed() < Duration::from_secs(5)
+        {
+            std::thread::yield_now();
+        }
+        let c1 = p_recover.claimed_us.load(Ordering::Acquire);
+        let before_recover = drained_calls.load(Ordering::Acquire);
+        assert!(!recover_abandoned(&p_recover, c1 + ABANDONED_US + 1));
+        assert_eq!(drained_calls.load(Ordering::Acquire), before_recover + 1);
+        assert!(matches!(p_recover.made.get(), Some(None)));
+        assert_eq!(waiting(), 0);
     }
 }

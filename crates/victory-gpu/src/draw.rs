@@ -4142,6 +4142,7 @@ void main() {
             fn drop(&mut self) {
                 crate::heap_pass::TEST_FORCE_MARKED.store(0, Ordering::Relaxed);
                 crate::descriptor::host::set_test_clear_unreadable_hook(None);
+                crate::descriptor::host::set_test_after_copied_snapshot_hook(None);
                 set_test_before_marked_mirror_hook(None);
             }
         }
@@ -4606,6 +4607,122 @@ void main() {
             );
             assert_eq!(host_heap.stride_at(SLOTS_PER_PAGE as u32), Some(1));
             assert_eq!(gap_recovered, [0xEEEE_5005, 0xFFFF_6006, 1, 1]);
+        }
+
+        // Snapshot race (`sync_heaps` vs unreadable clear): `sync_heaps()` snapshots readable page 2
+        // (`mirror_copied_page`), then pauses before `made` while page 2 turns `PAGE_NOACCESS` and
+        // `heap_buffers_marked` clears the slot. Resuming `sync_heaps()` must not restore stale
+        // words or stride from its snapshot, `mirror_copied` must also return false while
+        // `PAGE_NOACCESS`, and restoring `PAGE_READWRITE` must recover in one pass.
+        {
+            use std::sync::{Arc, Condvar, Mutex};
+            use std::sync::atomic::AtomicBool;
+            use std::time::{Duration, Instant};
+
+            let srv_sync_race = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_SRV {
+                        FirstElement: 0,
+                        NumElements: (PAGE / 4 - 2) as u32,
+                        StructureByteStride: 0,
+                        Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                    },
+                },
+            };
+            let mut desc_b_sync_race = [0u32; 16];
+            // SAFETY: `D3D12_SHADER_RESOURCE_VIEW_DESC` fits in 40 bytes (`[u32; 10]`).
+            desc_b_sync_race[..10].copy_from_slice(&unsafe {
+                std::ptr::from_ref(&srv_sync_race).cast::<[u32; 10]>().read_unaligned()
+            });
+            desc_b_sync_race[10] = buf_b as u64 as u32;
+            desc_b_sync_race[11] = ((buf_b as u64) >> 32) as u32;
+            let mut scratch_race = [0u8; 32];
+            crate::descriptor::create_placed_srv(
+                std::ptr::null(),
+                &placed_res_desc,
+                &desc_b_sync_race,
+                scratch_race.as_mut_ptr() as u64,
+            );
+            // SAFETY: raw byte copy of a distinct placed SRV into page 2 start triggers write-watch
+            // for `sync_heaps` without going through `HostHeap::mirror`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(scratch_race.as_ptr(), heap_mem.add(PAGE), 32);
+            }
+
+            let entered = Arc::new(AtomicBool::new(false));
+            let release = Arc::new((Mutex::new(false), Condvar::new()));
+            crate::descriptor::host::set_test_after_copied_snapshot_hook(Some(Arc::new({
+                let entered = entered.clone();
+                let release = release.clone();
+                move |idx| {
+                    if idx == SLOTS_PER_PAGE as u32 {
+                        entered.store(true, Ordering::Release);
+                        let mut ok = release.0.lock().unwrap();
+                        let t0 = Instant::now();
+                        while !*ok && t0.elapsed() < Duration::from_secs(5) {
+                            ok = release.1.wait_timeout(ok, Duration::from_secs(1)).unwrap().0;
+                        }
+                    }
+                }
+            })));
+
+            std::thread::scope(|scope| {
+                let sync_t = scope.spawn(|| {
+                    crate::descriptor::sync_heaps();
+                });
+                let wait_t = Instant::now();
+                while !entered.load(Ordering::Acquire) && wait_t.elapsed() < Duration::from_secs(5) {
+                    std::thread::yield_now();
+                }
+                assert!(
+                    entered.load(Ordering::Acquire),
+                    "sync_heaps must reach TEST_AFTER_COPIED_SNAPSHOT_HOOK for SLOTS_PER_PAGE"
+                );
+
+                // SAFETY: marks page 2 `PAGE_NOACCESS` after `sync_heaps` snapshotted it.
+                unsafe {
+                    assert_ne!(VirtualProtect(heap_mem.add(PAGE).cast(), PAGE, PAGE_NOACCESS, &mut old_prot), 0);
+                }
+                assert_eq!(
+                    run_pass_and_read(2, 0x1234_5001, 0x5678_6002, false),
+                    [0x1234_5001, 0, 1, 0]
+                );
+                assert!(!host_heap.made(SLOTS_PER_PAGE as u32));
+                assert_eq!(host_heap.stride_at(SLOTS_PER_PAGE as u32), Some(0));
+
+                *release.0.lock().unwrap() = true;
+                release.1.notify_all();
+                sync_t.join().unwrap();
+            });
+            crate::descriptor::host::set_test_after_copied_snapshot_hook(None);
+
+            assert!(
+                !host_heap.made(SLOTS_PER_PAGE as u32),
+                "stale sync_heaps snapshot must not undo unreadable slot clear"
+            );
+            assert_eq!(host_heap.stride_at(SLOTS_PER_PAGE as u32), Some(0));
+            assert_eq!(
+                run_pass_and_read(2, 0x2345_7003, 0x6789_8004, false),
+                [0x2345_7003, 0, 1, 0]
+            );
+            assert!(
+                !host_heap.mirror_copied(SLOTS_PER_PAGE as u32, slot_handle(SLOTS_PER_PAGE), &scratch_race),
+                "direct mirror_copied must reject unreadable slot without restoring stride"
+            );
+            assert_eq!(host_heap.stride_at(SLOTS_PER_PAGE as u32), Some(0));
+
+            // Restore read access WITHOUT rewriting descriptor bytes and verify 1-pass recovery.
+            // SAFETY: restores read/write protection on unchanged page 2 descriptor bytes.
+            unsafe {
+                assert_ne!(VirtualProtect(heap_mem.add(PAGE).cast(), PAGE, PAGE_READWRITE, &mut old_prot), 0);
+            }
+            let race_recovered = run_pass_and_read(2, 0x3456_9005, 0x789A_A006, false);
+            assert!(host_heap.made(SLOTS_PER_PAGE as u32));
+            assert_eq!(host_heap.stride_at(SLOTS_PER_PAGE as u32), Some(1));
+            assert_eq!(race_recovered, [0x3456_9005, 0x789A_A006, 1, 1]);
         }
 
         // Decommit page 2 (slot `SLOTS_PER_PAGE`) and advance through `FULL_EVERY` (256) passes without fault.

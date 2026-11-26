@@ -423,11 +423,11 @@ impl Shader {
                 Ok(t) => {
                     if is_current {
                         st.in_flight = false;
-                    }
-                    let dxil_len = t.host.dxil.len() as u64;
-                    if !st.terminal_none && self.translated.set(Some(t)).is_ok() {
-                        KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        KEPT[3].fetch_add(dxil_len, std::sync::atomic::Ordering::Relaxed);
+                        let dxil_len = t.host.dxil.len() as u64;
+                        if self.translated.set(Some(t)).is_ok() {
+                            KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            KEPT[3].fetch_add(dxil_len, std::sync::atomic::Ordering::Relaxed);
+                        }
                     }
                 }
                 Err(_) => {
@@ -1241,7 +1241,14 @@ mod tests {
             }
         }
 
-        let run_case = |panic_first: bool, expected_dxil: &'static [u8]| {
+        #[derive(Clone, Copy)]
+        enum StaleOutcome {
+            Err,
+            Panic,
+            StaleOk,
+        }
+
+        let run_case = |stale_outcome: StaleOutcome, expected_dxil: &'static [u8]| {
             let a0_entered = Arc::new(AtomicBool::new(false));
             let a1_entered = Arc::new(AtomicBool::new(false));
             let gate_a0 = Arc::new((Mutex::new(false), Condvar::new()));
@@ -1272,10 +1279,13 @@ mod tests {
                                     .0;
                             }
                             drop(release);
-                            if panic_first {
-                                panic!("synthetic stale translation panic");
+                            match stale_outcome {
+                                StaleOutcome::Err => TestTranslateOutcome::Err("synthetic stale error"),
+                                StaleOutcome::Panic => panic!("synthetic stale translation panic"),
+                                StaleOutcome::StaleOk => {
+                                    TestTranslateOutcome::StubOk(b"STALE_OK".to_vec())
+                                }
                             }
-                            TestTranslateOutcome::Err("synthetic stale error")
                         } else {
                             a1_entered.store(true, Ordering::Release);
                             let mut release = gate_a1.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -1314,14 +1324,14 @@ mod tests {
             }
             assert!(a1_entered.load(Ordering::Acquire));
 
-            // Let stale Attempt 0 finish (error or panic) while Retry Attempt 1 is still gated.
+            // Let stale Attempt 0 finish (error, panic, or stale Ok) while Retry Attempt 1 is still gated.
             *gate_a0.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
             gate_a0.1.notify_all();
             t0.join().unwrap();
 
             assert!(
                 shader.translated.get().is_none(),
-                "stale failed/panicking attempt must not publish None while retry is in flight"
+                "stale abandoned attempt must not publish while retry is in flight"
             );
 
             // Release Retry Attempt 1 and verify its translation succeeds and is cached.
@@ -1335,7 +1345,8 @@ mod tests {
             );
         };
 
-        run_case(false, b"RETRY_OK_1");
-        run_case(true, b"RETRY_OK_2");
+        run_case(StaleOutcome::Err, b"RETRY_OK_1");
+        run_case(StaleOutcome::Panic, b"RETRY_OK_2");
+        run_case(StaleOutcome::StaleOk, b"RETRY_OK_3");
     }
 }
