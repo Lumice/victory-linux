@@ -1003,3 +1003,47 @@ fn what_looking_costs() {
         thread.join().unwrap();
     }
 }
+
+/// `cycles_since` falls back to `GetThreadTimes` when `QueryThreadCycleTime`
+/// is unimplemented (Wine), reporting nonzero progress after CPU work.
+#[test]
+fn cycles_since_advances_on_busy_thread() {
+    // SAFETY: pseudo-handle to the current thread, valid for queries.
+    let handle = unsafe { GetCurrentThread() };
+    let per_us = cycles_per_us();
+    let mut mark = 0u64;
+    let _ = cycles_since(handle, &mut mark, per_us);
+    let started = Instant::now();
+    let mut acc = 0u64;
+    while started.elapsed() < Duration::from_millis(40) {
+        for i in 0..10_000u64 {
+            acc = std::hint::black_box(acc.wrapping_mul(31).wrapping_add(i));
+        }
+    }
+    let delta = cycles_since(handle, &mut mark, per_us);
+    assert!(delta > 0, "expected positive cycle/time delta, got {delta} (acc={acc})");
+}
+
+/// COFF symbol demangling recovers readable paths for both Rust v0 (`_R...`)
+/// and legacy (`_ZN...E`) symbols so runtime filtering and lock attribution work.
+#[test]
+fn demangle_rust_symbol_handles_v0_and_legacy() {
+    assert_eq!(
+        demangle_rust_symbol("_RNvNtNtCs5fJRxTRiaRn_11victory_gpu7profile5tests19profile_test_sleeps"),
+        "victory_gpu::profile::tests::profile_test_sleeps"
+    );
+    assert_eq!(
+        demangle_rust_symbol(
+            "_RNvMs5_NtNtNtCs5TqNI3Pe7tl_3std4sync6poison5mutexINtB5_5MutexyE4lockCs5fJRxTRiaRn_11victory_gpu"
+        ),
+        "std::sync::poison::mutex::Mutex::lock"
+    );
+    assert_eq!(
+        demangle_rust_symbol("_RNvNtNtCs5TqNI3Pe7tl_3std6thread9functions5sleep"),
+        "std::thread::functions::sleep"
+    );
+    assert_eq!(
+        demangle_rust_symbol("_ZN3std6thread5sleep17h0123456789abcdefE"),
+        "std::thread::sleep"
+    );
+}

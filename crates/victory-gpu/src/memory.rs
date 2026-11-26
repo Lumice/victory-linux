@@ -233,6 +233,16 @@ impl Memory {
     }
 }
 
+/// Key representing our own view heap ([`heap`]) when a list binds none.
+pub(crate) const OURS: usize = usize::MAX;
+
+/// A shader-visible view heap of our own (`count = 0`, dynamic slots only),
+/// bound when a list draws or dispatches without a title view heap.
+pub(crate) fn heap() -> Option<&'static HostHeap> {
+    static HEAP: std::sync::OnceLock<Option<HostHeap>> = std::sync::OnceLock::new();
+    HEAP.get_or_init(|| HostHeap::new(false, 0)).as_ref()
+}
+
 /// Before a draw whose shader reads title memory by address: what its
 /// root arguments name gets its copies (`addresses`: its root views;
 /// `constants`: its root constants, see the module), every numbered copy

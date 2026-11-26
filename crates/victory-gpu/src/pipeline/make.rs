@@ -29,11 +29,18 @@ pub(crate) struct Pending {
     pub(crate) graphics: Option<Box<GraphicsState>>,
     queue_state: AtomicU8,
     made: OnceLock<Option<HostPipeline>>,
+    /// When a worker claimed it ([`crate::host::now_us`]); 0 until then.
+    claimed_us: AtomicU64,
+    /// Whether this pipeline is currently counted in [`WAITING`].
+    in_waiting: AtomicBool,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
     key: String,
     used: AtomicBool,
 }
+
+/// Time in microseconds before a `MAKING` claim is treated as abandoned.
+const ABANDONED_US: u64 = 120_000_000;
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
 // elements point into its own names) is only read after creation.
@@ -54,6 +61,8 @@ impl Pending {
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
             made: OnceLock::new(),
+            claimed_us: AtomicU64::new(0),
+            in_waiting: AtomicBool::new(false),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
         }
@@ -65,6 +74,19 @@ impl Pending {
         let (lock, done) = &DONE;
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
         done.notify_all();
+    }
+
+    /// Claimed longer ago than any compile takes (`ABANDONED_US`): the
+    /// worker that took it is gone. Above two minutes: prewarming 2,500
+    /// pipelines keeps eight workers busy for minutes, and one of them
+    /// may sit claimed that long under load (the slowest compile seen is 3.4 s).
+    fn abandoned_at(&self, now_us: u64) -> Option<u64> {
+        let claimed = self.claimed_us.load(Ordering::Relaxed);
+        (claimed != 0 && now_us.saturating_sub(claimed) > ABANDONED_US).then_some(claimed)
+    }
+
+    fn abandoned(&self) -> bool {
+        self.abandoned_at(crate::host::now_us()).is_some()
     }
 }
 
@@ -114,6 +136,63 @@ pub(crate) fn waiting() -> u64 {
     WAITING.load(Ordering::Relaxed)
 }
 
+/// Requeues a `MAKING` claim older than [`ABANDONED_US`] once so frames
+/// stop stalling on a dead worker, preserving `WAITING` accounting.
+fn recover_abandoned(p: &Arc<Pending>, now_us: u64) -> bool {
+    if p.made.get().is_some() {
+        return false;
+    }
+    let Some(claimed) = p.abandoned_at(now_us) else {
+        return false;
+    };
+    if !workers() {
+        if p.claimed_us
+            .compare_exchange(
+                claimed,
+                crate::host::now_us(),
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            )
+            .is_ok()
+        {
+            p.make();
+            return true;
+        }
+        return false;
+    }
+    let requeued = {
+        let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if p.made.get().is_some()
+            || p.queue_state.load(Ordering::Relaxed) != MAKING
+            || p.claimed_us.load(Ordering::Relaxed) != claimed
+        {
+            false
+        } else {
+            p.claimed_us.store(0, Ordering::Relaxed);
+            p.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+            if queue.push(p, REQUESTED).is_some() {
+                if !p.in_waiting.swap(true, Ordering::Relaxed) {
+                    PEAK.fetch_max(
+                        WAITING.fetch_add(1, Ordering::Relaxed) + 1,
+                        Ordering::Relaxed,
+                    );
+                }
+                AVAILABLE.notify_one();
+                true
+            } else {
+                false
+            }
+        }
+    };
+    if requeued {
+        tracing::warn!(
+            key = %p.key,
+            "a pipeline claimed by a worker that never answered is queued again"
+        );
+    }
+    requeued
+}
+
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
@@ -125,6 +204,12 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.made.get().is_none() {
         start(p, REQUESTED);
         wait(p, crate::frame::current());
+    }
+    // A claim no compile outlives: its worker ended (four computes once kept
+    // every frame waiting its whole budget). Re-queue it once so the frame
+    // stops waiting on a dead claim while still compiling the pipeline once.
+    if p.made.get().is_none() && p.abandoned() {
+        recover_abandoned(p, crate::host::now_us());
     }
     p.made.get()?.as_ref()
 }
@@ -209,6 +294,26 @@ fn wait(p: &Pending, frame: u64) {
     }
     drop(held);
     let waited = started.elapsed().min(left);
+    if p.made.get().is_none() {
+        // A pipeline the frame's budget ran out on: name it once, so a
+        // permanent "being made" can be told from a slow compile.
+        static NAMED: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+        let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
+        let named = named.get_or_insert_with(Default::default);
+        if named.len() < 64 && named.insert(p as *const Pending as usize) {
+            let stages: Vec<String> = p
+                .shaders
+                .iter()
+                .map(|s| format!("{} {}", s.stage, s.hash))
+                .collect();
+            tracing::warn!(
+                ?stages,
+                graphics = p.graphics.is_some(),
+                waited = format_args!("{waited:?}"),
+                "a pipeline the frame's budget ran out on is still being made"
+            );
+        }
+    }
     {
         let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
         // A frame that began meanwhile has its own budget.
@@ -269,6 +374,7 @@ impl Queue {
                 .find(|p| p.queue_state.load(Ordering::Relaxed) == EARLY)
         })?;
         p.queue_state.store(MAKING, Ordering::Relaxed);
+        p.claimed_us.store(crate::host::now_us(), Ordering::Relaxed);
         Some(p)
     }
 }
@@ -284,13 +390,14 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
     if !workers() {
         if p.queue_state.swap(MAKING, Ordering::Relaxed) == NOT_QUEUED {
+            p.claimed_us.store(crate::host::now_us(), Ordering::Relaxed);
             p.make();
         }
         return;
     }
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(new) = queue.push(p, priority) {
-        if new {
+        if new && !p.in_waiting.swap(true, Ordering::Relaxed) {
             PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
         }
         AVAILABLE.notify_one();
@@ -313,6 +420,7 @@ fn workers() -> bool {
     *RUNNING.get_or_init(|| {
         let mut running = false;
         let workers = std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(2, 8));
+        tracing::info!(workers, "host pipeline workers");
         for i in 0..workers {
             let spawned = std::thread::Builder::new()
                 .name(format!("victory-pipelines-{i}"))
@@ -325,11 +433,52 @@ fn workers() -> bool {
                         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                     }
                     loop {
-                        next().make();
-                        if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
-                            drained();
-                        } else {
-                            super::library::save(false);
+                        // A panic anywhere in an iteration used to end the
+                        // worker for good: its pipeline stayed "being made"
+                        // and every frame after waited its whole budget on
+                        // it. The pipeline is answered "none" instead, so
+                        // draws drop as for a refusal.
+                        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            let job = next();
+                            let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                job.make()
+                            }));
+                            if let Err(e) = &made {
+                                let why = e
+                                    .downcast_ref::<&str>()
+                                    .map(|s| (*s).to_owned())
+                                    .or_else(|| e.downcast_ref::<String>().cloned())
+                                    .unwrap_or_default();
+                                tracing::error!(
+                                    why,
+                                    key = %job.key,
+                                    "a pipeline worker panicked; the pipeline is answered none"
+                                );
+                                let _ = job.made.set(None);
+                                let (lock, done) = &DONE;
+                                let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+                                done.notify_all();
+                            }
+                            if job.in_waiting.swap(false, Ordering::Relaxed) {
+                                if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
+                                    drained();
+                                } else {
+                                    super::library::save(false);
+                                }
+                            } else {
+                                super::library::save(false);
+                            }
+                        }));
+                        if let Err(e) = outcome {
+                            let why = e
+                                .downcast_ref::<&str>()
+                                .map(|s| (*s).to_owned())
+                                .or_else(|| e.downcast_ref::<String>().cloned())
+                                .unwrap_or_default();
+                            tracing::error!(
+                                why,
+                                "a pipeline worker survived a panicking iteration"
+                            );
                         }
                     }
                 });
@@ -411,5 +560,32 @@ mod tests {
         assert_eq!(queue.push(&promoted, REQUESTED), None);
         assert!(Arc::ptr_eq(&queue.pop().unwrap(), &earlier));
         assert!(queue.pop().is_none());
+    }
+
+    #[test]
+    fn abandoned_making_claim_is_requeued_once_and_completed() {
+        let mut p = Pending::new(Vec::new(), None);
+        p.key = "abandoned-making-claim-test".to_owned();
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        p.claimed_us.store(100, Ordering::Relaxed);
+        let p = Arc::new(p);
+
+        // Exactly at the threshold: still within the allowed window.
+        assert!(p.abandoned_at(100 + ABANDONED_US).is_none());
+        assert!(!recover_abandoned(&p, 100 + ABANDONED_US));
+
+        // Past the threshold: requeued once, concurrent second call is a no-op.
+        assert!(p.abandoned_at(100 + ABANDONED_US + 1).is_some());
+        assert!(recover_abandoned(&p, 100 + ABANDONED_US + 1));
+        assert!(!recover_abandoned(&p, 100 + ABANDONED_US + 1));
+
+        let started = Instant::now();
+        while (p.made.get().is_none() || p.in_waiting.load(Ordering::Relaxed))
+            && started.elapsed() < Duration::from_secs(10)
+        {
+            std::thread::yield_now();
+        }
+        assert!(matches!(p.made.get(), Some(None)));
+        assert!(!p.in_waiting.load(Ordering::Relaxed));
     }
 }

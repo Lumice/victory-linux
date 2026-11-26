@@ -714,16 +714,10 @@ impl Sampler {
 
     fn look(&mut self, at: usize, weight: u64) {
         let reuse = self.config.reuse;
+        let per_us = self.cycles_per_us;
         let thread = &mut self.threads[at];
         thread.looks += 1;
-        let mut cycles = 0;
-        // SAFETY: a thread handle of ours and a valid out pointer.
-        if unsafe { QueryThreadCycleTime(thread.handle, &mut cycles) } == 0 {
-            thread.missed += 1;
-            return;
-        }
-        let ran = cycles.saturating_sub(thread.cycles);
-        thread.cycles = cycles;
+        let ran = cycles_since(thread.handle, &mut thread.cycles, per_us);
         // It has not run since the last look: it is where it was. A
         // thread that was suspended for that look ran to be suspended and
         // let go, which is not running its own code.
@@ -986,8 +980,7 @@ impl Sampler {
         }
         let (low, high) = stack_of(handle);
         let mut cycles = 0;
-        // SAFETY: a thread handle of ours and a valid out pointer.
-        unsafe { QueryThreadCycleTime(handle, &mut cycles) };
+        cycles_since(handle, &mut cycles, self.cycles_per_us);
         self.threads.push(Thread {
             id,
             handle,
@@ -1022,6 +1015,7 @@ impl Sampler {
         self.scanned = Instant::now();
         self.round += 1;
         let wanted = self.config.roles;
+        let per_us = self.cycles_per_us;
         for known in &KNOWN_THREADS {
             let id = known.thread.load(Relaxed);
             if id == 0 || id == self.me {
@@ -1083,8 +1077,7 @@ impl Sampler {
                         continue;
                     }
                     let mut cycles = 0;
-                    // SAFETY: a thread handle of ours, a valid out pointer.
-                    unsafe { QueryThreadCycleTime(handle, &mut cycles) };
+                    cycles_since(handle, &mut cycles, per_us);
                     v.insert(Other {
                         handle,
                         cycles,
@@ -1112,11 +1105,7 @@ impl Sampler {
                 }
                 continue;
             }
-            let mut cycles = 0;
-            // SAFETY: a thread handle of ours and a valid out pointer.
-            unsafe { QueryThreadCycleTime(other.handle, &mut cycles) };
-            busy.push((cycles.saturating_sub(other.cycles), id));
-            other.cycles = cycles;
+            busy.push((cycles_since(other.handle, &mut other.cycles, per_us), id));
         }
         // Threads that ended: no longer looked at; what was sampled stays.
         // (A thread we hold a handle to is still listed after its end.)
@@ -1409,6 +1398,38 @@ fn gpr(context: &CONTEXT, n: u8) -> u64 {
     }
 }
 
+/// The cycles a thread used since `was`, storing the new mark: its cycle
+/// counter, or its own processor times where the host has none (Wine's
+/// `QueryThreadCycleTime` fails; `GetThreadTimes` works), scaled so that
+/// [`Sampler::cycles_per_us`] still reads them in microseconds.
+fn cycles_since(thread: HANDLE, was: &mut u64, per_us: f64) -> u64 {
+    let mut cycles = 0;
+    // SAFETY: a thread handle of ours and a valid out pointer.
+    if unsafe { QueryThreadCycleTime(thread, &mut cycles) } != 0 {
+        let ran = cycles.saturating_sub(*was);
+        *was = cycles;
+        return ran;
+    }
+    let now = thread_cpu_us(thread);
+    let ran = now.saturating_sub(*was);
+    *was = now;
+    ran.saturating_mul(per_us.max(1.0) as u64)
+}
+
+/// The processor time a thread has used, in microseconds.
+fn thread_cpu_us(thread: HANDLE) -> u64 {
+    use windows_sys::Win32::Foundation::FILETIME;
+    let zero = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+    // SAFETY: a live thread handle and four valid out pointers.
+    unsafe { GetThreadTimes(thread, &mut created, &mut exited, &mut kernel, &mut user) };
+    let ticks = |t: FILETIME| u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime);
+    (ticks(kernel) + ticks(user)) / 10
+}
+
 /// The processor counter's cycles per microsecond, measured.
 fn cycles_per_us() -> f64 {
     let began = Instant::now();
@@ -1554,6 +1575,280 @@ struct Module {
     /// What its frames are named by: `title`, or its file name.
     label: String,
     kind: Kind,
+    /// Export `(rva, name)` table parsed from PE headers when `dbghelp` is unavailable.
+    exports: Vec<(u32, String)>,
+}
+
+/// Demangles a PE COFF symbol name (`_R...` Rust v0 or `_ZN...E` legacy) for profiling.
+fn demangle_rust_symbol(raw: &str) -> String {
+    if let Some(rest) = raw.strip_prefix("_R") {
+        let b = rest.as_bytes();
+        let mut parts: Vec<String> = Vec::new();
+        let mut i = 0usize;
+        let mut depth = 0usize;
+        while i < b.len() {
+            match b[i] {
+                b'N' => i += 2,
+                b'I' => {
+                    depth += 1;
+                    i += 1;
+                }
+                b'E' => {
+                    depth = depth.saturating_sub(1);
+                    i += 1;
+                }
+                b'B' | b's' => {
+                    if let Some(end) = (i + 1..b.len().min(i + 20)).find(|&k| b[k] == b'_')
+                        && b[i + 1..end].iter().all(u8::is_ascii_alphanumeric)
+                    {
+                        i = end + 1;
+                    } else {
+                        i += 1;
+                    }
+                }
+                b'C' => {
+                    if !parts.is_empty() && depth == 0 {
+                        break;
+                    }
+                    i += 1;
+                }
+                b'0' => i += 1,
+                b'1'..=b'9' => {
+                    let mut len = 0usize;
+                    let mut j = i;
+                    while j < b.len() && b[j].is_ascii_digit() {
+                        len = len.saturating_mul(10).saturating_add(usize::from(b[j] - b'0'));
+                        j += 1;
+                    }
+                    if j < b.len() && b[j] == b'_' {
+                        j += 1;
+                    }
+                    if len > 0 && j.saturating_add(len) <= b.len() {
+                        if depth <= 1
+                            && let Ok(seg) = std::str::from_utf8(&b[j..j + len])
+                        {
+                            parts.push(seg.to_owned());
+                        }
+                        i = j + len;
+                    } else {
+                        i += 1;
+                    }
+                }
+                _ => i += 1,
+            }
+        }
+        if !parts.is_empty() {
+            return parts.join("::");
+        }
+    }
+    if let Some(mut rest) = raw.strip_prefix("_ZN").or_else(|| raw.strip_prefix("__ZN")) {
+        if let Some(trimmed) = rest.strip_suffix('E') {
+            rest = trimmed;
+        }
+        let b = rest.as_bytes();
+        let mut parts: Vec<String> = Vec::new();
+        let mut i = 0usize;
+        while i < b.len() && b[i].is_ascii_digit() {
+            let mut len = 0usize;
+            while i < b.len() && b[i].is_ascii_digit() {
+                len = len.saturating_mul(10).saturating_add(usize::from(b[i] - b'0'));
+                i += 1;
+            }
+            if len == 0 || i.saturating_add(len) > b.len() {
+                break;
+            }
+            if let Ok(seg) = std::str::from_utf8(&b[i..i + len]) {
+                parts.push(seg.to_owned());
+            }
+            i += len;
+        }
+        if parts
+            .last()
+            .is_some_and(|s| s.starts_with('h') && s.len() == 17 && s[1..].bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            parts.pop();
+        }
+        if !parts.is_empty() {
+            return parts.join("::");
+        }
+    }
+    raw.strip_prefix('_').unwrap_or(raw).to_owned()
+}
+
+/// Reads sorted `(rva, name)` exports from a loaded 64-bit PE module image.
+fn pe_exports_of_module(base: u64, size: u32) -> Vec<(u32, String)> {
+    let size = size as usize;
+    if base == 0 || size < 0x200 {
+        return Vec::new();
+    }
+    // SAFETY: `base..base + size` was returned by `K32GetModuleInformation` for a
+    // loaded module in this process, and every read below is bounds-checked.
+    let img = unsafe { std::slice::from_raw_parts(base as *const u8, size) };
+    let u16_at = |o: usize| -> Option<u16> {
+        img.get(o..o + 2).map(|s| u16::from_le_bytes([s[0], s[1]]))
+    };
+    let u32_at = |o: usize| -> Option<u32> {
+        img.get(o..o + 4)
+            .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    };
+    if img.get(0..2) != Some(b"MZ") {
+        return Vec::new();
+    }
+    let Some(pe) = u32_at(0x3c).map(|v| v as usize) else {
+        return Vec::new();
+    };
+    if img.get(pe..pe + 4) != Some(b"PE\0\0") {
+        return Vec::new();
+    }
+    let opt = pe + 24;
+    if u16_at(opt) != Some(0x20b) {
+        return Vec::new();
+    }
+    let Some(dirs) = u32_at(opt + 108) else {
+        return Vec::new();
+    };
+    if dirs < 1 {
+        return Vec::new();
+    }
+    let (Some(exp_rva), Some(exp_sz)) = (u32_at(opt + 112), u32_at(opt + 116)) else {
+        return Vec::new();
+    };
+    if exp_rva == 0 || exp_sz < 40 {
+        return Vec::new();
+    }
+    let ed = exp_rva as usize;
+    if ed.saturating_add(40) > img.len() {
+        return Vec::new();
+    }
+    let (Some(n_funcs), Some(n_names), Some(funcs_rva), Some(names_rva), Some(ords_rva)) = (
+        u32_at(ed + 20),
+        u32_at(ed + 24),
+        u32_at(ed + 28),
+        u32_at(ed + 32),
+        u32_at(ed + 36),
+    ) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(n_names.min(16_384) as usize);
+    let exp_end = exp_rva.saturating_add(exp_sz);
+    for i in 0..n_names as usize {
+        let Some(name_rva) = u32_at(names_rva as usize + i * 4).map(|v| v as usize) else {
+            break;
+        };
+        let Some(ord) = u16_at(ords_rva as usize + i * 2) else {
+            break;
+        };
+        if u32::from(ord) >= n_funcs {
+            continue;
+        }
+        let Some(func_rva) = u32_at(funcs_rva as usize + usize::from(ord) * 4) else {
+            continue;
+        };
+        if func_rva == 0 || (exp_rva..exp_end).contains(&func_rva) || name_rva >= img.len() {
+            continue;
+        }
+        let slice = &img[name_rva..img.len().min(name_rva + 256)];
+        let len = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+        if let Ok(name) = std::str::from_utf8(&slice[..len])
+            && !name.is_empty()
+        {
+            out.push((func_rva, name.to_owned()));
+        }
+    }
+    out.sort_unstable();
+    out.dedup_by_key(|e| e.0);
+    out
+}
+
+/// Reads sorted `(rva, demangled_name)` COFF function symbols from the current executable.
+fn coff_symbols_of_exe() -> Vec<(u32, String)> {
+    let Ok(path) = std::env::current_exe() else {
+        return Vec::new();
+    };
+    let Ok(data) = std::fs::read(path) else {
+        return Vec::new();
+    };
+    let u16_at = |o: usize| -> Option<u16> {
+        data.get(o..o + 2).map(|s| u16::from_le_bytes([s[0], s[1]]))
+    };
+    let u32_at = |o: usize| -> Option<u32> {
+        data.get(o..o + 4)
+            .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    };
+    let i16_at = |o: usize| -> Option<i16> {
+        data.get(o..o + 2).map(|s| i16::from_le_bytes([s[0], s[1]]))
+    };
+    if data.get(0..2) != Some(b"MZ") {
+        return Vec::new();
+    }
+    let Some(pe) = u32_at(0x3c).map(|v| v as usize) else {
+        return Vec::new();
+    };
+    if data.get(pe..pe + 4) != Some(b"PE\0\0") {
+        return Vec::new();
+    }
+    let (Some(nsec), Some(sym_ptr), Some(nsyms), Some(opt_sz)) = (
+        u16_at(pe + 6).map(usize::from),
+        u32_at(pe + 12).map(|v| v as usize),
+        u32_at(pe + 16).map(|v| v as usize),
+        u16_at(pe + 20).map(usize::from),
+    ) else {
+        return Vec::new();
+    };
+    if sym_ptr == 0 || nsyms == 0 {
+        return Vec::new();
+    }
+    let sec_off = pe + 24 + opt_sz;
+    let mut sec_vas = Vec::with_capacity(nsec);
+    for s in 0..nsec {
+        let Some(va) = u32_at(sec_off + s * 40 + 12) else {
+            return Vec::new();
+        };
+        sec_vas.push(va);
+    }
+    let str_off = sym_ptr.saturating_add(nsyms.saturating_mul(18));
+    if str_off > data.len() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < nsyms {
+        let rec = sym_ptr + i * 18;
+        let Some(entry) = data.get(rec..rec + 18) else {
+            break;
+        };
+        let naux = usize::from(entry[17]);
+        i += 1 + naux;
+        let (Some(val), Some(sec), Some(sym_type)) =
+            (u32_at(rec + 8), i16_at(rec + 12), u16_at(rec + 14))
+        else {
+            continue;
+        };
+        if sec <= 0 || usize::from(sec as u16) > sec_vas.len() || sym_type != 0x20 {
+            continue;
+        }
+        let raw_name = if u32_at(rec) == Some(0) {
+            let Some(so) = u32_at(rec + 4).map(|v| str_off.saturating_add(v as usize)) else {
+                continue;
+            };
+            if so >= data.len() {
+                continue;
+            }
+            let slice = &data[so..data.len().min(so + 2048)];
+            let len = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+            std::str::from_utf8(&slice[..len]).unwrap_or("")
+        } else {
+            let end = entry[..8].iter().position(|&c| c == 0).unwrap_or(8);
+            std::str::from_utf8(&entry[..end]).unwrap_or("")
+        };
+        if !raw_name.is_empty() {
+            let rva = sec_vas[usize::from(sec as u16) - 1].saturating_add(val);
+            out.push((rva, demangle_rust_symbol(raw_name)));
+        }
+    }
+    out.sort_unstable();
+    out.dedup_by_key(|e| e.0);
+    out
 }
 
 /// A function as the report names it.
@@ -1611,6 +1906,12 @@ struct Symbol {
 
 impl DbgHelp {
     fn open() -> Option<DbgHelp> {
+        if cfg!(target_env = "gnu") {
+            // Wine's dbghelp.dll segfaults in dwarf2_parse_inlined_subroutine on
+            // Rust 1.100 DWARF sections in x86_64-pc-windows-gnu PE binaries;
+            // COFF symbols and in-memory PE export tables are used instead.
+            return None;
+        }
         // SAFETY: loads the system's own dbghelp.dll and looks its
         // functions up by name; each is called with the signature the
         // system documents for it. The library's "process" is a second
@@ -1922,6 +2223,8 @@ struct Symbols {
     inline: bool,
     /// Loaded modules by base, as of the report being written.
     modules: Vec<Module>,
+    /// COFF function `(rva, name)` table of our executable (`dbghelp` absent).
+    coff: Vec<(u32, String)>,
     /// Whether our executable's names come from its PDB, and which.
     pdb: (bool, String),
     funcs: Vec<Func>,
@@ -1938,6 +2241,7 @@ impl Symbols {
             dbghelp: DbgHelp::open(),
             inline,
             modules: Vec::new(),
+            coff: Vec::new(),
             pdb: (false, String::new()),
             funcs: Vec::new(),
             by_name: HashMap::new(),
@@ -1982,11 +2286,18 @@ impl Symbols {
                 let file = path.rsplit(['\\', '/']).next().unwrap_or(&path).to_owned();
                 let kind = kind_of(&file.to_ascii_lowercase(), handle == exe);
                 let base = handle as u64;
+                let exports = if self.dbghelp.is_none() && !matches!(kind, Kind::Ours | Kind::Title)
+                {
+                    pe_exports_of_module(base, info.SizeOfImage)
+                } else {
+                    Vec::new()
+                };
                 modules.push(Module {
                     base,
                     end: base + u64::from(info.SizeOfImage),
                     label: file,
                     kind,
+                    exports,
                 });
             }
             modules.sort_by_key(|m| m.base);
@@ -2012,6 +2323,11 @@ impl Symbols {
                 // The executable's symbols are read when first asked for.
                 dbghelp.symbol(function_start as *const () as u64);
                 self.pdb = dbghelp.has_pdb(exe as u64);
+            } else if self.dbghelp.is_none() && self.coff.is_empty() {
+                self.coff = coff_symbols_of_exe();
+                if !self.coff.is_empty() {
+                    self.pdb = (true, "COFF".to_owned());
+                }
             }
         }
     }
@@ -2086,7 +2402,7 @@ impl Symbols {
         };
         let mut line = None;
         let names = match (&self.dbghelp, kind) {
-            (_, Kind::Title) | (None, _) => vec![plain()],
+            (_, Kind::Title) => vec![plain()],
             (Some(dbghelp), Kind::Ours) if self.pdb.0 => {
                 let (names, context) = dbghelp.functions(address, self.inline);
                 line = dbghelp.line(address, context);
@@ -2094,6 +2410,25 @@ impl Symbols {
                     vec![plain()]
                 } else {
                     names
+                }
+            }
+            (Some(_), Kind::Ours) => vec![plain()],
+            (None, Kind::Ours) => {
+                let rva = (address - base) as u32;
+                let idx = self.coff.partition_point(|&(sym_rva, _)| sym_rva <= rva);
+                let found = idx.checked_sub(1).and_then(|k| {
+                    let (sym_rva, ref name) = self.coff[k];
+                    let ok = match start {
+                        Some(s) => {
+                            u64::from(sym_rva) >= (s - base) && u64::from(sym_rva) <= u64::from(rva)
+                        }
+                        None => rva - sym_rva < 0x4000,
+                    };
+                    ok.then(|| name.clone())
+                });
+                match found {
+                    Some(name) => vec![name],
+                    None => vec![plain()],
                 }
             }
             (Some(dbghelp), _) => {
@@ -2108,6 +2443,27 @@ impl Symbols {
                         let module = label.rsplit_once('.').map_or(&*label, |(stem, _)| stem);
                         vec![format!("{module}!{name}")]
                     }
+                    None => vec![plain()],
+                }
+            }
+            (None, _) => {
+                let rva = (address - base) as u32;
+                let idx = module.exports.partition_point(|&(exp_rva, _)| exp_rva <= rva);
+                let found = idx.checked_sub(1).and_then(|k| {
+                    let (exp_rva, ref name) = module.exports[k];
+                    let ok = match start {
+                        Some(s) => {
+                            u64::from(exp_rva) >= (s - base) && u64::from(exp_rva) <= u64::from(rva)
+                        }
+                        None => rva - exp_rva < 0x100,
+                    };
+                    ok.then(|| {
+                        let stem = label.rsplit_once('.').map_or(&*label, |(s, _)| s);
+                        format!("{stem}!{name}")
+                    })
+                });
+                match found {
+                    Some(sym) => vec![sym],
                     None => vec![plain()],
                 }
             }

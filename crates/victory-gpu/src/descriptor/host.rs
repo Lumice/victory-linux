@@ -1067,6 +1067,22 @@ fn null_sampler(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     unsafe { host.device.CreateSampler(&desc, at) };
 }
 
+/// A sampler heap of our own, for lists that set a root signature whose
+/// sampler heap is indexed directly (`SAMPLER_HEAP_DIRECTLY_INDEXED`) while
+/// the title binds no sampler heap: D3D12 requires one to be bound first
+/// (the debug layer's id 1419), and breaking that rule removes the device on
+/// NVIDIA. Slot 0 holds a point sampler, so an indexed read of it returns
+/// something defined rather than whatever the memory held.
+pub(crate) fn fallback_samplers() -> Option<&'static HostHeap> {
+    static HEAP: std::sync::OnceLock<Option<HostHeap>> = std::sync::OnceLock::new();
+    HEAP.get_or_init(|| {
+        let heap = HostHeap::new(true, 1)?;
+        null_sampler(heap.cpu(0));
+        Some(heap)
+    })
+    .as_ref()
+}
+
 /// Searches `taken` (`0..dynamic`) from `next` for `n` consecutive free dynamic
 /// slots, including free runs straddling `next` (`(cursor..end).chain(0..(cursor + n - 1).min(end))`).
 /// Returns `Ok((first_offset, crossed_cursor))` on success or `Err(cause)`

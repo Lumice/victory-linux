@@ -162,6 +162,59 @@ fn card_limits() -> (u64, u64) {
     })
 }
 
+/// Parses `VICTORY_CARD_BUFFER_MOST_MB` (unset/invalid -> `u64::MAX`, any size).
+fn parse_card_buffer_most_mb(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(u64::MAX, |mb| mb.checked_shl(20).unwrap_or(u64::MAX))
+}
+
+/// `VICTORY_CARD_BUFFER_MOST_MB`: the largest title buffer whose copy goes
+/// to the card's memory (unset: any).
+fn card_buffer_most() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        parse_card_buffer_most_mb(std::env::var("VICTORY_CARD_BUFFER_MOST_MB").ok().as_deref())
+    })
+}
+
+/// Parses `VICTORY_CARD_BUFFERS_RO`: `1` (read-only only), `2` (UAV-writable
+/// only), `0` (default: all eligible buffers).
+fn parse_cards_which(raw: Option<&str>) -> u8 {
+    match raw.and_then(|v| v.trim().parse::<u8>().ok()) {
+        Some(v @ (1 | 2)) => v,
+        _ => 0,
+    }
+}
+
+/// `VICTORY_CARD_BUFFERS_RO`: 1 or 2, see where a title buffer's copy is made.
+fn cards_which() -> u8 {
+    static WHICH: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *WHICH.get_or_init(|| {
+        parse_cards_which(std::env::var("VICTORY_CARD_BUFFERS_RO").ok().as_deref())
+    })
+}
+
+/// Whether a buffer of aligned `size` bytes is eligible for card placement
+/// given `min_bytes` (`card_limits().0`), `most_bytes` (`card_buffer_most()`),
+/// `which` (`cards_which()`), and `unordered` (`ALLOW_UNORDERED_ACCESS`).
+fn card_buffer_eligible(
+    cards_on: bool,
+    size: u64,
+    min_bytes: u64,
+    most_bytes: u64,
+    which: u8,
+    unordered: bool,
+) -> bool {
+    cards_on
+        && size >= min_bytes
+        && size <= most_bytes
+        && match which {
+            1 => !unordered,
+            2 => unordered,
+            _ => true,
+        }
+}
+
 /// Bytes alive of copies' card sides, and of their "before" twins.
 static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
@@ -252,7 +305,7 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
         return None;
     }
     let (least, most) = card_limits();
-    if size < least || size >= 1 << 30 {
+    if size < least || size > card_buffer_most() || size >= 1 << 30 {
         return None;
     }
     let host = host()?;
@@ -466,11 +519,56 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
             })
             .unwrap_or_default();
         if !ranges.is_empty() {
-            out.push((shadow, joined(ranges)));
+            let ranges = joined(ranges);
+            #[cfg(feature = "diagnostics")]
+            {
+                let bytes: usize = ranges.iter().map(|&(a, b)| b - a).sum();
+                let mut by = SENT_BY.lock().unwrap_or_else(|e| e.into_inner());
+                let entry = by.entry((shadow.start, shadow.len)).or_insert((0, 0));
+                entry.0 += bytes as u64;
+                entry.1 += 1;
+            }
+            out.push((shadow, ranges));
         }
         true
     });
     out
+}
+
+/// (diagnostics) Bytes sent up to each copy in the card's memory since the
+/// last line, and the submissions that sent some.
+#[cfg(feature = "diagnostics")]
+static SENT_BY: Mutex<BTreeMap<(u64, u64), (u64, u64)>> = Mutex::new(BTreeMap::new());
+
+/// (diagnostics) For the frame line: the copies in the card's memory that
+/// the title's CPU writes most, as "start+len MB/frame in N sends/frame".
+#[cfg(feature = "diagnostics")]
+pub(crate) fn card_sent_line(frames: f64) {
+    let by = std::mem::take(&mut *SENT_BY.lock().unwrap_or_else(|e| e.into_inner()));
+    if by.is_empty() {
+        return;
+    }
+    let mut all: Vec<_> = by.into_iter().collect();
+    all.sort_by_key(|&(_, (bytes, _))| std::cmp::Reverse(bytes));
+    let total: u64 = all.iter().map(|&(_, (b, _))| b).sum();
+    let top: Vec<String> = all
+        .iter()
+        .take(12)
+        .map(|&((start, len), (bytes, sends))| {
+            format!(
+                "{start:#x}+{:.1}MB {:.2} MB in {:.1}",
+                len as f64 / 1e6,
+                bytes as f64 / 1e6 / frames,
+                sends as f64 / frames
+            )
+        })
+        .collect();
+    tracing::info!(
+        "copies in the card's memory by what the CPU sends up per frame: {} copies, {:.1} MB in all; the most: {}",
+        all.len(),
+        total as f64 / 1e6 / frames,
+        top.join(", ")
+    );
 }
 
 /// Ranges in order, those that overlap or touch as one.
@@ -703,6 +801,38 @@ mod card_tests {
     fn ranges_join_where_they_touch() {
         assert_eq!(joined(vec![(8, 12), (0, 4), (4, 6), (10, 20), (30, 31)]), [(0, 6), (8, 20), (30, 31)]);
         assert!(joined(Vec::new()).is_empty());
+    }
+
+    /// `VICTORY_CARD_BUFFER_MOST_MB` and `VICTORY_CARD_BUFFERS_RO` gate which
+    /// big buffers qualify for card placement without altering defaults when unset.
+    #[test]
+    fn card_buffer_most_and_ro_modes_filter_eligible_buffers() {
+        use super::{card_buffer_eligible, parse_card_buffer_most_mb, parse_cards_which};
+
+        assert_eq!(parse_card_buffer_most_mb(None), u64::MAX);
+        assert_eq!(parse_card_buffer_most_mb(Some(" 128 ")), 128 << 20);
+        assert_eq!(parse_card_buffer_most_mb(Some("bad")), u64::MAX);
+        assert_eq!(parse_cards_which(None), 0);
+        assert_eq!(parse_cards_which(Some("1")), 1);
+        assert_eq!(parse_cards_which(Some(" 2 ")), 2);
+        assert_eq!(parse_cards_which(Some("9")), 0);
+
+        let min = 1 << 20;
+        let small_ro = 64 << 20;
+        let big_heap = 182 << 20;
+        // Defaults (unset): both allowed.
+        assert!(card_buffer_eligible(true, big_heap, min, u64::MAX, 0, false));
+        assert!(card_buffer_eligible(true, big_heap, min, u64::MAX, 0, true));
+        // Cap at 128 MiB: 182 MiB stays off card, 64 MiB stays eligible.
+        assert!(!card_buffer_eligible(true, big_heap, min, 128 << 20, 0, true));
+        assert!(card_buffer_eligible(true, small_ro, min, 128 << 20, 0, false));
+        // RO=1 (read-only only) vs RO=2 (UAV-writable only).
+        assert!(card_buffer_eligible(true, small_ro, min, 128 << 20, 1, false));
+        assert!(!card_buffer_eligible(true, small_ro, min, 128 << 20, 1, true));
+        assert!(!card_buffer_eligible(true, small_ro, min, 128 << 20, 2, false));
+        assert!(card_buffer_eligible(true, small_ro, min, 128 << 20, 2, true));
+        // Card placement off always rejects.
+        assert!(!card_buffer_eligible(false, small_ro, min, u64::MAX, 2, true));
     }
 }
 
@@ -3708,6 +3838,7 @@ impl Shadow {
 struct Entry {
     end: u64,
     shadow: Option<Arc<Shadow>>,
+    unordered: bool,
 }
 
 /// Title buffers by (start address, resource), with their copy once made.
@@ -3718,12 +3849,20 @@ fn buffers() -> std::sync::MutexGuard<'static, BTreeMap<(u64, usize), Entry>> {
 }
 
 /// A title buffer exists at `start` (`len` bytes).
+#[cfg(test)]
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
+    register_buffer(resource, start, len, false);
+}
+
+/// A title buffer exists at `start` (`len` bytes), recording whether its
+/// resource description allows unordered access.
+pub(crate) fn register_buffer(resource: usize, start: u64, len: u64, unordered: bool) {
     buffers().insert(
         (start, resource),
         Entry {
             end: start + len,
             shadow: None,
+            unordered,
         },
     );
 }
@@ -3842,7 +3981,14 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // (`crate::inplace::place_for`): the buffer is the title's own
         // memory. Not the big ones `cards` puts in the card's memory: those
         // are read too often to stay in the PC's.
-        let big = cards() && size >= card_limits().0;
+        let big = card_buffer_eligible(
+            cards(),
+            size,
+            card_limits().0,
+            card_buffer_most(),
+            cards_which(),
+            entry.unordered,
+        );
         if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
@@ -3851,7 +3997,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
         // A big one, with `cards`: shaders get a buffer in the card's own
         // memory, and the one just made is the CPU's side.
-        let (buffer, card) = match card_for(size) {
+        let (buffer, card) = match big.then(|| card_for(size)).flatten() {
             Some(on_card) => {
                 crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
                 tracing::info!(

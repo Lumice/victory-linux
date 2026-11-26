@@ -385,7 +385,9 @@ pub(crate) struct State {
     host_pipeline: usize,
     /// Graphics, compute.
     host_roots: [usize; 2],
-    host_heaps: [usize; 2],
+    /// `None` once the heaps the host list has are not known: `wanted`'s
+    /// `Some` pairs never equal it, so the next bind rebinds.
+    host_heaps: Option<[usize; 2]>,
     /// Tables made afresh in this list: (table, slot count, contents) → first
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64), u32>,
@@ -403,15 +405,40 @@ pub(crate) struct State {
     tables_gone: bool,
 }
 
+/// The key of our own view heap (`crate::memory::heap`) among the title's.
+const MEMORY_HEAP: usize = crate::memory::OURS;
+
+/// The sampler heap we bind when the title binds none (a value no title heap
+/// address takes).
+const SAMPLERS_OURS: usize = usize::MAX;
+
+/// Gives dynamic slots back to the title heap or our fallback view heap.
+fn release_list_dynamic(heap: usize, first: u32, n: u32) {
+    match (heap, (heap == MEMORY_HEAP).then(crate::memory::heap).flatten()) {
+        (MEMORY_HEAP, Some(ours)) => ours.release(first, n),
+        (MEMORY_HEAP, None) => {}
+        _ => crate::descriptor::release_dynamic(heap, first, n),
+    }
+}
+
 impl Drop for State {
     fn drop(&mut self) {
         for &(heap, first, n) in &self.dynamic {
-            crate::descriptor::release_dynamic(heap, first, n);
+            release_list_dynamic(heap, first, n);
         }
     }
 }
 
 impl State {
+    /// Records that what is on the host list cannot be assumed any more (the
+    /// list was cut or recorded to directly): the heaps, root signatures and
+    /// pipeline are set again before the next draw or dispatch.
+    pub(crate) fn host_state_lost(&mut self) {
+        // A `None` pair differs from every `wanted`, including
+        // `[MEMORY_HEAP, SAMPLERS_OURS]` (#2881 / PR #3039).
+        (self.host_pipeline, self.host_roots, self.host_heaps) = (0, [0; 2], None);
+    }
+
     /// The list's submission has run (submissions are waited for): the
     /// dynamic slots its tables were made in are given back, not kept
     /// until the title resets the list. A frame of the opening cutscene
@@ -428,7 +455,7 @@ impl State {
             ONCE.call_once(|| tracing::warn!("a list ran again after its descriptor tables were given back"));
         }
         for (heap, first, n) in self.dynamic.drain(..) {
-            crate::descriptor::release_dynamic(heap, first, n);
+            release_list_dynamic(heap, first, n);
         }
         self.fresh_tables.clear();
         self.root_srv_slots.clear();
@@ -881,9 +908,7 @@ impl State {
     /// descriptors as they are now, not as they were when the title set
     /// the targets (a descriptor rewritten in between names another view).
     pub(crate) fn replay(&mut self, list: &HostList) {
-        self.host_pipeline = 0;
-        self.host_roots = [0; 2];
-        self.host_heaps = [0; 2];
+        self.host_state_lost();
         if self.topology_set {
             self.set_topology(list, self.topology);
         }
@@ -992,7 +1017,7 @@ impl State {
     /// with the pages of the root views the list has set made ready.
     fn memory_ready(&self, list: &HostList, compute: bool, writes: bool) -> Option<crate::memory::Ready> {
         let heap = match self.heaps[0] {
-            0 => None,
+            0 => crate::memory::heap(),
             h => crate::descriptor::heap(h as This).host(),
         }?;
         let (mut addresses, mut constants) = (Vec::new(), Vec::new());
@@ -1110,6 +1135,62 @@ impl State {
         true
     }
 
+    /// The heaps a list must have bound before a root signature that indexes
+    /// them directly is set: the title's of each kind, and ours for a kind
+    /// it binds none of — D3D12 requires a heap of both kinds to be bound
+    /// before such a signature (debug layer id 1419), and breaking that
+    /// rule removes the device on NVIDIA.
+    fn wanted(title: [usize; 2], memory_heap: bool) -> [usize; 2] {
+        let sampler = if title[1] != 0 {
+            title[1]
+        } else {
+            SAMPLERS_OURS
+        };
+        let views = if memory_heap { MEMORY_HEAP } else { title[0] };
+        [views, sampler]
+    }
+
+    /// Gives the host list the title's heaps (or our fallbacks) when they differ.
+    fn bind_heaps(&mut self, list: &HostList, memory_heap: bool) {
+        let want = Self::wanted(self.heaps, memory_heap);
+        if self.host_heaps != Some(want) {
+            let mut heaps: Vec<Option<ID3D12DescriptorHeap>> = self
+                .heaps
+                .iter()
+                .filter(|&&h| h != 0 && h != SAMPLERS_OURS)
+                .filter_map(|&h| crate::descriptor::heap(h as This).host())
+                .map(|h| Some(h.heap.clone()))
+                .collect();
+            if want[0] == MEMORY_HEAP {
+                match crate::memory::heap() {
+                    Some(h) => {
+                        tracing::debug!("the title binds no view heap: binding ours");
+                        heaps.insert(0, Some(h.heap.clone()));
+                    }
+                    None => {
+                        once!("no view heap of ours to bind");
+                    }
+                }
+            }
+            if want[1] == SAMPLERS_OURS {
+                match crate::descriptor::fallback_samplers() {
+                    Some(h) => {
+                        tracing::debug!("the title binds no sampler heap: binding ours");
+                        heaps.push(Some(h.heap.clone()));
+                    }
+                    None => {
+                        once!("no sampler heap of ours to bind");
+                    }
+                }
+            }
+            heaps.iter().flatten().for_each(|h| list.keep(h));
+            // SAFETY: an open list and shader-visible heaps.
+            unsafe { list.list.SetDescriptorHeaps(&heaps) };
+            self.host_heaps = Some(want);
+            self.host_roots = [0; 2];
+        }
+    }
+
     /// A descriptor a shader reads through a table: its host slot made if
     /// it changed, constant data copied, textures made readable.
     /// What draws and dispatches share: heaps, our root signature, the
@@ -1126,20 +1207,7 @@ impl State {
         }
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them.
-        if self.host_heaps != self.heaps {
-            let heaps: Vec<Option<ID3D12DescriptorHeap>> = self
-                .heaps
-                .iter()
-                .filter(|&&h| h != 0)
-                .filter_map(|&h| crate::descriptor::heap(h as This).host())
-                .map(|h| Some(h.heap.clone()))
-                .collect();
-            heaps.iter().flatten().for_each(|h| list.keep(h));
-            // SAFETY: an open list and shader-visible heaps.
-            unsafe { l.SetDescriptorHeaps(&heaps) };
-            self.host_heaps = self.heaps;
-            self.host_roots = [0; 2];
-        }
+        self.bind_heaps(list, self.heaps[0] == 0);
         // The depth target a draw only tests, for the views of it that the
         // draw's shaders read (`readable`).
         let tested = if !compute && self.depth_state == DEPTH_READ {
@@ -1399,15 +1467,18 @@ impl State {
             }
             return true;
         }
-        let heap = match self.heaps[0] {
-            0 => None,
-            h => Some(crate::descriptor::heap(h as This)),
+        let (heap_key, host) = match self.heaps[0] {
+            0 => (MEMORY_HEAP, crate::memory::heap()),
+            h => {
+                let heap = crate::descriptor::heap(h as This);
+                (std::ptr::from_ref(heap) as usize, heap.host())
+            }
         };
-        let Some((heap, host)) = heap.and_then(|h| Some((h, h.host()?))) else {
+        let Some(host) = host else {
             once!("a root UAV without a bound view heap: the draw is dropped");
             return false;
         };
-        let key = (std::ptr::from_ref(heap) as usize, address.unwrap_or(0));
+        let key = (heap_key, address.unwrap_or(0));
         let (index, shadow) = match self.root_uav_slots.get(&key) {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
@@ -1465,20 +1536,20 @@ impl State {
         compute: bool,
         biased: bool,
     ) -> bool {
-        let heap = match self.heaps[0] {
-            0 => None,
-            h => Some(crate::descriptor::heap(h as This)),
+        let (heap_key, host) = match self.heaps[0] {
+            0 => (MEMORY_HEAP, crate::memory::heap()),
+            h => {
+                let heap = crate::descriptor::heap(h as This);
+                (std::ptr::from_ref(heap) as usize, heap.host())
+            }
         };
-        let Some((heap, host)) = heap.and_then(|h| Some((h, h.host()?))) else {
+        let Some(host) = host else {
             once!("a root SRV without a bound view heap: the draw is dropped");
             return false;
         };
         // A view that begins early is another view than one that does not
         // (title addresses stay below bit 63).
-        let key = (
-            std::ptr::from_ref(heap) as usize,
-            address.unwrap_or(0) | u64::from(biased) << 63,
-        );
+        let key = (heap_key, address.unwrap_or(0) | u64::from(biased) << 63);
         let (index, shadow) = match self.root_srv_slots.get(&key) {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
@@ -3911,6 +3982,42 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A root signature that indexes the heaps directly needs one of each
+    /// kind bound before it is set: our sampler heap stands in for a title
+    /// that binds none, which a compute list that only reads views does.
+    #[test]
+    fn a_list_without_a_sampler_heap_gets_ours() {
+        // The title binds both: nothing of ours.
+        assert_eq!(State::wanted([0x10, 0x20], false), [0x10, 0x20]);
+        // Views only: our sampler heap after them.
+        assert_eq!(State::wanted([0x10, 0], false), [0x10, SAMPLERS_OURS]);
+        // Neither, with our view heap needed: ours of both kinds.
+        assert_eq!(State::wanted([0, 0], true), [MEMORY_HEAP, SAMPLERS_OURS]);
+        // A title sampler heap stays whatever the views are.
+        assert_eq!(State::wanted([0, 0x20], true), [MEMORY_HEAP, 0x20]);
+    }
+
+    /// `Default` and `host_state_lost` leave `host_heaps == None`, which matches
+    /// no pair `wanted` can make — including `[MEMORY_HEAP, SAMPLERS_OURS]`
+    /// (#2881 / PR #3039).
+    #[test]
+    fn a_lost_host_state_matches_no_wanted_heaps() {
+        let mut state = State::default();
+        assert_eq!(state.host_heaps, None);
+        state.host_state_lost();
+        assert_eq!(state.host_heaps, None);
+        for views in [0, 0x10] {
+            for samplers in [0, 0x20] {
+                for memory_heap in [false, true] {
+                    assert_ne!(
+                        state.host_heaps,
+                        Some(State::wanted([views, samplers], memory_heap))
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn a_lone_record_opens_a_window_at_the_remembered_step() {
