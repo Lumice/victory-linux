@@ -104,3 +104,15 @@ pub fn current_frame_and_summary() -> (u64, String) {
 pub fn current_frame_and_summary() -> (u64, String) {
     (0, String::new())
 }
+
+/// Lock-free progress tuple `(frame, submitted, finished)` for `stallwatch`.
+#[cfg(windows)]
+pub fn stall_progress() -> (u64, u64, u64) {
+    let (submitted, finished) = host::progress();
+    (frame::current(), submitted, finished)
+}
+
+#[cfg(not(windows))]
+pub fn stall_progress() -> (u64, u64, u64) {
+    (0, 0, 0)
+}

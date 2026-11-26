@@ -1161,6 +1161,9 @@ struct Hosted {
     gone: std::sync::atomic::AtomicBool,
     /// A texture of [`PLACED_TEXTURES`].
     placed: std::sync::atomic::AtomicBool,
+    /// True while a worker thread (`heap_worker`) created the host copy and
+    /// its upload list has not yet been ordered onto the submission queue.
+    ahead_pending: std::sync::atomic::AtomicBool,
 }
 
 /// Counts for the memory line: host copies of textures the title fills
@@ -1186,10 +1189,34 @@ fn textures() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize
 #[cfg(windows)]
 pub(crate) struct Held(This);
 
+// SAFETY: `Held` owns a strong COM reference acquired atomically via `add_ref_alive`
+// and released via `object::release_boxed::<Resource>`.
+#[cfg(windows)]
+unsafe impl Send for Held {}
+
+#[cfg(windows)]
+impl Held {
+    pub(crate) fn ptr(&self) -> This {
+        self.0
+    }
+}
+
 #[cfg(windows)]
 impl Drop for Held {
     fn drop(&mut self) {
         crate::object::release_boxed::<Resource>(self.0);
+    }
+}
+
+/// Clears the worker-publication hold on `this` once its upload list is ordered
+/// into a submission.
+#[cfg(windows)]
+pub(crate) fn clear_ahead_pending(this: This) {
+    if !this.is_null() {
+        resource(this)
+            .host
+            .ahead_pending
+            .store(false, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -1305,9 +1332,14 @@ pub(crate) fn host_waits(this: This) -> bool {
         return false;
     }
     let r = resource(this);
-    r.desc.dimension != BUFFER
-        && !r.host.refused.load(std::sync::atomic::Ordering::Relaxed)
-        && r.host.made.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+    if r.desc.dimension == BUFFER
+        || r.host.refused.load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return false;
+    }
+    r.host.made.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+        || (!crate::heap_worker::in_worker()
+            && r.host.ahead_pending.load(std::sync::atomic::Ordering::Acquire))
 }
 
 /// The host side of title texture `this`: made now if it is not there and
@@ -1320,6 +1352,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         return None;
     }
     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    let mut created_for_worker = None;
     if made.is_none() {
         if !make || r.host.refused.load(Relaxed) {
             return None;
@@ -1393,6 +1426,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             None => HostTexture::new(texture, state),
         };
         host.filled = fills(&r.desc);
+        let worker_made = crate::heap_worker::in_worker() && host.filled;
         if host.filled {
             KINDS[0].fetch_add(1, Relaxed);
             KINDS[1].fetch_add(host.bytes, Relaxed);
@@ -1402,13 +1436,25 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             KINDS[5].fetch_add(host.bytes, Relaxed);
         }
         KINDS[6].fetch_add(1, Relaxed);
+        if worker_made {
+            r.host.ahead_pending.store(true, std::sync::atomic::Ordering::Release);
+        }
         *made = Some((std::sync::Arc::new(host), twin));
-        // Slots the title wrote with views of it while it had no host copy
-        // are made before the next submission runs.
-        crate::descriptor::texture_made(this as usize);
+        created_for_worker = Some(worker_made);
     }
     r.host.used.store(crate::host::moment(), Relaxed);
-    made.clone()
+    let out = made.clone();
+    drop(made);
+    if let Some(worker_made) = created_for_worker {
+        if worker_made {
+            crate::heap_worker::note_made_texture(this);
+        } else {
+            // Slots the title wrote with views of it while it had no host copy
+            // are made before the next submission runs.
+            crate::descriptor::texture_made(this as usize);
+        }
+    }
+    out
 }
 
 /// The host copy of title texture `this` if it is made, without making it
@@ -1798,7 +1844,8 @@ pub(crate) fn let_go_idle() {
         }
         let gone = {
             let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-            let idle = made.as_ref().is_some_and(|(host, _)| {
+            let idle = !r.host.ahead_pending.load(std::sync::atomic::Ordering::Acquire)
+                && made.as_ref().is_some_and(|(host, _)| {
                 crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
                     && std::sync::Arc::strong_count(host) == 1
                     && crate::host::references(&host.texture) == 1
@@ -2316,6 +2363,7 @@ fn hand_out_resource(
             refused: std::sync::atomic::AtomicBool::new(false),
             gone: std::sync::atomic::AtomicBool::new(false),
             placed: std::sync::atomic::AtomicBool::new(false),
+            ahead_pending: std::sync::atomic::AtomicBool::new(false),
         },
     });
     // The host copy waits for the texture's first use ([`Hosted`]).
@@ -2883,7 +2931,7 @@ pub(crate) fn test_uav_buffer(width: u64) -> This {
 }
 
 #[cfg(all(windows, test))]
-pub(crate) fn test_uav_texture(width: u64, height: u32, format: u32) -> This {
+fn test_texture(width: u64, height: u32, format: u32, flags: u32) -> This {
     let props = HeapProperties {
         kind: 1,
         cpu_pages: 0,
@@ -2902,7 +2950,7 @@ pub(crate) fn test_uav_texture(width: u64, height: u32, format: u32) -> This {
         sample_count: 1,
         sample_quality: 0,
         layout: 0,
-        flags: 4,
+        flags,
     };
     let mut out: This = std::ptr::null();
     let hr = create_committed(
@@ -2915,8 +2963,18 @@ pub(crate) fn test_uav_texture(width: u64, height: u32, format: u32) -> This {
         &RESOURCE_IIDS[0],
         &mut out,
     );
-    assert_eq!(hr, S_OK, "test_uav_texture failed: {hr:#x}");
+    assert_eq!(hr, S_OK, "test_texture(flags={flags}) failed: {hr:#x}");
     out
+}
+
+#[cfg(all(windows, test))]
+pub(crate) fn test_uav_texture(width: u64, height: u32, format: u32) -> This {
+    test_texture(width, height, format, 4)
+}
+
+#[cfg(all(windows, test))]
+pub(crate) fn test_filled_texture(width: u64, height: u32, format: u32) -> This {
+    test_texture(width, height, format, 0)
 }
 
 #[cfg(all(windows, test))]

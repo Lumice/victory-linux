@@ -82,6 +82,11 @@ static RETIRED: Mutex<Vec<(u64, Retired)>> = Mutex::new(Vec::new());
 static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Lock-free submission progress `(started, finished)` for `stallwatch`.
+pub(crate) fn progress() -> (u64, u64) {
+    (STARTED.load(Ordering::Relaxed), FINISHED.load(Ordering::Relaxed))
+}
+
 /// A retired object, dropped on whatever thread finishes the submission.
 struct Retired(#[allow(dead_code)] Box<dyn std::any::Any>);
 // SAFETY: what is retired is D3D12 objects (free-threaded) and the
@@ -3326,6 +3331,8 @@ struct Sent {
     back: Vec<Declared>,
     /// Its bottom-of-pipe writes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
+    /// Worker upload lists ordered ahead of this submission's runs.
+    ahead: Vec<HostList>,
 }
 
 /// A submission on the card that has not been waited for ([`late`]): its
@@ -6082,24 +6089,22 @@ impl Host {
             crate::list::recycle(lists, &order);
             return;
         }
-        // Textures uploaded ahead (`crate::heap_worker`): their lists run
-        // before the title's.
-        let ahead = crate::heap_worker::take_ready();
-        if !ahead.is_empty() {
-            let first = lists.len();
-            order.splice(0..0, first..first + ahead.len());
-            lists.extend(ahead.into_iter().map(crate::list::Detached::ours));
-        }
         late_threads();
         let sent = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
             self.submit(&runs, true)
         };
-        let Some((mut submitted, sent)) = sent else {
+        let Some((mut submitted, mut sent)) = sent else {
             // (Not reached: a submission sent ahead always comes back.)
             crate::list::recycle(lists, &order);
             return;
         };
+        if !sent.ahead.is_empty() {
+            let first = lists.len();
+            let count = sent.ahead.len();
+            order.splice(0..0, first..first + count);
+            lists.extend(sent.ahead.drain(..).map(crate::list::Detached::ours));
+        }
         let told = !sent.writes.is_empty();
         let most = {
             let mut line = line();
@@ -6141,7 +6146,7 @@ impl Host {
     /// it ran and was waited for after all.
     fn execute_own(&self, list: &HostList) -> u64 {
         late_threads();
-        let Some((submitted, sent)) = self.submit(&[list], true) else {
+        let Some((submitted, mut sent)) = self.submit(&[list], true) else {
             return 0;
         };
         let number = sent.number;
@@ -6149,13 +6154,16 @@ impl Host {
             let mut line = line();
             let Line { line: items, written, lists: flying, target, .. } = &mut *line;
             join_ranges(written, sent.back.iter().flat_map(|(_, ranges)| ranges.iter().copied()));
-            *flying += 1;
+            let ahead_len = sent.ahead.len();
+            let ahead_order: Vec<usize> = (0..ahead_len).collect();
+            let ahead_lists: Vec<_> = sent.ahead.drain(..).map(crate::list::Detached::ours).collect();
+            *flying += 1 + ahead_len;
             *target = *submitted;
             items.push(Late::Run(Flight {
                 number,
                 fence: *target,
-                lists: Vec::new(),
-                order: Vec::new(),
+                lists: ahead_lists,
+                order: ahead_order,
                 card: sent.card,
                 back: sent.back,
             }));
@@ -6337,10 +6345,14 @@ impl Host {
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         let was_working = working(true);
         submitting(1, runs.len());
+        let pending_ahead = crate::heap_worker::take_pending();
         // Flights in the air ([`late`]): a submission that is waited for
-        // settles them first, one sent ahead only if preparing it reads
-        // what they write.
+        // settles them first, as does publishing new worker uploads (so no
+        // prior in-flight shader sees a slot before its upload runs);
+        // otherwise settle only if preparing reads what flying shaders write.
         if !late {
+            self.settle(&mut submitted, WHY_SYNC);
+        } else if !pending_ahead.is_empty() && flying() {
             self.settle(&mut submitted, WHY_SYNC);
         } else if let Some(why) = late_blocked(runs) {
             if relay_exact() && why == WHY_READ {
@@ -6371,9 +6383,19 @@ impl Host {
             SWEPT.store(now_ms(), Ordering::Relaxed);
         }
         let behind = late && flying();
+        let (ahead_lists, _ahead_held) = crate::heap_worker::publish_pending(pending_ahead);
+        let all_runs: Vec<&HostList>;
+        let runs: &[&HostList] = if ahead_lists.is_empty() {
+            runs
+        } else {
+            all_runs = ahead_lists.iter().chain(runs.iter().copied()).collect();
+            &all_runs
+        };
         // The slots that waited for a texture's host copy, before the
-        // lists that may read them run.
+        // lists that may read them run (keeping `_ahead_held` alive across
+        // both publication and waiting-slot mirroring).
         crate::descriptor::make_waiting();
+        drop(_ahead_held);
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
@@ -6486,6 +6508,7 @@ impl Host {
                 card,
                 back,
                 writes,
+                ahead: ahead_lists,
             };
             working(was_working);
             return Some((submitted, sent));
@@ -6640,6 +6663,17 @@ impl Host {
         // their notes can go.
         if relay() {
             crate::shadow::relay_fetched(*QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
+        }
+        if !ahead_lists.is_empty() {
+            let n = ahead_lists.len();
+            let order: Vec<usize> = (0..n).collect();
+            crate::list::recycle(
+                ahead_lists
+                    .into_iter()
+                    .map(crate::list::Detached::ours)
+                    .collect(),
+                &order,
+            );
         }
         working(was_working);
         None
@@ -8869,12 +8903,13 @@ fn write_mapped_non_inproc(dst: *mut u8, src: *const u8, len: usize, wine_read: 
     }
     let write = |at: usize, n: usize| {
         let from = src.wrapping_add(at - dst as usize);
-        let mut done = 0;
+        let mut done = 0usize;
         if wine_read {
-            // SAFETY: the source is our mapped host copy; Wine checks the
-            // destination before it copies in-process.
+            // SAFETY: the source is our mapped host copy; `_reading` below prevents
+            // concurrent title unmap/remap while Wine copies into `at..at+n`.
             return unsafe {
                 ReadProcessMemory(GetCurrentProcess(), from.cast(), at as _, n, &mut done) != 0
+                    && done == n
             };
         }
         if direct {
@@ -8883,21 +8918,29 @@ fn write_mapped_non_inproc(dst: *mut u8, src: *const u8, len: usize, wine_read: 
             // `crate::watch::writing`).
             return unsafe {
                 NtWriteVirtualMemory(GetCurrentProcess(), at as _, from.cast(), n, &mut done) >= 0
+                    && done == n
             };
         }
         // SAFETY: the source is our mapped host copy; the kernel checks the
         // destination.
-        unsafe { WriteProcessMemory(GetCurrentProcess(), at as _, from.cast(), n, &mut done) != 0 }
-    };
-    if write(dst as usize, len) {
-        return;
-    }
-    for_pieces(dst as usize, len, 64 << 10, |at, n| {
-        if !write(at, n) {
-            for_pieces(at, n, 4 << 10, |at, n| {
-                write(at, n);
-            });
+        unsafe {
+            WriteProcessMemory(GetCurrentProcess(), at as _, from.cast(), n, &mut done) != 0
+                && done == n
         }
+    };
+    const CHUNK: usize = 8 << 20;
+    for_pieces(dst as usize, len, CHUNK, |chunk_at, chunk_len| {
+        let _reading = crate::watch::title_memory_reading();
+        if write(chunk_at, chunk_len) {
+            return;
+        }
+        for_pieces(chunk_at, chunk_len, 64 << 10, |at, n| {
+            if !write(at, n) {
+                for_pieces(at, n, 4 << 10, |at, n| {
+                    write(at, n);
+                });
+            }
+        });
     });
 }
 

@@ -30,12 +30,60 @@
 // than when the recording thread did it all; with a backlog it is earlier,
 // since the pass has the whole frame instead of a slice of it.
 
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 use crate::descriptor::Heap;
 use crate::host::HostList;
 use crate::object::This;
+
+thread_local! {
+    static IN_WORKER: Cell<bool> = const { Cell::new(false) };
+    static WORKER_MADE: RefCell<Vec<crate::resource::Held>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Whether this thread is currently executing a worker pass (`heap_worker`).
+pub(crate) fn in_worker() -> bool {
+    IN_WORKER.get()
+}
+
+/// Records a texture whose host copy was created by the worker during the
+/// current iteration so its publication wait stays active until its upload list
+/// is ordered onto the submission queue.
+pub(crate) fn note_made_texture(this: This) {
+    if let Some(held) = crate::resource::hold(this) {
+        WORKER_MADE.with(|m| m.borrow_mut().push(held));
+    } else {
+        crate::resource::clear_ahead_pending(this);
+        crate::descriptor::texture_made(this as usize);
+    }
+}
+
+/// Clears any thread-local `WORKER_MADE` textures if a worker iteration did not
+/// attach them to a `Batch` before returning or continuing.
+pub(crate) fn abandon_worker_made() {
+    let made = WORKER_MADE.with(|m| std::mem::take(&mut *m.borrow_mut()));
+    for held in made {
+        crate::resource::clear_ahead_pending(held.ptr());
+        crate::descriptor::texture_made(held.ptr() as usize);
+    }
+}
+
+struct WorkerScope(bool);
+
+impl Drop for WorkerScope {
+    fn drop(&mut self) {
+        abandon_worker_made();
+        IN_WORKER.set(self.0);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn with_worker_scope<T>(f: impl FnOnce() -> T) -> T {
+    let _scope = WorkerScope(IN_WORKER.replace(true));
+    f()
+}
 
 /// Whether the pass runs on its own thread now.
 pub(crate) fn on() -> bool {
@@ -62,6 +110,7 @@ pub(crate) struct Publish {
     index: u32,
     handle: u64,
     key: u64,
+    _held: Option<crate::resource::Held>,
 }
 
 /// Holds a reference to a title heap.
@@ -92,11 +141,22 @@ impl Drop for HeldHeap {
 struct Ready {
     list: HostList,
     publish: Vec<Publish>,
+    made_textures: Vec<crate::resource::Held>,
     _heap: HeldHeap,
 }
 // SAFETY: D3D12 objects are free-threaded; the list is closed and touched
 // by nobody until it is taken out.
 unsafe impl Send for Ready {}
+
+/// Closed worker upload lists and their pending slot publications, taken under
+/// the host submission lock and published only once prior GPU flights settle.
+pub(crate) struct PendingReady(Vec<Ready>);
+
+impl PendingReady {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
 
 static READY: Mutex<Vec<Ready>> = Mutex::new(Vec::new());
 
@@ -110,6 +170,7 @@ pub(crate) struct Batch {
     heap: This,
     list: Option<HostList>,
     publish: Vec<Publish>,
+    made_textures: Vec<crate::resource::Held>,
     bytes: u64,
     began: std::time::Instant,
 }
@@ -120,6 +181,7 @@ impl Batch {
             heap: std::ptr::from_ref(heap).cast(),
             list: None,
             publish: Vec::new(),
+            made_textures: Vec::new(),
             bytes: 0,
             began: std::time::Instant::now(),
         }
@@ -134,10 +196,30 @@ impl Batch {
         self.list.as_ref()
     }
 
+    /// Attaches textures created on this worker thread during the current
+    /// iteration to the open upload list so their descriptors stay waiting
+    /// until this batch is submitted.
+    pub(crate) fn take_worker_made(&mut self) {
+        WORKER_MADE.with(|m| self.made_textures.extend(m.borrow_mut().drain(..)));
+    }
+
     /// Slot `index` (its record at `handle`, then with `key`) shows its
-    /// texture when the open list is submitted. `bytes` were uploaded.
-    pub(crate) fn publish(&mut self, index: u32, handle: u64, key: u64) {
-        self.publish.push(Publish { heap: self.heap as usize, index, handle, key });
+    /// texture when the open list is submitted, keeping `held` alive until
+    /// publication completes.
+    pub(crate) fn publish(
+        &mut self,
+        index: u32,
+        handle: u64,
+        key: u64,
+        held: Option<crate::resource::Held>,
+    ) {
+        self.publish.push(Publish {
+            heap: self.heap as usize,
+            index,
+            handle,
+            key,
+            _held: held,
+        });
     }
 
     /// `bytes` more of texture memory in the open list, which is closed
@@ -154,7 +236,12 @@ impl Batch {
     fn flush(&mut self) {
         self.bytes = 0;
         let publish = std::mem::take(&mut self.publish);
+        let made_textures = std::mem::take(&mut self.made_textures);
         let Some(list) = self.list.take() else {
+            for held in made_textures {
+                crate::resource::clear_ahead_pending(held.ptr());
+                crate::descriptor::texture_made(held.ptr() as usize);
+            }
             return;
         };
         let started = std::time::Instant::now();
@@ -163,7 +250,12 @@ impl Batch {
         STATS[5].fetch_add(left, Relaxed);
         list.close();
         let heap = HeldHeap::new(crate::descriptor::heap(self.heap));
-        lock(&READY).push(Ready { list, publish, _heap: heap });
+        lock(&READY).push(Ready {
+            list,
+            publish,
+            made_textures,
+            _heap: heap,
+        });
     }
 }
 
@@ -173,29 +265,47 @@ impl Drop for Batch {
     }
 }
 
-/// The upload lists ready now, for the submission about to be made, which
-/// runs them ahead of its own lists; their host slots are given their views.
-/// Called by the thread that submits.
-pub(crate) fn take_ready() -> Vec<HostList> {
-    // (Asked without the lock by every submission of a run without it.)
+/// Takes any closed upload lists ready from the worker without publishing
+/// their slots yet (the caller publishes them under the submission lock after
+/// settling prior flights).
+pub(crate) fn take_pending() -> PendingReady {
+    #[cfg(not(test))]
     if JOB.get().is_none() {
-        return Vec::new();
+        return PendingReady(Vec::new());
     }
-    let ready = std::mem::take(&mut *lock(&READY));
-    STATS[2].fetch_add(ready.len() as u64, Relaxed);
-    ready
-        .into_iter()
-        .map(|r| {
-            for p in &r.publish {
-                let Some(host) = crate::descriptor::heap(p.heap as This).host() else {
-                    continue;
-                };
+    PendingReady(std::mem::take(&mut *lock(&READY)))
+}
+
+/// Releases `pending`'s texture-creation gates, publishes its host slots while
+/// keeping `_heap` and `_held` alive, and returns `(lists, held_guards)` where
+/// `held_guards` must stay alive through `descriptor::make_waiting()`.
+pub(crate) fn publish_pending(
+    pending: PendingReady,
+) -> (Vec<HostList>, Vec<crate::resource::Held>) {
+    if pending.0.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    STATS[2].fetch_add(pending.0.len() as u64, Relaxed);
+    let mut lists = Vec::with_capacity(pending.0.len());
+    let mut held_guards = Vec::new();
+    for r in pending.0 {
+        for h in r.made_textures {
+            crate::resource::clear_ahead_pending(h.ptr());
+            crate::descriptor::texture_made(h.ptr() as usize);
+            held_guards.push(h);
+        }
+        for p in r.publish {
+            if let Some(host) = crate::descriptor::heap(p.heap as This).host() {
                 let shown = host.publish(p.index, p.handle, p.key);
                 STATS[if shown { 3 } else { 4 }].fetch_add(1, Relaxed);
             }
-            r.list
-        })
-        .collect()
+            if let Some(h) = p._held {
+                held_guards.push(h);
+            }
+        }
+        lists.push(r.list);
+    }
+    (lists, held_guards)
 }
 
 /// The heap the next pass is over, and what wakes the worker.
@@ -272,6 +382,7 @@ fn worker() {
         };
         let started = std::time::Instant::now();
         {
+            let _scope = WorkerScope(IN_WORKER.replace(true));
             let _pass = lock(&PASS);
             let heap = heap.heap();
             if let Some(host) = heap.host() {
@@ -284,5 +395,71 @@ fn worker() {
         while make_way() {
             std::thread::yield_now();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+
+    #[test]
+    fn worker_texture_stays_waiting_until_submitted_and_survives_release() {
+        let Some(host) = crate::host::test_host() else {
+            return;
+        };
+        let vh = crate::descriptor::test_create_heap(0, 4, 0, 0);
+        let heap = crate::descriptor::heap(vh);
+        let h0 = heap.handle(0).expect("slot 0");
+        let h1 = heap.handle(1).expect("slot 1");
+        let host_heap = heap.host().expect("host heap");
+
+        let tex = crate::resource::test_filled_texture(4, 4, DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32);
+        crate::descriptor::create_srv(std::ptr::null(), tex, std::ptr::null(), h0);
+        crate::descriptor::create_srv(std::ptr::null(), tex, std::ptr::null(), h1);
+        host_heap.mirror(0, h0, false);
+        assert!(!host_heap.made(0), "slot 0 must wait while texture has no host copy");
+
+        with_worker_scope(|| {
+            let mut batch = Batch::new(heap);
+            let _list = batch.list().expect("worker upload list");
+            let _ = crate::resource::host_copy(tex);
+            batch.take_worker_made();
+            let (_, key1) = crate::descriptor::view_and_key(h1).expect("slot 1 view");
+            let held = crate::resource::hold(tex);
+            assert!(held.is_some());
+            batch.publish(1, h1, key1, held);
+        });
+
+        // P1-1a: non-worker thread still sees texture waiting and make_waiting() does not expose slot 0 yet.
+        assert!(crate::resource::host_waits(tex));
+        crate::descriptor::make_waiting();
+        assert!(!host_heap.made(0), "waiting slot 0 stayed unmade before upload submission");
+        assert!(!host_heap.made(1), "published slot 1 stayed unmade in READY before submit");
+
+        // P1-2: releasing title ref while Ready still holds Held keeps resource alive.
+        crate::resource::test_release_resource(tex);
+        assert!(crate::resource::hold(tex).is_some(), "Held kept released texture alive in Ready");
+
+        // Publish on submission: clears gate, makes slot 1, and lets make_waiting() make slot 0.
+        let pending = take_pending();
+        assert!(!pending.is_empty());
+        let (lists, guards) = publish_pending(pending);
+        assert_eq!(lists.len(), 1);
+        assert!(host_heap.made(1), "slot 1 published at submission");
+        assert!(!crate::resource::host_waits(tex));
+        crate::descriptor::make_waiting();
+        assert!(host_heap.made(0), "slot 0 made after publish_pending + make_waiting");
+
+        drop(guards);
+        assert!(crate::resource::hold(tex).is_none(), "last Held released after publication");
+        let refs: Vec<&HostList> = lists.iter().collect();
+        host.execute(&refs);
+        let order: Vec<usize> = (0..lists.len()).collect();
+        crate::list::recycle(
+            lists.into_iter().map(crate::list::Detached::ours).collect(),
+            &order,
+        );
+        crate::descriptor::test_release_heap(vh);
     }
 }

@@ -2293,7 +2293,7 @@ impl State {
             return None;
         }
         let (address, len) = crate::descriptor::view(table + u64::from(tables.records) * 4)
-            .and_then(|view| crate::descriptor::host::buffer_range(&view))
+            .and_then(|view| crate::descriptor::host::clamped_buffer_range(&view))
             .unwrap_or((0, 0));
         let held = u32::try_from(len / BAKE_RECORD).unwrap_or(u32::MAX);
         let (named, records) = bake_named(&words, held, |i| {
@@ -2585,6 +2585,14 @@ impl State {
             }
             None => (span, per_frame),
         };
+        struct WorkerMadeGuard(bool);
+        impl Drop for WorkerMadeGuard {
+            fn drop(&mut self) {
+                if self.0 {
+                    crate::heap_worker::abandon_worker_made();
+                }
+            }
+        }
         let began = std::time::Instant::now();
         for (index, write) in due {
             if only {
@@ -2599,8 +2607,9 @@ impl State {
             if ahead && crate::heap_worker::make_way() {
                 break;
             }
+            let mut worker_guard = WorkerMadeGuard(ahead);
             let record = heap.handle(index).and_then(crate::descriptor::view_and_key);
-            let _held = match &record {
+            let mut held = match &record {
                 Some((View::Shader(object, _), _)) if ahead => {
                     let held = crate::resource::hold(*object as This);
                     if held.is_none() {
@@ -2726,8 +2735,10 @@ impl State {
                             return;
                         };
                         readable(list, sampled.kind, view);
+                        batch.take_worker_made();
+                        worker_guard.0 = false;
                         if let (Some(handle), Some((_, key))) = (heap.handle(index), &record) {
-                            batch.publish(index, handle, *key);
+                            batch.publish(index, handle, *key, held.take());
                         }
                     }
                 }
@@ -2904,7 +2915,7 @@ impl State {
         float: bool,
         rects: &[RECT],
     ) {
-        let Some(view @ View::Unordered(..)) = crate::descriptor::view(cpu) else {
+        let Some(view @ (View::Unordered(..) | View::Placed(true, ..))) = crate::descriptor::view(cpu) else {
             once!("an unordered access clear of a slot without a view");
             return;
         };
@@ -2914,6 +2925,9 @@ impl State {
             return;
         };
         let Some(visible) = heap.host() else { return };
+        if !self.bind_heaps(list, false) {
+            return;
+        }
         let Some(slot) = visible.dynamic(1) else {
             return;
         };
@@ -2933,7 +2947,6 @@ impl State {
         let stores = STORES.replace(true);
         readable(list, ResourceType::Uav, &view);
         STORES.set(stores);
-        let _ = self.bind_heaps(list, false);
         list.keep(&resource);
         let gpu = visible.gpu_handle(slot);
         // SAFETY: an open list; both slots view the live resource.
@@ -5974,5 +5987,93 @@ void main() {
         assert!(named.contains(&1024) && !named.contains(&1040));
         put(&mut constants, 0x7c, 2);
         assert_eq!(bake_named(&constants, 0, record), ((100..105).collect(), (0, 0)));
+    }
+
+    #[test]
+    fn clear_unordered_skips_when_bind_heaps_fails_and_clears_placed_uav() {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS;
+
+        let Some(host) = crate::host::test_host() else {
+            return;
+        };
+        crate::host::verify_test_adapter(
+            host,
+            "clear_unordered_skips_when_bind_heaps_fails_and_clears_placed_uav",
+        );
+
+        let vh = crate::descriptor::test_create_heap(0, 8, 0, 0);
+        let heap = crate::descriptor::heap(vh);
+        let h_placed = heap.handle(0).expect("placed UAV handle");
+
+        let buf = crate::resource::test_uav_buffer(256);
+        let (buf_ptr, buf_len) = crate::resource::buffer_bytes(buf).expect("title buffer bytes");
+        assert_eq!(buf_len, 256);
+        // SAFETY: committed 256-byte test buffer exclusively ours in this test.
+        unsafe { std::ptr::write_bytes(buf_ptr, 0x22, 256) };
+
+        let mut res_words = [0u32; 14];
+        res_words[0] = 1; // D3D12_RESOURCE_DIMENSION_BUFFER
+        res_words[4] = 256;
+        let addr = buf_ptr as u64;
+        let mut desc_words = [0u32; 16];
+        let uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_UAV {
+                    FirstElement: 0,
+                    NumElements: 64,
+                    StructureByteStride: 0,
+                    CounterOffsetInBytes: 0,
+                    Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                },
+            },
+        };
+        const _: () = assert!(size_of::<D3D12_UNORDERED_ACCESS_VIEW_DESC>() == size_of::<[u32; 10]>());
+        // SAFETY: layout-identical 40-byte UAV description.
+        let words10: [u32; 10] = unsafe { std::ptr::from_ref(&uav_desc).cast::<[u32; 10]>().read_unaligned() };
+        desc_words[..10].copy_from_slice(&words10);
+        desc_words[10] = addr as u32;
+        desc_words[11] = (addr >> 32) as u32;
+        crate::descriptor::create_placed_uav(std::ptr::null(), &res_words, &desc_words, h_placed);
+
+        // Simulated bind_heaps failure (missing fallback sampler heap bit) leaves buffer untouched.
+        let list_fail = host.new_list().expect("fail list");
+        let mut state_fail = State::default();
+        state_fail.set_heaps(&[vh]);
+        FAIL_BIND_HEAPS.set(1 << 3);
+        state_fail.clear_unordered(&list_fail, h_placed, [0xCAFE_BABE; 4], false, &[]);
+        FAIL_BIND_HEAPS.set(0);
+        list_fail.close();
+        host.execute(&[&list_fail]);
+        // SAFETY: committed 256-byte buffer.
+        assert!(
+            unsafe { std::slice::from_raw_parts(buf_ptr.cast::<u32>(), 64) }
+                .iter()
+                .all(|&w| w == 0x2222_2222),
+            "clear_unordered must not clear when bind_heaps fails"
+        );
+
+        // Normal bind succeeds for placed buffer UAVs and writes cleared uint values back.
+        let list_ok = host.new_list().expect("placed clear list");
+        let mut state_ok = State::default();
+        state_ok.set_heaps(&[vh]);
+        state_ok.clear_unordered(&list_ok, h_placed, [0xCAFE_BABE; 4], false, &[]);
+        list_ok.close();
+        host.execute(&[&list_ok]);
+        // SAFETY: committed 256-byte buffer.
+        assert!(
+            unsafe { std::slice::from_raw_parts(buf_ptr.cast::<u32>(), 64) }
+                .iter()
+                .all(|&w| w == 0xCAFE_BABE),
+            "placed buffer UAV clear must reach title memory"
+        );
+
+        state_fail.tables_done();
+        state_ok.tables_done();
+        drop(list_fail);
+        drop(list_ok);
+        crate::resource::test_release_resource(buf);
+        crate::descriptor::test_release_heap(vh);
     }
 }

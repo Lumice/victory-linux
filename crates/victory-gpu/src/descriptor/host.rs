@@ -2766,6 +2766,19 @@ pub(crate) fn buffer_range(view: &View) -> Option<(u64, u64)> {
     ))
 }
 
+/// [`buffer_range`] clamped to the buffer's actual backing extent
+/// ([`buffer_extent`]) so oversized view element counts cannot read past mapped
+/// buffer memory.
+pub(crate) fn clamped_buffer_range(view: &View) -> Option<(u64, u64)> {
+    let (start, len) = buffer_range(view)?;
+    let (base, total) = buffer_extent(view)?;
+    let end = base.checked_add(total)?;
+    if start < base || start >= end {
+        return None;
+    }
+    Some((start, len.min(end - start)))
+}
+
 /// The title memory the host slot of buffer view `view` is made on
 /// (address, bytes): the whole buffer the view is of, which is what
 /// [`make`] finds the host copy by. [`buffer_range`] is the part of it the
@@ -4836,5 +4849,55 @@ mod own_copy_tests {
         assert_eq!(own_bytes_if(true, 8, base, 4096, OwnCheck { count: 0, ..structured }), None);
         assert_eq!(own_bytes_if(true, 8, base, 4096, typed(2, 4, 0)), None);
         assert_eq!(own_bytes_if(false, 8, base, 4096, structured), None);
+    }
+
+    #[test]
+    fn clamped_buffer_range_caps_oversized_views_to_resource_extent() {
+        use super::{
+            D3D12_BUFFER_SRV, D3D12_BUFFER_SRV_FLAG_NONE, D3D12_SHADER_RESOURCE_VIEW_DESC,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0, D3D12_SRV_DIMENSION_BUFFER,
+            D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, View, buffer_range, clamped_buffer_range,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN;
+
+        let mut resource = [0u32; 14];
+        resource[0] = 1; // BUFFER
+        resource[4] = 256; // 256-byte extent
+        let base = 0x1_0000_0000u64;
+        let put_desc = |first: u64, num: u32| -> [u32; 16] {
+            let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_UNKNOWN,
+                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_SRV {
+                        FirstElement: first,
+                        NumElements: num,
+                        StructureByteStride: 16,
+                        Flags: D3D12_BUFFER_SRV_FLAG_NONE,
+                    },
+                },
+            };
+            const _: () = assert!(
+                size_of::<D3D12_SHADER_RESOURCE_VIEW_DESC>() == size_of::<[u32; 10]>()
+            );
+            // SAFETY: layout-identical 40-byte SRV description.
+            let words10: [u32; 10] =
+                unsafe { std::ptr::from_ref(&srv).cast::<[u32; 10]>().read_unaligned() };
+            let mut desc = [0u32; 16];
+            desc[..10].copy_from_slice(&words10);
+            desc[10] = base as u32;
+            desc[11] = (base >> 32) as u32;
+            desc
+        };
+        let view = View::Placed(false, resource, put_desc(4, 1000));
+        assert_eq!(buffer_range(&view), Some((base + 64, 16_000)));
+        assert_eq!(clamped_buffer_range(&view), Some((base + 64, 192)));
+
+        // View starting past extent returns None.
+        assert_eq!(
+            clamped_buffer_range(&View::Placed(false, resource, put_desc(16, 4))),
+            None
+        );
     }
 }
