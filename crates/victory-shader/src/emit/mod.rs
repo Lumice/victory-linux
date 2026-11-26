@@ -122,7 +122,7 @@ pub use lower::set_host_max_wave;
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, USER_DATA_SPACE, USER_MEMORY_BASE, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    SLOT_STRIDES_COUNT, USER_DATA_SPACE, USER_DISPATCH_SPREAD, USER_MEMORY_BASE, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     set_view_heap_limit, view_heap_limit,
 };
 
@@ -288,6 +288,21 @@ impl HostShader {
             .unwrap_or(0);
         n.next_multiple_of(4)
     }
+}
+
+/// A dispatch of `(x, y, z)` groups as the host runs it: `(row, asked x, gx,
+/// gy, gz)`. Spread across z when `can_spread`, `x` > 65,535 and `z` == 1
+/// ([`USER_DISPATCH_SPREAD`]); else `row` 0 and the counts as asked (upstream
+/// VIctory pull request #2312's `spread_groups`).
+pub fn spread_groups(x: u32, y: u32, z: u32, can_spread: bool) -> (u32, u32, u32, u32, u32) {
+    if can_spread && x > 65_535 && z == 1 {
+        let rows = x.div_ceil(65_535);
+        if rows <= 65_535 {
+            let row = x.div_ceil(rows);
+            return (row, x, row, y, rows);
+        }
+    }
+    (0, x, x, y, z)
 }
 
 /// One dword of user data and the root parameter that fills it.
@@ -2505,5 +2520,118 @@ mod barycentric_tests {
         let rows: Vec<(&str, u32, Option<u32>)> = out.iter().map(|e| (e.name.as_str(), e.index, e.row)).collect();
         assert_eq!(rows, [("SV_Position", 0, Some(0)), ("TEXCOORD", 1, Some(2))]);
         validate(&shader);
+    }
+
+    #[test]
+    fn spread_groups_splits_oversized_x_and_keeps_valid_or_disabled_dispatches() {
+        // Within 65,535: unspread.
+        assert_eq!(spread_groups(65_535, 1, 1, true), (0, 65_535, 65_535, 1, 1));
+        assert_eq!(spread_groups(100, 2, 1, true), (0, 100, 100, 2, 1));
+        // Disabled: unspread even when x > 65,535.
+        assert_eq!(spread_groups(115_200, 1, 1, false), (0, 115_200, 115_200, 1, 1));
+        // z != 1: cannot reuse z, stays unspread.
+        assert_eq!(spread_groups(115_200, 1, 2, true), (0, 115_200, 115_200, 1, 2));
+        // Oversized 1D / 2D (z == 1): spread evenly across z.
+        assert_eq!(spread_groups(65_536, 1, 1, true), (32_768, 65_536, 32_768, 1, 2));
+        assert_eq!(spread_groups(65_537, 1, 1, true), (32_769, 65_537, 32_769, 1, 2));
+        assert_eq!(spread_groups(77_000, 1, 1, true), (38_500, 77_000, 38_500, 1, 2));
+        assert_eq!(spread_groups(104_000, 1, 1, true), (52_000, 104_000, 52_000, 1, 2));
+        assert_eq!(spread_groups(115_200, 1, 1, true), (57_600, 115_200, 57_600, 1, 2));
+        assert_eq!(spread_groups(200_000, 3, 1, true), (50_000, 200_000, 50_000, 3, 4));
+        // Beyond 65,535 * 65,535: cannot fit rows in z.
+        assert_eq!(spread_groups(u32::MAX, 1, 1, true), (0, u32::MAX, u32::MAX, 1, 1));
+    }
+
+    #[test]
+    fn compute_reading_group_id_x_requests_adjacent_spread_user_data() {
+        use crate::native::{ComputeIo, RootParam};
+        use crate::{ResourceType, UsedResource};
+        // Minimal compute shader reading s6 (groupId.x via TGID_X_EN) and storing to a raw UAV.
+        let words: Vec<u32> = vec![
+            0xBE80_0000 | (5 << 16) | (0x03 << 8) | 0x80,          // s_mov_b32 s5, 0
+            (0x3D << 26) | (0x02 << 18) | (8 << 6) | (4 >> 1),     // s_load_dwordx4 s[8:11], s[4:5], 0
+            125 << 25,
+            0x7E00_0000 | (1 << 17) | (0x001 << 9) | 6,            // v_mov_b32 v1, s6 (groupId.x)
+            0x3404_0282,                                            // v_lshlrev_b32 v2, 2, v1
+            0x7E00_0000 | (3 << 17) | (0x001 << 9) | 129,          // v_mov_b32 v3, 1
+            0xBF8C_C07F,                                            // s_waitcnt lgkmcnt(0)
+            (0x38 << 26) | (0x1C << 18) | (1 << 12),               // buffer_store_dword v3, v2, s[8:11], 0 offen
+            (0x80 << 24) | ((8 >> 2) << 16) | (3 << 8) | 2,
+            S_ENDPGM,
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let make_native = |tgid_x: bool| NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 4,
+                slot: 0,
+            }],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 0,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: (6 << 1) | if tgid_x { 1 << 7 } else { 0 },
+                threads: [1, 1, 1],
+            }),
+            code: if tgid_x {
+                code.clone()
+            } else {
+                // Does not read groupId.x: writes v0 (thread id) instead of s6.
+                let no_gid: Vec<u32> = vec![
+                    0xBE80_0000 | (5 << 16) | (0x03 << 8) | 0x80,
+                    (0x3D << 26) | (0x02 << 18) | (8 << 6) | (4 >> 1),
+                    125 << 25,
+                    0x7E00_0000 | (1 << 17) | (0x001 << 9) | 256,
+                    0x3404_0282,
+                    0x7E00_0000 | (3 << 17) | (0x001 << 9) | 129,
+                    0xBF8C_C07F,
+                    (0x38 << 26) | (0x1C << 18) | (1 << 12),
+                    (0x80 << 24) | ((8 >> 2) << 16) | (3 << 8) | 2,
+                    S_ENDPGM,
+                ];
+                no_gid.iter().flat_map(|w| w.to_le_bytes()).collect()
+            },
+        };
+        let lower_one = |native: &NativeProgram| {
+            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+            let st = structure::structure(&p).expect("structure");
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+            let io = io::raise(&p, native).expect("io::raise");
+            lower::lower(&lower::Parts {
+                native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+            .expect("lower")
+        };
+        let spread = RootType::Other(USER_DISPATCH_SPREAD);
+        let with_gid = lower_one(&make_native(true));
+        let row = with_gid.user_data.iter().find(|u| u.root == spread && u.dword == 0).expect("row dword");
+        let asked = with_gid.user_data.iter().find(|u| u.root == spread && u.dword == 1).expect("asked dword");
+        assert_eq!(asked.index, row.index + 1, "spread words must be adjacent for root-constant command signature");
+        let without_gid = lower_one(&make_native(false));
+        assert!(
+            !without_gid.user_data.iter().any(|u| u.root == spread),
+            "compute shader without GroupId(0) must not request USER_DISPATCH_SPREAD"
+        );
     }
 }

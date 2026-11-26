@@ -69,6 +69,15 @@ pub const USER_VIEW_ADDRESS: u32 = 0x101;
 /// view. Asked for every root UAV, and for the root SRVs of programs with
 /// a spilled user-data table.
 pub const USER_VIEW_BIAS: u32 = 0x103;
+/// `RootType::Other` code of a user-data dword the host computes, for a
+/// compute program that reads its group id x: dword 0 the groups per row of
+/// a dispatch spread across z (0: not spread), dword 1 the x group count
+/// the title asked for. A dispatch of more than 65,535 groups in x (the
+/// most Direct3D 12 runs) runs as `(row, y, rows)`; the program takes group
+/// `(x + z * row, y, 0)` and leaves at once past the asked count. (After
+/// upstream VIctory pull request #2312, Xvania7; ported from fxceless
+/// 06702fe8 / ceb9e1f7.)
+pub const USER_DISPATCH_SPREAD: u32 = 0x104;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
