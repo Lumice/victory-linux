@@ -4525,6 +4525,10 @@ void main() {
         crate::shadow::unregister(buf_b as usize, buf_b as u64);
         crate::shadow::unregister(buf_orphan as usize, buf_orphan as u64);
         crate::descriptor::test_release_heap(h);
+        crate::watch::test_forget_written(heap_mem as usize, 2 * PAGE);
+        crate::watch::test_forget_written(buf_a as usize, PAGE);
+        crate::watch::test_forget_written(buf_b as usize, PAGE);
+        crate::watch::test_forget_written(buf_orphan as usize, PAGE);
         // SAFETY: all lists executed and heap/buffers unregistered.
         unsafe {
             VirtualFree(heap_mem.cast(), 0, MEM_RELEASE);

@@ -1185,6 +1185,7 @@ void main() {
             crate::shadow::unregister(base, base as u64);
         }
         drop(shadows);
+        crate::watch::test_forget_written(allocation as usize, 2 * MIB);
         // SAFETY: the lists completed and the copies were unregistered.
         unsafe {
             VirtualFree(allocation, 0, MEM_RELEASE);
@@ -1308,6 +1309,7 @@ void main() {
         crate::shadow::unregister(b_base, b_base as u64);
         drop(a_shadow);
         drop(b_shadow);
+        crate::watch::test_forget_written(allocation as usize, (2 * MIB) as usize);
         // SAFETY: all lists executed and shadows unregistered.
         unsafe {
             VirtualFree(allocation, 0, MEM_RELEASE);

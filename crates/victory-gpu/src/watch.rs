@@ -1508,6 +1508,16 @@ fn writable(at: usize) -> bool {
 }
 
 #[cfg(test)]
+pub(crate) fn test_forget_written(start: usize, len: usize) {
+    let (first, last) = (start / PAGE, start.saturating_add(len).div_ceil(PAGE));
+    let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+    let pages: Vec<usize> = j.written.range(first..last).map(|(&p, _)| p).collect();
+    for p in pages {
+        j.written.remove(&p);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use windows_sys::Win32::System::Memory::{

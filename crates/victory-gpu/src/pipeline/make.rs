@@ -207,7 +207,11 @@ fn abandon_under_queue(
         }
     } else {
         let current_seq = p.claim_seq.load(Ordering::Relaxed);
-        if let Some(pos) = queue.in_flight.iter().position(|(_, seq)| *seq == current_seq) {
+        if let Some(pos) = queue
+            .in_flight
+            .iter()
+            .position(|(_, seq, _)| *seq == current_seq)
+        {
             queue.in_flight.swap_remove(pos);
             let prev_live = LIVE_WORKERS.fetch_sub(1, Ordering::AcqRel);
             debug_assert!(prev_live > 0);
@@ -244,54 +248,89 @@ fn abandon_under_queue(
     }
 }
 
+/// Atomically reserves an active slot in `LIVE_WORKERS` while strictly `< TARGET_WORKERS`.
+fn try_reserve_live_worker() -> bool {
+    let target = TARGET_WORKERS.load(Ordering::Acquire);
+    let mut cur = LIVE_WORKERS.load(Ordering::Acquire);
+    while cur < target {
+        match LIVE_WORKERS.compare_exchange_weak(
+            cur,
+            cur + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return true,
+            Err(observed) => cur = observed,
+        }
+    }
+    false
+}
+
+/// Atomically reserves a slot in `TOTAL_WORKERS` while strictly `< max_total`.
+fn try_reserve_total_worker(max_total: usize) -> bool {
+    let mut cur = TOTAL_WORKERS.load(Ordering::Acquire);
+    while cur < max_total {
+        match TOTAL_WORKERS.compare_exchange_weak(
+            cur,
+            cur + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return true,
+            Err(observed) => cur = observed,
+        }
+    }
+    false
+}
+
 /// Ensures up to `TARGET_WORKERS` non-abandoned worker threads exist while
 /// keeping total threads bounded by `TARGET_WORKERS + MAX_EXTRA_WORKERS`.
 fn ensure_worker_capacity() {
     let target = TARGET_WORKERS.load(Ordering::Acquire);
     let max_total = target + MAX_EXTRA_WORKERS;
-    while LIVE_WORKERS.load(Ordering::Acquire) < target {
-        let cur_total = TOTAL_WORKERS.load(Ordering::Acquire);
-        if cur_total >= max_total {
-            break;
-        }
-        if !spawn_worker_one() {
+    while LIVE_WORKERS.load(Ordering::Acquire) < target
+        && TOTAL_WORKERS.load(Ordering::Acquire) < max_total
+    {
+        if !spawn_worker_one(true) {
             break;
         }
     }
 }
 
-/// Scans every active `in_flight` worker claim and recovers any that exceeded
-/// [`abandoned_threshold_us`], spawning replacement workers so a pool filled by
-/// hung jobs continues draining queued work.
+/// Scans every active `in_flight` worker claim and retires any worker whose claim
+/// exceeded [`abandoned_threshold_us`] (even if its `Pending` was completed on another
+/// thread such as `now()`), requeuing/failing pending jobs once and spawning replacement
+/// workers so hung dependencies cannot exhaust the pool.
 fn sweep_abandoned(now_us: u64) -> usize {
     if !workers() {
         return 0;
     }
+    let threshold = abandoned_threshold_us();
     let mut requeued = Vec::new();
     let mut resolved = Vec::new();
+    let mut retired = 0usize;
     {
         let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         let mut idx = 0;
         while idx < queue.in_flight.len() {
-            let (cand, seq) = {
-                let (c, s) = &queue.in_flight[idx];
-                (c.clone(), *s)
+            let (cand, seq, worker_claimed_us) = {
+                let (c, s, t) = &queue.in_flight[idx];
+                (c.clone(), *s, *t)
             };
-            if cand.made.get().is_some() || cand.claim_seq.load(Ordering::Relaxed) != seq {
+            if now_us.saturating_sub(worker_claimed_us) <= threshold {
                 idx += 1;
                 continue;
             }
-            let Some(claimed) = cand.abandoned_at(now_us) else {
-                idx += 1;
-                continue;
-            };
             queue.in_flight.swap_remove(idx);
             let prev_live = LIVE_WORKERS.fetch_sub(1, Ordering::AcqRel);
             debug_assert!(prev_live > 0);
-            match abandon_under_queue(&mut queue, &cand, claimed, Some(seq)) {
-                Some(AbandonOutcome::Requeued) => requeued.push(cand),
-                Some(AbandonOutcome::ResolvedNone) => resolved.push(cand),
-                None => {}
+            retired += 1;
+            if cand.made.get().is_none() && cand.claim_seq.load(Ordering::Relaxed) == seq {
+                match abandon_under_queue(&mut queue, &cand, worker_claimed_us, Some(seq)) {
+                    Some(AbandonOutcome::Requeued) => requeued.push(cand),
+                    Some(AbandonOutcome::ResolvedNone) => resolved.push(cand),
+                    None => {}
+                }
             }
         }
     }
@@ -312,11 +351,10 @@ fn sweep_abandoned(now_us: u64) -> usize {
             "a pipeline claimed by a worker that never answered is queued again"
         );
     }
-    let recovered = requeued.len() + resolved.len();
-    if recovered > 0 {
+    if retired > 0 || !requeued.is_empty() || !resolved.is_empty() {
         ensure_worker_capacity();
     }
-    recovered
+    requeued.len() + resolved.len()
 }
 
 /// Requeues a `MAKING` claim older than [`abandoned_threshold_us`] at most once so
@@ -528,7 +566,7 @@ const MAKING: u8 = 3;
 struct Queue {
     early: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
-    in_flight: Vec<(Arc<Pending>, u64)>,
+    in_flight: Vec<(Arc<Pending>, u64, u64)>,
 }
 
 impl Queue {
@@ -563,11 +601,11 @@ impl Queue {
                 .find(|p| p.queue_state.load(Ordering::Relaxed) == EARLY)
         })?;
         let seq = NEXT_CLAIM_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+        let claimed_at = crate::host::now_us().max(1);
         p.queue_state.store(MAKING, Ordering::Relaxed);
         p.claim_seq.store(seq, Ordering::Release);
-        p.claimed_us
-            .store(crate::host::now_us().max(1), Ordering::Release);
-        self.in_flight.push((p.clone(), seq));
+        p.claimed_us.store(claimed_at, Ordering::Release);
+        self.in_flight.push((p.clone(), seq, claimed_at));
         Some((p, seq))
     }
 }
@@ -600,17 +638,13 @@ fn start(p: &Arc<Pending>, priority: u8) {
 fn next(prev_seq: Option<u64>) -> Option<(Arc<Pending>, u64)> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(seq) = prev_seq {
-        if let Some(pos) = queue.in_flight.iter().position(|(_, s)| *s == seq) {
+        if let Some(pos) = queue.in_flight.iter().position(|(_, s, _)| *s == seq) {
             queue.in_flight.swap_remove(pos);
-        } else {
-            // Previous claim was abandoned while this thread was stalled.
-            let target = TARGET_WORKERS.load(Ordering::Acquire);
-            if LIVE_WORKERS.load(Ordering::Acquire) < target {
-                LIVE_WORKERS.fetch_add(1, Ordering::AcqRel);
-            } else {
-                TOTAL_WORKERS.fetch_sub(1, Ordering::AcqRel);
-                return None;
-            }
+        } else if !try_reserve_live_worker() {
+            // Previous claim was abandoned while this thread was stalled and no open
+            // capacity slot remains; retire this surplus worker cleanly.
+            TOTAL_WORKERS.fetch_sub(1, Ordering::AcqRel);
+            return None;
         }
     }
     loop {
@@ -621,10 +655,20 @@ fn next(prev_seq: Option<u64>) -> Option<(Arc<Pending>, u64)> {
     }
 }
 
-fn spawn_worker_one() -> bool {
+fn spawn_worker_one(check_cap: bool) -> bool {
+    if !try_reserve_live_worker() {
+        return false;
+    }
+    let max_total = TARGET_WORKERS.load(Ordering::Acquire) + MAX_EXTRA_WORKERS;
+    if check_cap {
+        if !try_reserve_total_worker(max_total) {
+            LIVE_WORKERS.fetch_sub(1, Ordering::AcqRel);
+            return false;
+        }
+    } else {
+        TOTAL_WORKERS.fetch_add(1, Ordering::AcqRel);
+    }
     let id = NEXT_WORKER_ID.fetch_add(1, Ordering::Relaxed);
-    LIVE_WORKERS.fetch_add(1, Ordering::AcqRel);
-    TOTAL_WORKERS.fetch_add(1, Ordering::AcqRel);
     let spawned = std::thread::Builder::new()
         .name(format!("victory-pipelines-{id}"))
         .stack_size(64 << 20)
@@ -721,7 +765,7 @@ fn workers() -> bool {
         TARGET_WORKERS.store(workers, Ordering::Release);
         tracing::info!(workers, "host pipeline workers");
         for _ in 0..workers {
-            if spawn_worker_one() {
+            if spawn_worker_one(false) {
                 running = true;
             }
         }
