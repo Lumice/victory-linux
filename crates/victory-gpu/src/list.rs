@@ -662,6 +662,15 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     #[cfg(windows)]
     with_state(this, |host, state| {
         host.reset();
+        // Test switch: `VICTORY_LIST_BARRIER=1` opens every list with a UAV barrier.
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_BARRIER").is_some_and(|v| v == "1")) {
+            use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
+            // SAFETY: the same layout; no resource named.
+            let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
+            // SAFETY: the list was just reset and is open.
+            unsafe { host.list.ResourceBarrier(&[barrier]) };
+        }
         state.reset(pipeline);
     });
     #[cfg(not(windows))]
@@ -1495,11 +1504,46 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
     let _ = this;
 }
 
+fn sync_barrier_enabled_from(primary: Option<&std::ffi::OsStr>, legacy: Option<&std::ffi::OsStr>) -> bool {
+    primary.or(legacy).is_none_or(|v| v != "0")
+}
+
 /// Pipeline syncs: waits for earlier work and cache flushes, at the top or
-/// bottom of the pipe `(flags, control, address, size)`. Host lists order
-/// their own work and every submission is waited for, so there is nothing
-/// to do.
-extern "system" fn sync(_: This, _flags: u32, _control: u32, _address: u64, _size: u64) {}
+/// bottom of the pipe `(flags, control, address, size)`.
+/// Ported from Flamingo (`a1178ce`): emit an unordered-access barrier so
+/// later dispatches do not race earlier shader writes unless disabled via
+/// `VICTORY_SYNC_BARRIER=0` (or `FLAMINGO_SYNC_BARRIER=0`).
+extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size: u64) {
+    static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+        tracing::info!(
+            flags = format_args!("{flags:#x}"),
+            control = format_args!("{control:#x}"),
+            address = format_args!("{address:#x}"),
+            size,
+            "a pipeline sync"
+        );
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| {
+        sync_barrier_enabled_from(
+            std::env::var_os("VICTORY_SYNC_BARRIER").as_deref(),
+            std::env::var_os("FLAMINGO_SYNC_BARRIER").as_deref(),
+        )
+    }) {
+        return;
+    }
+    #[cfg(windows)]
+    if let Some(list) = host_list(this) {
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
+        // SAFETY: the same layout; no resource named.
+        let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
+        // SAFETY: an open list.
+        unsafe { list.list.ResourceBarrier(&[barrier]) };
+    }
+    #[cfg(not(windows))]
+    let _ = this;
+}
 
 /// Reset with console flags `(allocator, pipeline, flags)`; the flags only
 /// tune the console's command memory.
@@ -2355,5 +2399,15 @@ mod tests {
         let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
         assert_eq!(release(list), 0);
         assert_eq!(release(allocator), 0);
+    }
+
+    #[test]
+    fn sync_barrier_defaults_on_and_respects_disable_overrides() {
+        use std::ffi::OsStr;
+        assert!(sync_barrier_enabled_from(None, None));
+        assert!(sync_barrier_enabled_from(Some(OsStr::new("1")), None));
+        assert!(!sync_barrier_enabled_from(Some(OsStr::new("0")), None));
+        assert!(!sync_barrier_enabled_from(None, Some(OsStr::new("0"))));
+        assert!(sync_barrier_enabled_from(Some(OsStr::new("1")), Some(OsStr::new("0"))));
     }
 }

@@ -1086,6 +1086,43 @@ pub(crate) fn probe_view_limit() {
 /// table past them is made afresh in these slots like any other.
 pub(crate) const DYNAMIC: u32 = 1 << 18;
 
+fn dynamic_slots_for(count: u32, null: u32, asked: Option<u32>, most: u32) -> u32 {
+    if null == 0 {
+        return DYNAMIC;
+    }
+    if null < PORTABLE_VIEWS {
+        return asked
+            .unwrap_or(DYNAMIC)
+            .clamp(DYNAMIC, (null / 2).max(DYNAMIC));
+    }
+    null.saturating_sub(count).min(most.max(DYNAMIC)).max(DYNAMIC)
+}
+
+fn dynamic_slots(count: u32, null: u32) -> u32 {
+    static SLOTS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let asked = std::env::var("VICTORY_DYNAMIC_SLOTS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok());
+    let most = std::env::var("VICTORY_DYNAMIC_SLOTS_MOST")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(DYNAMIC << 2);
+    if null == 0 || null >= PORTABLE_VIEWS {
+        return dynamic_slots_for(count, null, asked, most);
+    }
+    *SLOTS.get_or_init(|| {
+        let slots = dynamic_slots_for(count, null, asked, most);
+        if slots != DYNAMIC {
+            tracing::warn!(
+                slots,
+                title_in_place = null - slots,
+                "LOCAL dynamic descriptor slots on a capped view heap"
+            );
+        }
+        slots
+    })
+}
+
 impl HostHeap {
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
         let host = host()?;
@@ -1106,7 +1143,6 @@ impl HostHeap {
                     })
             }
         };
-        let extra = if sampler { 0 } else { DYNAMIC };
         // A view heap ends at the null slot shaders clamp view indices to
         // (`probe_view_limit`), whatever the title's own count: the title's
         // slots, then the dynamic ones, then null up to and with that slot.
@@ -1118,6 +1154,7 @@ impl HostHeap {
         } else {
             victory_shader::emit::view_heap_limit()
         };
+        let extra = if sampler { 0 } else { dynamic_slots(count, null) };
         let (heap, count, size) = if null == 0 {
             match make(count + extra) {
                 Ok(heap) => (heap, count, count + extra),
@@ -1191,8 +1228,8 @@ impl HostHeap {
                 .map(|_| Mutex::new(vec![None; (count + extra).div_ceil(KEPT_PIECES) as usize]))
                 .collect(),
             kept_one: Mutex::new(()),
-            next: Mutex::new((0, vec![false; DYNAMIC as usize])),
-            free: std::sync::atomic::AtomicU32::new(DYNAMIC),
+            next: Mutex::new((0, vec![false; extra as usize])),
+            free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
             buffers: Mutex::default(),
@@ -1396,7 +1433,7 @@ impl HostHeap {
         crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
         taken[first..first + n].fill(true);
         self.free.fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed);
-        *next = ((first + n) % DYNAMIC as usize) as u32;
+        *next = ((first + n) % self.dynamic as usize) as u32;
         Some(self.count + first as u32)
     }
 
@@ -2065,9 +2102,18 @@ impl HostHeap {
         if let Some((_, _, data)) = &self.strides
             && index < victory_shader::emit::SLOT_STRIDES_COUNT
         {
+            // Constant buffer views marked: programs read no other
+            // non-buffer slot as one (`SLOT_STRIDE_CONSTANT`).
+            let entry = match (stride, view) {
+                (Some(s), _) => s,
+                (None, Some(View::Constant(..))) if victory_shader::emit::constant_marks() => {
+                    victory_shader::emit::SLOT_STRIDE_CONSTANT
+                }
+                _ => 0,
+            };
             // SAFETY: inside the mapping; shaders read it while we write (a
             // dword, either value is one the slot had).
-            unsafe { (*data as *mut u32).add(index as usize).write_volatile(stride.unwrap_or(0)) };
+            unsafe { (*data as *mut u32).add(index as usize).write_volatile(entry) };
         }
         let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
         let was = if stride.is_some() {
@@ -5393,5 +5439,48 @@ mod own_copy_tests {
         assert_eq!(own_bytes_if(true, 8, base, 4096, OwnCheck { count: 0, ..structured }), None);
         assert_eq!(own_bytes_if(true, 8, base, 4096, typed(2, 4, 0)), None);
         assert_eq!(own_bytes_if(false, 8, base, 4096, structured), None);
+    }
+}
+
+#[cfg(test)]
+mod dynamic_slot_and_constant_mark_tests {
+    use super::*;
+
+    #[test]
+    fn dynamic_slots_respects_env_and_caps() {
+        assert_eq!(dynamic_slots_for(700_000, 999_999, Some(524_288), DYNAMIC << 2), 499_999);
+        assert_eq!(dynamic_slots_for(700_000, 999_999, Some(300_000), DYNAMIC << 2), 300_000);
+        assert_eq!(dynamic_slots_for(700_000, 999_999, Some(1024), DYNAMIC << 2), DYNAMIC);
+        assert_eq!(dynamic_slots_for(700_000, 999_999, None, DYNAMIC << 2), DYNAMIC);
+        assert_eq!(dynamic_slots_for(1_000_000, 2_097_151, None, DYNAMIC << 2), DYNAMIC << 2);
+    }
+
+    #[test]
+    fn constant_buffer_slots_are_marked_in_the_stride_table() {
+        let Some(host) = crate::host::test_host() else {
+            return; // no host GPU
+        };
+        crate::host::verify_test_adapter(host, "constant_buffer_slots_are_marked_in_the_stride_table");
+        let Some(heap) = HostHeap::new(false, 8) else {
+            return;
+        };
+        if !victory_shader::emit::constant_marks() {
+            return;
+        }
+        let entry = |index: u32| -> u32 {
+            let (_, _, data) = heap.strides.as_ref().expect("a view heap has a table of strides");
+            // SAFETY: inside the mapping.
+            unsafe { (*data as *const u32).add(index as usize).read_volatile() }
+        };
+        let _ = heap.note_buffer(3, Some(&View::Constant(0x1000, 256)), false);
+        assert_eq!(entry(3), victory_shader::emit::SLOT_STRIDE_CONSTANT);
+        let at = 0x7fec_0000_0000u64;
+        let mut desc = [0u32; 16];
+        (desc[10], desc[11]) = (at as u32, (at >> 32) as u32);
+        let texture = View::Placed(false, [3, 0, 0, 0, 64, 0, 64, 0x1_0001, 98, 1, 0, 0x105, 0, 0], desc);
+        let _ = heap.note_buffer(3, Some(&texture), false);
+        assert_eq!(entry(3), 0);
+        let _ = heap.note_buffer(4, None, false);
+        assert_eq!(entry(4), 0);
     }
 }

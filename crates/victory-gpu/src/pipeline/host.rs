@@ -811,6 +811,15 @@ impl HostPipeline {
                 Err(e) => tracing::warn!(error = %e, ?shaders, "no rectangle geometry stage"),
             }
         }
+        // Diagnostic: draw both faces (`VICTORY_CULL_NONE=1`) to recover oppositely-wound head/hair meshes.
+        let rasterizer = if std::env::var_os("VICTORY_CULL_NONE").is_some_and(|v| v != "0") {
+            D3D12_RASTERIZER_DESC {
+                CullMode: D3D12_CULL_MODE_NONE,
+                ..g.rasterizer
+            }
+        } else {
+            g.rasterizer
+        };
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             // SAFETY: a borrowed pointer the description never releases.
             pRootSignature: unsafe { std::mem::transmute_copy(&root) },
@@ -824,7 +833,7 @@ impl HostPipeline {
             }),
             BlendState: g.blend,
             SampleMask: g.sample_mask,
-            RasterizerState: g.rasterizer,
+            RasterizerState: rasterizer,
             DepthStencilState: g.depth,
             InputLayout: D3D12_INPUT_LAYOUT_DESC {
                 pInputElementDescs: g.inputs.as_ptr(),

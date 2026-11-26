@@ -2692,6 +2692,30 @@ pub(crate) fn placed_bytes(desc: &[u32; 14]) -> Option<u64> {
     footprint(&d).map(|f| f.size)
 }
 
+/// Whether a placed resource description is a linear single-mip 2D `R8_UNORM` or
+/// `R8G8_UNORM` movie plane that Bink2 updates in place without rewriting descriptors.
+#[cfg(windows)]
+pub(crate) fn placed_movie_plane(desc: &[u32; 14]) -> bool {
+    // SAFETY: 56 bytes in the description's layout.
+    let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+    if d.dimension == BUFFER {
+        return false;
+    }
+    let Some(t) = texture_layout(&d) else {
+        return false;
+    };
+    let [plane] = &t.planes[..] else {
+        return false;
+    };
+    let td = &plane.layout.desc;
+    td.dimension == texture::Dimension::Tex2d
+        && td.swizzle.0 == 0
+        && td.depth == 1
+        && td.mips == 1
+        && td.samples == 1
+        && matches!(d.format, 61 | 49)
+}
+
 /// The resource [`texture_at`] made for a texture placed at `address` with
 /// the description `desc`, if it has made one: never made here (for the
 /// frame listing, which must not count as a use).
@@ -4330,5 +4354,38 @@ float4 lit() : SV_Target { return 1.0; }
         // The resource keeps the heap alive.
         assert_eq!(slot::<Release>(heap, 0x10)(heap), 1);
         assert_eq!(slot::<Release>(placed, 0x10)(placed), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn placed_movie_plane_matches_linear_single_mip_yuv_planes() {
+        let mut y = ResourceDesc {
+            dimension: 3,
+            alignment: 0,
+            width: 3840,
+            height: 2160,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 61,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 1,
+            flags: 0,
+        };
+        let to_words = |d: &ResourceDesc| -> [u32; 14] {
+            // SAFETY: 56-byte repr(C) description.
+            unsafe { std::ptr::from_ref(d).cast::<[u32; 14]>().read_unaligned() }
+        };
+        assert!(placed_movie_plane(&to_words(&y)));
+        y.format = 49;
+        assert!(placed_movie_plane(&to_words(&y)));
+        y.layout = 0; // tiled / swizzled
+        assert!(!placed_movie_plane(&to_words(&y)));
+        y.layout = 1;
+        y.mip_levels = 2;
+        assert!(!placed_movie_plane(&to_words(&y)));
+        y.mip_levels = 1;
+        y.format = 28; // R8G8B8A8
+        assert!(!placed_movie_plane(&to_words(&y)));
     }
 }

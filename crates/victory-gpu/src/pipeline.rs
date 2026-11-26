@@ -85,6 +85,9 @@ pub(crate) struct Shader {
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
     container: Vec<u8>,
+    /// Its part in the stand-in for the indirect light.
+    #[cfg(windows)]
+    pub(crate) ambient: Option<crate::ambient::Role>,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
     #[cfg(windows)]
@@ -150,6 +153,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 hash: full.to_hex()[..16].to_owned(),
                 container: bytes.to_vec(),
                 #[cfg(windows)]
+                ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
+                #[cfg(windows)]
                 translated: OnceLock::new(),
                 #[cfg(windows)]
                 translate_state: Mutex::default(),
@@ -195,6 +200,7 @@ impl Shader {
             stage,
             hash: hash.to_owned(),
             container,
+            ambient: None,
             translated: OnceLock::new(),
             translate_state: Mutex::default(),
             translate_cv: std::sync::Condvar::new(),
@@ -217,6 +223,7 @@ impl Shader {
             stage,
             hash: hash.to_owned(),
             container,
+            ambient: None,
             translated: OnceLock::new(),
             translate_state: Mutex::default(),
             translate_cv: std::sync::Condvar::new(),

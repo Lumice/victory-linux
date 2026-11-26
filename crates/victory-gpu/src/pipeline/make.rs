@@ -65,6 +65,8 @@ pub(crate) struct Pending {
     claim_seq: AtomicU64,
     /// When a worker claimed it ([`crate::host::now_us`]); 0 until then.
     claimed_us: AtomicU64,
+    /// What draws have waited for it so far ([`wait_once`]).
+    waited_us: AtomicU64,
     /// Number of abandoned claims recovered so far (`>= 1` stops requeueing).
     abandoned_count: AtomicU8,
     /// Whether this pipeline is currently counted in [`WAITING`].
@@ -136,6 +138,7 @@ impl Pending {
             publish_lock: Mutex::new(()),
             claim_seq: AtomicU64::new(0),
             claimed_us: AtomicU64::new(0),
+            waited_us: AtomicU64::new(0),
             abandoned_count: AtomicU8::new(0),
             in_waiting: AtomicBool::new(false),
             key: key.finalize().to_hex()[..32].to_owned(),
@@ -577,7 +580,11 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
-        wait(p, crate::frame::current());
+        if p.graphics.is_none() && compute_waits() {
+            wait_until_made(p);
+        } else {
+            wait(p, crate::frame::current());
+        }
     }
     // Recover stalled workers (either this pipeline's own claim or other active
     // claims occupying the worker pool) so unrelated work still drains.
@@ -699,12 +706,67 @@ fn shared_budget() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT_SHARED").is_none_or(|v| v != "0"))
 }
 
+/// Whether one pipeline is waited for at most one budget over the whole
+/// run, not one budget every frame (`VICTORY_PIPELINE_WAIT_ONCE`, default on).
+fn wait_once() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT_ONCE").is_none_or(|v| v != "0"))
+}
+
+/// Whether a dispatch waits for its compute pipeline until it is made,
+/// whatever the frame's budget (`VICTORY_PIPELINE_COMPUTE_WAIT`, default on;
+/// `0`: within the frame's budget as before).
+fn compute_waits() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_COMPUTE_WAIT").is_none_or(|v| v != "0"))
+}
+
+/// Waits for compute pipeline `p` until built or resolved (using `now(p)`'s 64 MiB
+/// scoped stack if no workers are enabled, or `DONE` + abandoned-claim recovery).
+fn wait_until_made(p: &Arc<Pending>) {
+    if !workers() {
+        let _ = now(p);
+        return;
+    }
+    while p.made.get().is_none() {
+        {
+            let (lock, done) = &DONE;
+            let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let slice_start = Instant::now();
+            while p.made.get().is_none() {
+                let rest = Duration::from_millis(500).saturating_sub(slice_start.elapsed());
+                if rest.is_zero() {
+                    break;
+                }
+                held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
+            }
+        }
+        if p.made.get().is_none() {
+            let now_us = crate::host::now_us();
+            if p.abandoned() {
+                recover_abandoned(p, now_us);
+            }
+            sweep_abandoned(now_us);
+        }
+    }
+}
+
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
     let budget = wait_budget();
     if budget.is_zero() {
         return;
     }
+    // What is left of this pipeline's own budget ([`wait_once`]).
+    let own = if wait_once() {
+        let own = budget.saturating_sub(Duration::from_micros(p.waited_us.load(Ordering::Relaxed)));
+        if own.is_zero() {
+            return;
+        }
+        own
+    } else {
+        Duration::MAX
+    };
     // The frame the budget belongs to, and what was waited of it (or is
     // taken by a thread waiting now).
     static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
@@ -714,7 +776,7 @@ fn wait(p: &Pending, frame: u64) {
         if spent.0 != frame {
             *spent = (frame, Duration::ZERO);
         }
-        let left = budget.saturating_sub(spent.1);
+        let left = budget.saturating_sub(spent.1).min(own);
         if shared {
             spent.1 += left;
         }
@@ -735,6 +797,10 @@ fn wait(p: &Pending, frame: u64) {
     }
     drop(held);
     let waited = started.elapsed().min(left);
+    if wait_once() && p.made.get().is_none() {
+        p.waited_us
+            .fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
+    }
     if p.made.get().is_none() {
         // A pipeline the frame's budget ran out on: name it once, so a
         // permanent "being made" can be told from a slow compile.
