@@ -72,7 +72,7 @@ pub(crate) fn set_test_after_mirror_for_draw_hook(
 /// Result of attempting to materialize a descriptor via [`make_checked`].
 enum MakeOutcome {
     Made(Kept),
-    Deferred(usize),
+    Deferred(crate::resource::RepairHold),
     Failed,
 }
 
@@ -1928,19 +1928,20 @@ impl HostHeap {
         dynamic_release(&mut guard.1, self.dynamic, &self.free, &self.too_long, at, n);
     }
 
-    /// Makes slot `index` (a dynamic one) from `view`; returns `Some(tex)` if
-    /// deferred because `tex`'s worker upload list is not yet ordered onto the
-    /// submission queue (writing a null view meanwhile).
-    pub(crate) fn make_at(&self, index: u32, view: &View) -> Option<usize> {
+    /// Makes slot `index` (a dynamic one) from `view`; returns a live
+    /// [`crate::resource::RepairHold`] if deferred because the texture's worker
+    /// upload list has not yet been ordered onto the submission queue (writing a
+    /// null view meanwhile).
+    pub(crate) fn make_at(&self, index: u32, view: &View) -> Option<crate::resource::RepairHold> {
         match make_checked(view, self.cpu(index)) {
             MakeOutcome::Made(kept) => {
                 self.keep(index, kept);
                 None
             }
-            MakeOutcome::Deferred(tex) => {
+            MakeOutcome::Deferred(hold) => {
                 null_for(view, self.cpu(index));
                 self.keep(index, None);
-                Some(tex)
+                Some(hold)
             }
             MakeOutcome::Failed => {
                 null_for(view, self.cpu(index));
@@ -2563,10 +2564,14 @@ impl HostHeap {
         }
     }
 
-    /// Mirrors draw-time slot `index` and reports whether the view was
-    /// deferred because a worker upload list has not yet been ordered onto the
-    /// submission queue (`(view, deferred_tex)`).
-    pub(crate) fn mirror_for_draw(&self, index: u32, handle: u64) -> Option<(View, Option<usize>)> {
+    /// Mirrors draw-time slot `index` and returns a retained
+    /// [`crate::resource::RepairHold`] when the view was deferred because a
+    /// worker upload list has not yet been ordered onto the submission queue.
+    pub(crate) fn mirror_for_draw(
+        &self,
+        index: u32,
+        handle: u64,
+    ) -> Option<(View, Option<crate::resource::RepairHold>)> {
         if index >= self.count {
             let _ = self.mirror_words(index, handle, [0; 3], true);
             return None;
@@ -2576,7 +2581,7 @@ impl HostHeap {
             let _ = self.clear_unreadable_locked(&mut made, index);
             return None;
         };
-        let (view, deferred_tex) = self.mirror_words_locked(&mut made, index, handle, words, true);
+        let (view, deferred_hold) = self.mirror_words_locked(&mut made, index, handle, words, true);
         drop(made);
         #[cfg(test)]
         if let Some(hook) = TEST_AFTER_MIRROR_FOR_DRAW_HOOK
@@ -2586,7 +2591,7 @@ impl HostHeap {
         {
             hook(index);
         }
-        view.map(|v| (v, deferred_tex))
+        view.map(|v| (v, deferred_hold))
     }
 
     fn mirror_words(
@@ -2621,7 +2626,7 @@ impl HostHeap {
         handle: u64,
         [tag, i, generation]: [u32; 3],
         for_draw: bool,
-    ) -> (Option<View>, Option<usize>) {
+    ) -> (Option<View>, Option<crate::resource::RepairHold>) {
         // Generations start at 1, so a made slot's key is never 0.
         let key = u64::from(generation) << 32 | u64::from(i);
         let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
@@ -2659,14 +2664,21 @@ impl HostHeap {
             // for it, as buffer views wait for a draw: the slot is made
             // when the texture is first used (`super::make_waiting`), or
             // here when a draw reads the slot through a table.
-            let ahead = view.ahead_pending_texture();
+            let mut deferred_hold = if for_draw {
+                view.hold_ahead_pending_for_repair()
+            } else {
+                None
+            };
+            let ahead = deferred_hold
+                .as_ref()
+                .map(|h| h.ptr() as usize)
+                .or_else(|| view.ahead_pending_texture());
             let waiting = ahead.or_else(|| (!for_draw).then(|| view.waiting_texture()).flatten());
             if let Some(texture) = waiting {
                 super::wait_for(texture, handle);
             }
-            let mut deferred_tex = ahead;
             let mut later =
-                deferred_tex.is_some() || (!for_draw && (view.is_buffer() || waiting.is_some()));
+                ahead.is_some() || (!for_draw && (view.is_buffer() || waiting.is_some()));
             // Another view of the placed texture the slot shows already (a
             // title that streams a texture in writes its view again with
             // more mips each time some arrive): the slot goes on showing
@@ -2680,7 +2692,7 @@ impl HostHeap {
                     .is_some_and(|old| same_placed_texture(&old, &view))
             {
                 KEPT_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                return (Some(view), deferred_tex);
+                return (Some(view), deferred_hold);
             }
             #[cfg(test)]
             if !later
@@ -2696,15 +2708,17 @@ impl HostHeap {
             } else {
                 match make_checked(&view, self.cpu(index)) {
                     MakeOutcome::Made(kept) => Some(kept),
-                    MakeOutcome::Deferred(texture) => {
-                        super::wait_for(texture, handle);
-                        deferred_tex = Some(texture);
+                    MakeOutcome::Deferred(hold) => {
+                        super::wait_for(hold.ptr() as usize, handle);
+                        if for_draw {
+                            deferred_hold = Some(hold);
+                        }
                         if keep_views()
                             && view_at(made[index as usize] as u32, (made[index as usize] >> 32) as u32)
                                 .is_some_and(|old| same_placed_texture(&old, &view))
                         {
                             KEPT_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            return (Some(view), deferred_tex);
+                            return (Some(view), deferred_hold);
                         }
                         later = true;
                         None
@@ -2717,7 +2731,7 @@ impl HostHeap {
                 null_for(&view, self.cpu(index));
             }
             self.keep(index, kept.flatten());
-            return (Some(view), deferred_tex);
+            return (Some(view), deferred_hold);
         }
         (Some(view), None)
     }
@@ -3538,8 +3552,10 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
 /// Makes the host descriptor for `view` at `at`, distinguishing worker
 /// `ahead_pending` deferrals from permanent/buffer failures.
 fn make_checked(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> MakeOutcome {
-    if let Some(tex) = view.ahead_pending_texture() {
-        return MakeOutcome::Deferred(tex);
+    if view.ahead_pending_texture().is_some() {
+        return view
+            .hold_ahead_pending_for_repair()
+            .map_or(MakeOutcome::Failed, MakeOutcome::Deferred);
     }
     let Some(host) = host() else {
         return MakeOutcome::Failed;
@@ -3634,7 +3650,8 @@ fn make_checked(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> MakeOutcome {
                     };
                     MakeOutcome::Made(Some(texture.clone()))
                 }
-                Err(true) => MakeOutcome::Deferred(resource as usize),
+                Err(true) => crate::resource::hold_for_repair(resource)
+                    .map_or(MakeOutcome::Failed, MakeOutcome::Deferred),
                 Err(false) => {
                     if let (Some((data, len)), Some(desc)) =
                         (crate::resource::buffer_bytes(resource), desc)
@@ -3651,7 +3668,10 @@ fn make_checked(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> MakeOutcome {
             let resource = *resource as crate::object::This;
             let texture = match crate::resource::host_resource_for_view(resource) {
                 Ok(texture) => texture,
-                Err(true) => return MakeOutcome::Deferred(resource as usize),
+                Err(true) => {
+                    return crate::resource::hold_for_repair(resource)
+                        .map_or(MakeOutcome::Failed, MakeOutcome::Deferred);
+                }
                 Err(false) => {
                     return match (crate::resource::buffer_bytes(resource), desc) {
                         (Some((data, len)), Some(desc)) => {

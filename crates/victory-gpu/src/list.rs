@@ -857,61 +857,74 @@ fn unlike(dst: This, src: This) -> bool {
 #[cfg(windows)]
 pub(crate) static SELF_COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Records a host `CopyResource` between `src` and `dst`, tracking state transitions
+/// and title GPU texture writes so open worker uploads yield safely.
+#[cfg(windows)]
+pub(crate) fn record_copy_resource(list: &crate::host::HostList, dst: This, src: This) -> bool {
+    let Some(to) = crate::resource::host_resource(dst) else {
+        return false;
+    };
+    let Some(from) = crate::resource::host_resource(src) else {
+        return false;
+    };
+    if unlike(dst, src) {
+        return true;
+    }
+    // Two title textures over the same memory have one host
+    // texture between them: the copy would be of that texture onto
+    // itself, which the host does not allow, and it would change
+    // nothing. It was recorded all the same, with the texture left
+    // in the source state as the copy's destination (run 205's
+    // debug layer: "CopyResource with its destination in the
+    // COPY_SOURCE state", 37 times, a 2560x1440 depth texture).
+    // Only the two state changes and the copy are left out: what
+    // is noted of the textures stays as it was. After
+    // triippywhale 6e502b3b.
+    let same = windows::core::Interface::as_raw(to) == windows::core::Interface::as_raw(from);
+    // A source the title fills itself is uploaded first (upstream
+    // PR #671): a copy read whatever the host texture held.
+    if crate::texture::title_written(from) {
+        crate::texture::upload(list, src, from);
+    }
+    // Depth textures shaders also write: what they wrote, first.
+    list.twin_use(dst, false, true);
+    list.twin_use(src, false, false);
+    // A destination made level by level gets its levels' memory
+    // ahead of this list (`crate::tiles`).
+    crate::texture::card_writes(list, dst, to, None);
+    crate::texture::host_written(dst);
+    if same {
+        SELF_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::info!(
+                ?dst,
+                ?src,
+                "a copy between two title textures that share one host texture is left out: the first one"
+            );
+        });
+        return true;
+    }
+    list.note_gpu_texture_write(dst as usize);
+    ensure_state(list, dst, COPY_DEST);
+    ensure_state(list, src, COPY_SOURCE);
+    #[cfg(feature = "diagnostics")]
+    list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
+    // SAFETY: an open list and live textures.
+    unsafe { list.list.CopyResource(to, from) };
+    true
+}
+
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
     #[cfg(windows)]
     {
         let Some(list) = host_list(this) else {
             return;
         };
-        if let (Some(to), Some(from)) = (
-            crate::resource::host_resource(dst),
-            crate::resource::host_resource(src),
-        ) {
-            if unlike(dst, src) {
-                return;
-            }
-            // Two title textures over the same memory have one host
-            // texture between them: the copy would be of that texture onto
-            // itself, which the host does not allow, and it would change
-            // nothing. It was recorded all the same, with the texture left
-            // in the source state as the copy's destination (run 205's
-            // debug layer: "CopyResource with its destination in the
-            // COPY_SOURCE state", 37 times, a 2560x1440 depth texture).
-            // Only the two state changes and the copy are left out: what
-            // is noted of the textures stays as it was. After
-            // triippywhale 6e502b3b.
-            let same = windows::core::Interface::as_raw(to) == windows::core::Interface::as_raw(from);
-            // A source the title fills itself is uploaded first (upstream
-            // PR #671): a copy read whatever the host texture held.
-            if crate::texture::title_written(from) {
-                crate::texture::upload(list, src, from);
-            }
-            // Depth textures shaders also write: what they wrote, first.
-            list.twin_use(dst, false, true);
-            list.twin_use(src, false, false);
-            // A destination made level by level gets its levels' memory
-            // ahead of this list (`crate::tiles`).
-            crate::texture::card_writes(list, dst, to, None);
-            crate::texture::host_written(dst);
-            if same {
-                SELF_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                static ONCE: std::sync::Once = std::sync::Once::new();
-                ONCE.call_once(|| {
-                    tracing::info!(
-                        ?dst,
-                        ?src,
-                        "a copy between two title textures that share one host texture is left out: the first one"
-                    );
-                });
-                return;
-            }
-            ensure_state(list, dst, COPY_DEST);
-            ensure_state(list, src, COPY_SOURCE);
-            #[cfg(feature = "diagnostics")]
-            list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
-            // SAFETY: an open list and live textures.
-            unsafe { list.list.CopyResource(to, from) };
-        } else if let (Some((to, a)), Some((from, b))) = (
+        if record_copy_resource(list, dst, src) {
+            return;
+        }
+        if let (Some((to, a)), Some((from, b))) = (
             crate::resource::buffer_bytes(dst),
             crate::resource::buffer_bytes(src),
         ) {
@@ -1059,6 +1072,7 @@ extern "system" fn copy_texture_region(
             SELF_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return;
         }
+        list.note_gpu_texture_write(dst.resource as usize);
         ensure_state(list, dst.resource, COPY_DEST);
         let mut to_location = dst;
         to_location.resource = to.as_raw().cast_const().cast();
@@ -1215,6 +1229,7 @@ extern "system" fn resolve(
         crate::texture::card_writes(list, dst, to, Some(dst_sub));
         ensure_state(list, dst, RESOLVE_DEST);
         ensure_state(list, src, RESOLVE_SOURCE);
+        list.note_gpu_texture_write(dst as usize);
         crate::texture::host_written(dst);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("resolve {src:?} to {dst:?} format {format}"));

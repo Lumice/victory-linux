@@ -227,6 +227,11 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     const TARGET_OR_UNORDERED: u32 = 0x4 | 0x8;
     const COPY_DEST: u32 = 0x400;
     const COPY_SOURCE: u32 = 0x800;
+    let gen_before = if crate::heap_worker::in_worker() {
+        gpu_write_gen(placed as usize)
+    } else {
+        0
+    };
     let (Some(to), Some(from)) = (
         crate::resource::host_resource(placed),
         crate::resource::host_resource(source),
@@ -389,6 +394,9 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         && before & TARGET_OR_UNORDERED != 0
     {
         crate::list::ensure_state(list, source, before);
+    }
+    if crate::heap_worker::in_worker() {
+        crate::heap_worker::note_worker_upload(placed, true, gen_before);
     }
     true
 }
@@ -668,6 +676,29 @@ pub(crate) fn host_wrote(resource: usize) -> bool {
         .is_some_and(|set| set.contains(&resource))
 }
 
+static SUBMITTED_GPU_WRITE_GENS: Mutex<Option<std::collections::HashMap<usize, u64>>> =
+    Mutex::new(None);
+
+/// Remember that title command lists submitted GPU writes to these textures.
+/// Any open worker upload list still holding an older host-side copy for one
+/// of them must yield rather than overwrite the newer GPU contents later.
+pub(crate) fn note_submitted_gpu_writes(resources: &[usize]) {
+    if resources.is_empty() {
+        return;
+    }
+    let mut map = SUBMITTED_GPU_WRITE_GENS.lock().unwrap_or_else(|e| e.into_inner());
+    let map = map.get_or_insert_with(std::collections::HashMap::new);
+    for &resource in resources {
+        *map.entry(resource).or_insert(0) += 1;
+    }
+}
+
+/// Current submitted GPU-write generation for `resource`.
+pub(crate) fn gpu_write_gen(resource: usize) -> u64 {
+    let map = SUBMITTED_GPU_WRITE_GENS.lock().unwrap_or_else(|e| e.into_inner());
+    map.as_ref().and_then(|m| m.get(&resource).copied()).unwrap_or(0)
+}
+
 /// The title released a resource.
 pub(crate) fn forget(resource: usize) {
     let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
@@ -685,6 +716,10 @@ pub(crate) fn forget(resource: usize) {
     if let Some(through) = through.as_mut() {
         through.remove(&resource);
     }
+    let mut gens = SUBMITTED_GPU_WRITE_GENS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(gens) = gens.as_mut() {
+        gens.remove(&resource);
+    }
 }
 
 /// Whether `resource`'s host copy takes its contents from title memory:
@@ -700,6 +735,11 @@ pub(crate) fn title_written(texture: &ID3D12Resource) -> bool {
 /// submission if the memory changed. Leaves the texture in the copy
 /// destination state.
 pub(crate) fn upload(list: &HostList, resource: This, texture: &ID3D12Resource) {
+    let gen_before = if crate::heap_worker::in_worker() {
+        gpu_write_gen(resource as usize)
+    } else {
+        0
+    };
     let host_written = HOST_WRITTEN
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -804,6 +844,9 @@ pub(crate) fn upload(list: &HostList, resource: This, texture: &ID3D12Resource) 
         };
         // SAFETY: an open list; both locations name live resources.
         unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+    }
+    if crate::heap_worker::in_worker() {
+        crate::heap_worker::note_worker_upload(resource, false, gen_before);
     }
     // When the list is submitted, its copy takes what the staging buffer
     // holds by then: noted before the check below, which sets `dirty`

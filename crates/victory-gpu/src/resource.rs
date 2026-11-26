@@ -1196,6 +1196,8 @@ pub(crate) struct Held(This);
 // and released via `object::release_boxed::<Resource>`.
 #[cfg(windows)]
 unsafe impl Send for Held {}
+#[cfg(windows)]
+unsafe impl Sync for Held {}
 
 #[cfg(windows)]
 impl Clone for Held {
@@ -1292,6 +1294,13 @@ pub(crate) fn is_ahead_pending(this: This) -> bool {
 pub(crate) struct RepairHold(Held);
 
 #[cfg(windows)]
+impl RepairHold {
+    pub(crate) fn ptr(&self) -> This {
+        self.0.ptr()
+    }
+}
+
+#[cfg(windows)]
 impl Drop for RepairHold {
     fn drop(&mut self) {
         resource(self.0.ptr())
@@ -1309,6 +1318,26 @@ pub(crate) fn hold_for_repair(this: This) -> Option<RepairHold> {
     let all = textures();
     let held = (all.contains(&(this as usize)) && crate::object::add_ref_alive(this))
         .then(|| Held(this))?;
+    resource(held.ptr())
+        .host
+        .pending_repairs
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    Some(RepairHold(held))
+}
+
+/// Acquires a [`RepairHold`] on `addr` only if it is a live title texture
+/// currently marked `ahead_pending`.
+#[cfg(windows)]
+pub(crate) fn hold_ahead_pending_for_repair(addr: usize) -> Option<RepairHold> {
+    let this = addr as This;
+    if !is_ahead_pending(this) {
+        return None;
+    }
+    let all = textures();
+    let held = (all.contains(&addr)
+        && is_ahead_pending(this)
+        && crate::object::add_ref_alive(this))
+    .then(|| Held(this))?;
     resource(held.ptr())
         .host
         .pending_repairs

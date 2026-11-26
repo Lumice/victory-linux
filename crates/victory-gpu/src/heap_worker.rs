@@ -41,11 +41,31 @@ use crate::object::This;
 thread_local! {
     static IN_WORKER: Cell<bool> = const { Cell::new(false) };
     static WORKER_MADE: RefCell<Vec<crate::resource::Held>> = const { RefCell::new(Vec::new()) };
+    static WORKER_UPLOADS: RefCell<Vec<(crate::resource::Held, bool, u64)>> =
+        const { RefCell::new(Vec::new()) };
 }
 
 /// Whether this thread is currently executing a worker pass (`heap_worker`).
 pub(crate) fn in_worker() -> bool {
     IN_WORKER.get()
+}
+
+/// Records an upload or alias copy added to the worker's currently open list so
+/// submission can check whether a title GPU write superseded it before the list
+/// ran.
+pub(crate) fn note_worker_upload(this: This, is_alias: bool, gpu_write_gen: u64) {
+    if !IN_WORKER.get() {
+        return;
+    }
+    WORKER_UPLOADS.with(|u| {
+        let mut uploads = u.borrow_mut();
+        if let Some(entry) = uploads.iter_mut().find(|(h, _, _)| h.ptr() == this) {
+            entry.1 = is_alias;
+            entry.2 = entry.2.min(gpu_write_gen);
+        } else if let Some(held) = crate::resource::hold(this) {
+            uploads.push((held, is_alias, gpu_write_gen));
+        }
+    });
 }
 
 /// Records a texture whose host copy was created by the worker during the
@@ -61,6 +81,7 @@ pub(crate) fn note_made_texture(this: This) {
 /// Clears any thread-local `WORKER_MADE` textures if a worker iteration did not
 /// attach them to a `Batch` before returning or continuing.
 pub(crate) fn abandon_worker_made() {
+    WORKER_UPLOADS.with(|u| u.borrow_mut().clear());
     let made = WORKER_MADE.with(|m| std::mem::take(&mut *m.borrow_mut()));
     for held in made {
         crate::resource::clear_ahead_pending(held.ptr());
@@ -116,6 +137,9 @@ pub(crate) struct HeldHeap(This);
 // SAFETY: a reference counted title object, of which only the count and the
 // parts behind locks are touched.
 unsafe impl Send for HeldHeap {}
+// SAFETY: methods on the underlying heap synchronize internally and its COM
+// refcount uses atomics.
+unsafe impl Sync for HeldHeap {}
 
 impl HeldHeap {
     pub(crate) fn new(heap: &Heap) -> Self {
@@ -151,6 +175,7 @@ struct Ready {
     list: HostList,
     publish: Vec<Publish>,
     made_textures: Vec<crate::resource::Held>,
+    uploads: Vec<(crate::resource::Held, bool, u64)>,
     _heap: HeldHeap,
 }
 // SAFETY: D3D12 objects are free-threaded; the list is closed and touched
@@ -180,6 +205,7 @@ pub(crate) struct Batch {
     list: Option<HostList>,
     publish: Vec<Publish>,
     made_textures: Vec<crate::resource::Held>,
+    uploads: Vec<(crate::resource::Held, bool, u64)>,
     bytes: u64,
     began: std::time::Instant,
 }
@@ -191,6 +217,7 @@ impl Batch {
             list: None,
             publish: Vec::new(),
             made_textures: Vec::new(),
+            uploads: Vec::new(),
             bytes: 0,
             began: std::time::Instant::now(),
         }
@@ -210,6 +237,7 @@ impl Batch {
     /// until this batch is submitted.
     pub(crate) fn take_worker_made(&mut self) {
         WORKER_MADE.with(|m| self.made_textures.extend(m.borrow_mut().drain(..)));
+        WORKER_UPLOADS.with(|u| self.uploads.extend(u.borrow_mut().drain(..)));
     }
 
     /// Slot `index` (its record at `handle`, then with `key`) shows its
@@ -246,6 +274,8 @@ impl Batch {
         self.bytes = 0;
         let publish = std::mem::take(&mut self.publish);
         let made_textures = std::mem::take(&mut self.made_textures);
+        let mut uploads = std::mem::take(&mut self.uploads);
+        WORKER_UPLOADS.with(|u| uploads.extend(u.borrow_mut().drain(..)));
         let Some(list) = self.list.take() else {
             for held in made_textures {
                 crate::resource::clear_ahead_pending(held.ptr());
@@ -263,6 +293,7 @@ impl Batch {
             list,
             publish,
             made_textures,
+            uploads,
             _heap: heap,
         });
     }
@@ -308,6 +339,52 @@ pub(crate) fn publish_pending(
     }
     for r in pending.0 {
         let ready_heap = r._heap;
+        let superseded = r.uploads.iter().any(|(h, _, rec_gen)| {
+            crate::texture::gpu_write_gen(h.ptr() as usize) > *rec_gen
+        });
+        if superseded {
+            let mut survivor_list: Option<HostList> = None;
+            for (h, is_alias, rec_gen) in r.uploads {
+                let tex = h.ptr();
+                if crate::texture::gpu_write_gen(tex as usize) > rec_gen {
+                    held_guards.push(h);
+                    continue;
+                }
+                if survivor_list.is_none() {
+                    survivor_list = crate::list::fresh_list();
+                }
+                let Some(fl) = survivor_list.as_ref() else {
+                    held_guards.push(h);
+                    continue;
+                };
+                if is_alias {
+                    if let Some(src) = crate::resource::alias_of(tex) {
+                        let _ = crate::texture::alias(fl, tex, src);
+                    }
+                } else if let Some(ht) = crate::resource::host_copy(tex)
+                    && crate::texture::title_written(&ht.texture)
+                {
+                    let was_staged = crate::texture::is_staged(tex);
+                    crate::texture::upload(fl, tex, &ht.texture);
+                    if !was_staged {
+                        crate::texture::unstage(tex);
+                    }
+                }
+                crate::list::ensure_state(fl, tex, 0xC0);
+                held_guards.push(h);
+            }
+            if let Some(fl) = survivor_list {
+                fl.refresh_textures_ahead();
+                fl.close();
+                lists.push(fl);
+            }
+            crate::list::recycle(vec![crate::list::Detached::ours(r.list)], &[0]);
+        } else {
+            for (h, _, _) in r.uploads {
+                held_guards.push(h);
+            }
+            lists.push(r.list);
+        }
         for p in r.publish {
             let publish_heap = if p.heap == ready_heap.0 as usize {
                 None
@@ -327,7 +404,6 @@ pub(crate) fn publish_pending(
             }
         }
         heap_guards.push(ready_heap);
-        lists.push(r.list);
     }
     (lists, held_guards, heap_guards)
 }
@@ -1394,5 +1470,348 @@ mod tests {
             crate::resource::test_release_resource(tex);
         }
         crate::descriptor::test_release_heap(vh);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn worker_open_upload_yields_to_title_gpu_write_and_retains_repairs_and_heaps() {
+        use victory_shader::{ResourceType, RootType, UsedResource};
+        use windows::Win32::Graphics::Direct3D12::*;
+
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+
+        // Drain any leftover pending work from prior tests so assertions remain isolated.
+        let leftover = take_pending();
+        if !leftover.is_empty() {
+            let (lists, guards, heap_guards) = publish_pending(leftover);
+            let order: Vec<usize> = (0..lists.len()).collect();
+            crate::list::recycle(
+                lists.into_iter().map(crate::list::Detached::ours).collect(),
+                &order,
+            );
+            drop((guards, heap_guards));
+        }
+
+        // (a) Open worker upload batch holds both `tex_overwritten` (0x11) and
+        // `tex_survivor` (0x77). While that batch list is still open, a title
+        // GPU copy writes 0xCC into `tex_overwritten` and executes. When the
+        // worker batch later flushes and the next submission runs, the
+        // superseded list must yield so `tex_overwritten` keeps 0xCC while
+        // `tex_survivor` still receives its 0x77 worker upload.
+        let vh_a = crate::descriptor::test_create_heap(0, 4, 0, 0);
+        let heap_a = crate::descriptor::heap(vh_a);
+
+        let tex_src =
+            crate::resource::test_filled_texture(4, 4, DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32);
+        let tex_overwritten =
+            crate::resource::test_filled_texture(4, 4, DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32);
+        let tex_survivor =
+            crate::resource::test_filled_texture(4, 4, DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32);
+        // SAFETY: each 4x4 RGBA8 filled texture backs at least 64 bytes.
+        unsafe {
+            std::ptr::write_bytes(crate::resource::test_texture_data(tex_src), 0xCC, 64);
+            std::ptr::write_bytes(crate::resource::test_texture_data(tex_overwritten), 0x11, 64);
+            std::ptr::write_bytes(crate::resource::test_texture_data(tex_survivor), 0x77, 64);
+        }
+
+        let ht_src = crate::resource::host_copy(tex_src).expect("src host copy");
+        let list_src = host.new_list().expect("src upload list");
+        crate::texture::upload(&list_src, tex_src, &ht_src.texture);
+        crate::list::ensure_state(&list_src, tex_src, 0xC0);
+        list_src.refresh_textures_ahead();
+        list_src.close();
+        host.execute(&[&list_src]);
+
+        let ht_over = crate::resource::host_copy(tex_overwritten).expect("overwritten host copy");
+        let ht_surv = crate::resource::host_copy(tex_survivor).expect("survivor host copy");
+        let open_batch = with_worker_scope(|| {
+            let mut batch = Batch::new(heap_a);
+            let list = batch.list().expect("worker upload list");
+            crate::texture::upload(list, tex_overwritten, &ht_over.texture);
+            crate::texture::upload(list, tex_survivor, &ht_surv.texture);
+            crate::list::ensure_state(list, tex_overwritten, 0xC0);
+            crate::list::ensure_state(list, tex_survivor, 0xC0);
+            batch.take_worker_made();
+            batch
+        });
+
+        // Title GPU copy runs while `open_batch` is still open (unflushed).
+        let list_gpu = host.new_list().expect("title gpu write list");
+        assert!(
+            crate::list::record_copy_resource(&list_gpu, tex_overwritten, tex_src),
+            "title GPU copy_resource into tex_overwritten must succeed"
+        );
+        crate::list::ensure_state(&list_gpu, tex_overwritten, 0xC0);
+        list_gpu.close();
+        host.execute(&[&list_gpu]);
+
+        // Now worker closes/flushes its open list into READY, and the next submission runs.
+        drop(open_batch);
+        let list_next = host.new_list().expect("subsequent submission list");
+        list_next.close();
+        host.execute(&[&list_next]);
+        // SAFETY: live device query after superseded worker flush + survivor execution.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+
+        let assert_tex_bytes = |tex: This, expected: u8, label: &str| {
+            let readback_heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_READBACK,
+                ..Default::default()
+            };
+            let readback_desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: 1024,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut readback: Option<ID3D12Resource> = None;
+            // SAFETY: creating a plain 1 KiB readback buffer on the live host device.
+            unsafe {
+                host.device
+                    .CreateCommittedResource(
+                        &readback_heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &readback_desc,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        None,
+                        &mut readback,
+                    )
+                    .expect("create readback buffer");
+            }
+            let readback = readback.expect("readback buffer");
+            let host_img = crate::resource::host_resource(tex).expect("host image");
+            let (_, before) = crate::resource::host_transition(tex, 0x800).expect("transition");
+            let back = host.new_list().expect("readback list");
+            let dst = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some(readback.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                            Width: 4,
+                            Height: 4,
+                            Depth: 1,
+                            RowPitch: 256,
+                        },
+                    },
+                },
+            };
+            let src = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some(host_img.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            // SAFETY: open command list, live resources, valid 4x4 RGBA8 layout.
+            unsafe {
+                back.list.ResourceBarrier(&[crate::host::transition(
+                    host_img,
+                    D3D12_RESOURCE_STATES(before as i32),
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                back.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+            }
+            back.close();
+            host.execute(&[&back]);
+            // SAFETY: host.execute waited for GPU completion.
+            assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+            let mut mapped = std::ptr::null_mut();
+            // SAFETY: 1024-byte readback buffer mapped after fence wait.
+            let bytes = unsafe {
+                readback
+                    .Map(0, Some(&D3D12_RANGE { Begin: 0, End: 1024 }), Some(&mut mapped))
+                    .expect("map readback");
+                std::slice::from_raw_parts(mapped.cast::<u8>(), 1024)
+            };
+            for row in 0..4 {
+                let at = row * 256;
+                assert!(
+                    bytes[at..at + 16].iter().all(|&b| b == expected),
+                    "{label} row {row} expected {expected:#x}, got {:02x?}",
+                    &bytes[at..at + 16]
+                );
+            }
+            // SAFETY: mapped with empty write range; unmap readback before drop.
+            unsafe { readback.Unmap(0, None) };
+            std::mem::forget(dst.pResource);
+            std::mem::forget(src.pResource);
+        };
+
+        assert_tex_bytes(tex_overwritten, 0xCC, "tex_overwritten must retain GPU copy 0xCC");
+        assert_tex_bytes(tex_survivor, 0x77, "tex_survivor must receive worker upload 0x77");
+
+        for tex in [tex_src, tex_overwritten, tex_survivor] {
+            crate::resource::test_release_resource(tex);
+        }
+        crate::descriptor::test_release_heap(vh_a);
+
+        // (b) `mirror_for_draw` + `TEST_AFTER_MIRROR_FOR_DRAW_HOOK` mid-call publication +
+        // `test_release_resource(tex_dying)`: `RepairHold` returned by `mirror_for_draw`
+        // keeps `tex_dying` alive into `readable_deferred` and until list reset.
+        let vh_b = crate::descriptor::test_create_heap(0, 4, 0, 0);
+        let heap_b = crate::descriptor::heap(vh_b);
+        let h_dying = heap_b.handle(0).expect("slot 0");
+        let _ = heap_b.host().expect("host heap b");
+        let tex_dying =
+            crate::resource::test_filled_texture(4, 4, DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32);
+        // SAFETY: 4x4 RGBA8 filled texture backs at least 64 bytes.
+        unsafe { std::ptr::write_bytes(crate::resource::test_texture_data(tex_dying), 0x55, 64) };
+        crate::descriptor::create_srv(std::ptr::null(), tex_dying, std::ptr::null(), h_dying);
+
+        with_worker_scope(|| {
+            let mut batch = Batch::new(heap_b);
+            let list = batch.list().expect("worker list b");
+            let ht = crate::resource::host_copy(tex_dying).expect("host copy dying");
+            crate::texture::upload(list, tex_dying, &ht.texture);
+            batch.take_worker_made();
+            let (_, key_dying) = crate::descriptor::view_and_key(h_dying).expect("view dying");
+            batch.publish(0, h_dying, key_dying, crate::resource::hold(tex_dying));
+        });
+
+        let tex_dying_addr = tex_dying as usize;
+        let race_ran = Arc::new(AtomicBool::new(false));
+        let race_ran_hook = Arc::clone(&race_ran);
+        crate::descriptor::host::set_test_after_mirror_for_draw_hook(Some(Arc::new(move |slot| {
+            if slot == 0 && !race_ran_hook.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                let pending = take_pending();
+                let (lists, guards, heap_guards) = publish_pending(pending);
+                if let Some(h) = crate::host::host() {
+                    let refs: Vec<&HostList> = lists.iter().collect();
+                    h.execute(&refs);
+                }
+                let order: Vec<usize> = (0..lists.len()).collect();
+                crate::list::recycle(
+                    lists.into_iter().map(crate::list::Detached::ours).collect(),
+                    &order,
+                );
+                drop((guards, heap_guards));
+                crate::resource::test_release_resource(tex_dying_addr as This);
+            }
+        })));
+
+        let used_srv = [UsedResource {
+            kind: ResourceType::Srv,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 0,
+            slot: 0,
+        }];
+        let list_b = host.new_list().expect("draw list b");
+        let mut state_b = crate::draw::State::default();
+        state_b.set_heaps(&[vh_b]);
+        state_b.set_table(false, 0, h_dying);
+        state_b.tables(&list_b, &used_srv, &[], false);
+        crate::descriptor::host::set_test_after_mirror_for_draw_hook(None);
+
+        assert!(race_ran.load(std::sync::atomic::Ordering::Acquire), "mirror hook must run");
+        assert!(
+            crate::resource::hold(tex_dying).is_some(),
+            "RepairHold deferred onto list_b must keep tex_dying alive across mid-call release"
+        );
+        list_b.close();
+        host.execute(&[&list_b]);
+        // SAFETY: live device query after deferred repair execution.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+
+        state_b.tables_done();
+        drop(list_b);
+        assert!(
+            crate::resource::hold(tex_dying).is_none(),
+            "tex_dying must release cleanly once list_b carrying RepairHold is dropped"
+        );
+        crate::descriptor::test_release_heap(vh_b);
+
+        // (c1) Sole `HeldHeap` retention across `publish_pending` until guards drop.
+        let vh_c1 = crate::descriptor::test_create_heap(0, 4, 0, 0);
+        let heap_c1 = crate::descriptor::heap(vh_c1);
+        let _ = heap_c1.host().expect("host heap c1");
+        let h_c1 = heap_c1.handle(0).expect("slot c1");
+        let tex_c1 =
+            crate::resource::test_filled_texture(4, 4, DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32);
+        // SAFETY: 4x4 RGBA8 filled texture backs at least 64 bytes.
+        unsafe { std::ptr::write_bytes(crate::resource::test_texture_data(tex_c1), 0x22, 64) };
+        crate::descriptor::create_srv(std::ptr::null(), tex_c1, std::ptr::null(), h_c1);
+        with_worker_scope(|| {
+            let mut batch = Batch::new(heap_c1);
+            let list = batch.list().expect("worker list c1");
+            let ht = crate::resource::host_copy(tex_c1).expect("host copy c1");
+            crate::texture::upload(list, tex_c1, &ht.texture);
+            batch.take_worker_made();
+            let (_, key_c1) = crate::descriptor::view_and_key(h_c1).expect("view c1");
+            batch.publish(0, h_c1, key_c1, None);
+        });
+        crate::descriptor::test_release_heap(vh_c1);
+        assert!(
+            HeldHeap::from_alive(vh_c1).is_some(),
+            "Ready._heap must hold sole COM ref after title releases vh_c1"
+        );
+        let (lists_c1, guards_c1, heap_guards_c1) = publish_pending(take_pending());
+        assert!(!heap_guards_c1.is_empty());
+        assert!(
+            HeldHeap::from_alive(vh_c1).is_some(),
+            "publish_pending heap_guards must keep sole HeldHeap alive before submission settles"
+        );
+        let refs_c1: Vec<&HostList> = lists_c1.iter().collect();
+        host.execute(&refs_c1);
+        let order_c1: Vec<usize> = (0..lists_c1.len()).collect();
+        crate::list::recycle(
+            lists_c1.into_iter().map(crate::list::Detached::ours).collect(),
+            &order_c1,
+        );
+        drop((guards_c1, heap_guards_c1));
+        assert!(
+            HeldHeap::from_alive(vh_c1).is_none(),
+            "sole HeldHeap must drop once submission guards are released"
+        );
+        crate::resource::test_release_resource(tex_c1);
+
+        // (c2) End-to-end `execute_late` -> `Sent::ahead_lease` -> `Flight::ahead_lease` -> `land()`.
+        let vh_c2 = crate::descriptor::test_create_heap(0, 4, 0, 0);
+        let heap_c2 = crate::descriptor::heap(vh_c2);
+        let _ = heap_c2.host().expect("host heap c2");
+        let h_c2 = heap_c2.handle(0).expect("slot c2");
+        let tex_c2 =
+            crate::resource::test_filled_texture(4, 4, DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32);
+        // SAFETY: 4x4 RGBA8 filled texture backs at least 64 bytes.
+        unsafe { std::ptr::write_bytes(crate::resource::test_texture_data(tex_c2), 0x44, 64) };
+        crate::descriptor::create_srv(std::ptr::null(), tex_c2, std::ptr::null(), h_c2);
+        with_worker_scope(|| {
+            let mut batch = Batch::new(heap_c2);
+            let list = batch.list().expect("worker list c2");
+            let ht = crate::resource::host_copy(tex_c2).expect("host copy c2");
+            crate::texture::upload(list, tex_c2, &ht.texture);
+            batch.take_worker_made();
+            let (_, key_c2) = crate::descriptor::view_and_key(h_c2).expect("view c2");
+            batch.publish(0, h_c2, key_c2, None);
+        });
+        crate::descriptor::test_release_heap(vh_c2);
+        assert!(
+            HeldHeap::from_alive(vh_c2).is_some(),
+            "Ready._heap must hold sole COM ref before execute_late"
+        );
+        let list_c2 = host.new_list().expect("late list c2");
+        list_c2.close();
+        host.execute_late(vec![crate::list::Detached::ours(list_c2)], vec![0]);
+        host.execute(&[]);
+        // SAFETY: live device query after settling execute_late flight and landing ahead_lease.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+        assert!(
+            HeldHeap::from_alive(vh_c2).is_none(),
+            "Flight::ahead_lease must drop once flight settles and land() recycles it"
+        );
+        crate::resource::test_release_resource(tex_c2);
     }
 }

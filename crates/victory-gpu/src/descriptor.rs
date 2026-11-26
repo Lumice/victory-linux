@@ -822,6 +822,14 @@ impl View {
         crate::resource::is_ahead_pending(r).then_some(r as usize)
     }
 
+    /// Acquires a [`crate::resource::RepairHold`] when this view names a live
+    /// worker-created texture still awaiting upload submission.
+    #[cfg(windows)]
+    pub(crate) fn hold_ahead_pending_for_repair(&self) -> Option<crate::resource::RepairHold> {
+        let addr = self.ahead_pending_texture()?;
+        crate::resource::hold_ahead_pending_for_repair(addr)
+    }
+
     /// The texture object the view is of, if that texture has no host copy
     /// yet (`crate::resource::host_waits`): a slot written with such a
     /// view is left null until the texture is first used.

@@ -2859,6 +2859,8 @@ struct Deferred {
     /// indirect arguments; 0 if none. It stays readable until the next
     /// clamp into it ([`HostList::indirect_state`]).
     indirect_readable: usize,
+    /// Title textures written on the GPU by commands recorded in this list.
+    gpu_texture_writes: Vec<usize>,
 }
 
 impl Deferred {
@@ -3337,6 +3339,8 @@ struct Sent {
     writes: Vec<(usize, crate::queue::Written, usize)>,
     /// Worker upload lists ordered ahead of this submission's runs.
     ahead: Vec<HostList>,
+    /// Host references retained for `ahead` until this flight lands.
+    ahead_lease: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 /// A submission on the card that has not been waited for ([`late`]): its
@@ -3350,6 +3354,7 @@ struct Flight {
     order: Vec<usize>,
     card: Option<CardPlan>,
     back: Vec<Declared>,
+    ahead_lease: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 /// One thing in the line of what waits for the card, in order.
@@ -3379,7 +3384,11 @@ struct Line {
     /// Host lists of settled flights, reset and given back outside the
     /// submission lock ([`land`]: a settle may run under a caller's own
     /// locks).
-    landed: Vec<(Vec<crate::list::Detached>, Vec<usize>)>,
+    landed: Vec<(
+        Vec<crate::list::Detached>,
+        Vec<usize>,
+        Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    )>,
     /// With [`relay`]: the bottom-of-pipe writes of the flights being
     /// landed (taken out of `line`, not done yet), for [`late_met`].
     in_hand: Vec<(usize, crate::queue::Written, usize)>,
@@ -4115,8 +4124,9 @@ pub(crate) fn settle_for_fence() {
 /// a queue does for the lists it ran (`crate::list::recycle`).
 fn land() {
     let landed = std::mem::take(&mut line().landed);
-    for (lists, order) in landed {
+    for (lists, order, lease) in landed {
         crate::list::recycle(lists, &order);
+        drop(lease);
     }
 }
 
@@ -5873,7 +5883,7 @@ impl Host {
                     if let Some(card) = flight.card {
                         self.card_done(card);
                     }
-                    landed.push((flight.lists, flight.order));
+                    landed.push((flight.lists, flight.order, flight.ahead_lease));
                 }
                 Late::Write(at, what, bytes) => what.write(at as *mut u8, bytes),
                 Late::Signal(fence, value) => crate::fence::set(fence as crate::object::This, value),
@@ -6080,6 +6090,7 @@ impl Host {
         // yet (`crate::queue::behind`).
         crate::queue::before_sync();
         let _ = self.submit(runs, false);
+        land();
     }
 
     /// A queue's submission with [`late`]: the host lists `lists`, taken
@@ -6123,6 +6134,7 @@ impl Host {
                 order,
                 card: sent.card,
                 back: sent.back,
+                ahead_lease: sent.ahead_lease,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
             *flying >= late_most()
@@ -6170,6 +6182,7 @@ impl Host {
                 order: ahead_order,
                 card: sent.card,
                 back: sent.back,
+                ahead_lease: sent.ahead_lease,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
         }
@@ -6177,6 +6190,7 @@ impl Host {
         LINE_MOVED.notify_one();
         RELAY_MOVED.notify_one();
         drop(submitted);
+        land();
         number
     }
 
@@ -6194,7 +6208,12 @@ impl Host {
     /// the merge writes the copies' CPU side, which a flight still on the
     /// card may be writing too.
     fn settle(&self, submitted: &mut u64, why: usize) {
+        #[cfg(not(test))]
         if !late() {
+            return;
+        }
+        #[cfg(test)]
+        if !late() && line().line.is_empty() {
             return;
         }
         if relay() {
@@ -6308,7 +6327,7 @@ impl Host {
                         if let Some(card) = flight.card {
                             self.card_done(card);
                         }
-                        landed.push((flight.lists, flight.order));
+                        landed.push((flight.lists, flight.order, flight.ahead_lease));
                     }
                     Late::Write(at, what, bytes) => what.write(at as *mut u8, bytes),
                     Late::Signal(fence, value) => crate::fence::set(fence as crate::object::This, value),
@@ -6387,8 +6406,16 @@ impl Host {
             SWEPT.store(now_ms(), Ordering::Relaxed);
         }
         let behind = late && flying();
-        let (ahead_lists, _ahead_held, _ahead_heaps) =
+        let (ahead_lists, ahead_held, ahead_heaps) =
             crate::heap_worker::publish_pending(pending_ahead);
+        let ahead_lease: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>> =
+            (!ahead_held.is_empty() || !ahead_heaps.is_empty())
+                .then(|| std::sync::Arc::new((ahead_held, ahead_heaps)) as _);
+        let gpu_writes: Vec<usize> = runs
+            .iter()
+            .flat_map(|list| list.gpu_texture_writes())
+            .collect();
+        crate::texture::note_submitted_gpu_writes(&gpu_writes);
         let all_runs: Vec<&HostList>;
         let runs: &[&HostList] = if ahead_lists.is_empty() {
             runs
@@ -6459,7 +6486,6 @@ impl Host {
         }
         batch.flush();
         crate::watch::ask_once_end();
-        drop((_ahead_held, _ahead_heaps));
         // The snapshots of the ranges shaders may write, if they were left
         // for now (`crate::shadow::wide_back`): the refreshes are done, the
         // lists have not gone to the card.
@@ -6514,6 +6540,7 @@ impl Host {
                 back,
                 writes,
                 ahead: ahead_lists,
+                ahead_lease,
             };
             working(was_working);
             return Some((submitted, sent));
@@ -6680,6 +6707,7 @@ impl Host {
                 &order,
             );
         }
+        drop(ahead_lease);
         working(was_working);
         None
     }
@@ -7619,6 +7647,17 @@ impl HostList {
         }
     }
 
+    pub(crate) fn note_gpu_texture_write(&self, resource: usize) {
+        let mut deferred = self.deferred();
+        if !deferred.gpu_texture_writes.contains(&resource) {
+            deferred.gpu_texture_writes.push(resource);
+        }
+    }
+
+    pub(crate) fn gpu_texture_writes(&self) -> Vec<usize> {
+        self.deferred().gpu_texture_writes.clone()
+    }
+
     /// Whether nothing recorded since the list was opened does any work:
     /// no draw or dispatch (the first keeps its pipeline), no copy, clear,
     /// upload or resolve (they defer a step or move a texture's state), no
@@ -7632,7 +7671,8 @@ impl HostList {
                 && deferred.leases.is_empty()
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
-                && deferred.backs.is_empty())
+                && deferred.backs.is_empty()
+                && deferred.gpu_texture_writes.is_empty())
             {
                 return false;
             }

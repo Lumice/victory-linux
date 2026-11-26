@@ -20,6 +20,11 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 use windows_sys::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GetModuleHandleExW,
 };
+use windows_sys::Win32::System::Memory::{
+    MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+    PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
+    PAGE_WRITECOPY, VirtualQuery,
+};
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, GetThreadDescription, OpenThread,
     ResumeThread, SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION,
@@ -156,8 +161,91 @@ pub fn dump_stacks() {
     let _ = stderr.flush();
 }
 
-/// Captures stack bytes `[Rsp..high)` while suspended, resumes immediately, and
-/// unwinds strictly within the snapshot afterwards.
+/// Resumes a suspended thread unconditionally on drop.
+struct SuspendedThread(HANDLE);
+
+impl Drop for SuspendedThread {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was successfully suspended via `SuspendThread`.
+        unsafe {
+            ResumeThread(self.0);
+        }
+    }
+}
+
+fn read_process_bytes(addr: usize, out: &mut [u8]) -> bool {
+    let mut read = 0usize;
+    // SAFETY: `ReadProcessMemory` safely copies from `GetCurrentProcess()` without
+    // raising access violations on unreadable addresses.
+    let ok = unsafe {
+        ReadProcessMemory(
+            GetCurrentProcess(),
+            addr as *const c_void,
+            out.as_mut_ptr().cast(),
+            out.len(),
+            &mut read,
+        )
+    };
+    ok != 0 && read == out.len()
+}
+
+fn is_readable_protection(protect: u32) -> bool {
+    const READABLE_MASK: u32 = PAGE_READONLY
+        | PAGE_READWRITE
+        | PAGE_WRITECOPY
+        | PAGE_EXECUTE_READ
+        | PAGE_EXECUTE_READWRITE
+        | PAGE_EXECUTE_WRITECOPY;
+    (protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0 && (protect & READABLE_MASK) != 0
+}
+
+/// Copies committed, non-guard, readable stack bytes in `[orig_rsp..high)` into
+/// `snapshot_buf`, stopping cleanly at the first guard or uncommitted boundary.
+fn copy_readable_stack(orig_rsp: usize, high: usize, snapshot_buf: &mut [u8]) -> usize {
+    if orig_rsp >= high || snapshot_buf.is_empty() {
+        return 0;
+    }
+    let wanted = (high - orig_rsp).min(snapshot_buf.len());
+    let mut copied = 0usize;
+    while copied < wanted {
+        let cur = orig_rsp.saturating_add(copied);
+        let mut mbi = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: queries virtual memory protection for a range in our process.
+        let got = unsafe {
+            VirtualQuery(
+                cur as *const c_void,
+                &raw mut mbi,
+                size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        if got < size_of::<MEMORY_BASIC_INFORMATION>()
+            || mbi.State != MEM_COMMIT
+            || !is_readable_protection(mbi.Protect)
+        {
+            break;
+        }
+        let region_end = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize);
+        let avail = region_end.saturating_sub(cur).min(wanted - copied);
+        if avail == 0 {
+            break;
+        }
+        let mut region_done = 0usize;
+        while region_done < avail {
+            let chunk_addr = cur + region_done;
+            let step = (4096 - (chunk_addr & 0xFFF)).min(avail - region_done);
+            let dst = &mut snapshot_buf[copied + region_done..copied + region_done + step];
+            if !read_process_bytes(chunk_addr, dst) {
+                return copied + region_done;
+            }
+            region_done += step;
+        }
+        copied += avail;
+    }
+    copied
+}
+
+/// Captures readable stack bytes `[Rsp..high)` while suspended, resumes
+/// immediately, and unwinds strictly within the snapshot afterwards.
 fn frames_of(thread: HANDLE, snapshot_buf: &mut [u8]) -> (Vec<u64>, (i32, i32)) {
     let mut frames = Vec::with_capacity(MAX_FRAMES);
     let mut info: BasicInfo = BasicInfo {
@@ -181,33 +269,54 @@ fn frames_of(thread: HANDLE, snapshot_buf: &mut [u8]) -> (Vec<u64>, (i32, i32)) 
     if status != 0 || info.teb.is_null() {
         return (frames, (0, 0));
     }
-    // SAFETY: the TEB of a live thread of this process: its NT_TIB holds
-    // SAFETY: only reads TEB stack bounds, `CONTEXT`, and copies committed stack
-    // bytes `[Rsp..high)` into preallocated `snapshot_buf` while suspended.
+    // SAFETY: zeroed is a valid `CONTEXT` layout before setting `ContextFlags`.
     let mut context = Aligned(unsafe { std::mem::zeroed() });
     context.0.ContextFlags = CONTEXT_FULL_AMD64;
     let mut got_ctx = false;
     let mut orig_rsp = 0usize;
     let mut copy_len = 0usize;
-    unsafe {
-        if SuspendThread(thread) == u32::MAX {
-            return (frames, (info.priority, info.base_priority));
-        }
-        if GetThreadContext(thread, &mut context.0) != 0 {
+    // SAFETY: suspends `thread` only while reading its context, TEB stack bounds,
+    // and committed readable stack bytes; `_suspended` resumes on scope exit.
+    if unsafe { SuspendThread(thread) } == u32::MAX {
+        return (frames, (info.priority, info.base_priority));
+    }
+    {
+        let _suspended = SuspendedThread(thread);
+        // SAFETY: `thread` is open with `THREAD_GET_CONTEXT`.
+        if unsafe { GetThreadContext(thread, &mut context.0) } != 0 {
             got_ctx = true;
             orig_rsp = context.0.Rsp as usize;
-            // the stack base at +8 and the stack limit at +0x10.
-            let (high, low) = (info.teb.add(1).read(), info.teb.add(2).read());
-            if orig_rsp >= low && orig_rsp < high {
-                copy_len = (high - orig_rsp).min(snapshot_buf.len());
-                std::ptr::copy_nonoverlapping(
-                    orig_rsp as *const u8,
-                    snapshot_buf.as_mut_ptr(),
-                    copy_len,
-                );
+            // Read `NT_TIB::{StackBase (+8), StackLimit (+16)}` fault-safely.
+            let mut tib_bounds = [0u8; 16];
+            if read_process_bytes(
+                (info.teb as usize).saturating_add(size_of::<usize>()),
+                &mut tib_bounds,
+            ) {
+                let high = usize::from_le_bytes([
+                    tib_bounds[0],
+                    tib_bounds[1],
+                    tib_bounds[2],
+                    tib_bounds[3],
+                    tib_bounds[4],
+                    tib_bounds[5],
+                    tib_bounds[6],
+                    tib_bounds[7],
+                ]);
+                let low = usize::from_le_bytes([
+                    tib_bounds[8],
+                    tib_bounds[9],
+                    tib_bounds[10],
+                    tib_bounds[11],
+                    tib_bounds[12],
+                    tib_bounds[13],
+                    tib_bounds[14],
+                    tib_bounds[15],
+                ]);
+                if orig_rsp >= low && orig_rsp < high {
+                    copy_len = copy_readable_stack(orig_rsp, high, snapshot_buf);
+                }
             }
         }
-        ResumeThread(thread);
     }
     if got_ctx {
         unwind_snapshot(context.0, orig_rsp, &snapshot_buf[..copy_len], &mut frames);
@@ -1196,5 +1305,124 @@ mod tests {
         );
         // SAFETY: releases the 2-page reservation.
         unsafe { VirtualFree(region, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn stack_capture_stops_at_guard_and_noaccess_pages_without_fault_or_guard_loss() {
+        use std::sync::{Arc, Condvar, Mutex};
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_GUARD,
+            PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect, VirtualQuery,
+        };
+        let page_size = 4096usize;
+        // Allocate 3 contiguous committed pages: page 0 RW, page 1 PAGE_GUARD, page 2 PAGE_NOACCESS.
+        // SAFETY: private 3-page region owned solely by this test.
+        let base = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                page_size * 3,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        };
+        assert!(!base.is_null());
+        let p0 = base as usize;
+        // SAFETY: `p0 .. p0 + page_size` is committed RW.
+        unsafe { std::ptr::write_bytes((p0 + page_size - 128) as *mut u8, 0xA5, 128) };
+        let mut old = 0u32;
+        // SAFETY: valid committed pages within `base`.
+        assert_ne!(
+            unsafe {
+                VirtualProtect(
+                    (p0 + page_size) as *const c_void,
+                    page_size,
+                    PAGE_READWRITE | PAGE_GUARD,
+                    &mut old,
+                )
+            },
+            0
+        );
+        // SAFETY: valid committed page within `base`.
+        assert_ne!(
+            unsafe {
+                VirtualProtect(
+                    (p0 + page_size * 2) as *const c_void,
+                    page_size,
+                    PAGE_NOACCESS,
+                    &mut old,
+                )
+            },
+            0
+        );
+
+        let mut snap = vec![0u8; page_size * 3];
+        let copied = copy_readable_stack(p0 + page_size - 128, p0 + page_size * 3, &mut snap);
+        assert_eq!(copied, 128);
+        assert!(snap[..128].iter().all(|&b| b == 0xA5));
+
+        // Verify PAGE_GUARD was preserved on page 1 rather than consumed by a probe.
+        let mut mbi = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: valid query inside allocation.
+        let queried = unsafe {
+            VirtualQuery(
+                (p0 + page_size) as *const c_void,
+                &raw mut mbi,
+                size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        assert!(queried >= size_of::<MEMORY_BASIC_INFORMATION>());
+        assert_ne!(mbi.Protect & PAGE_GUARD, 0);
+
+        // Starting directly inside PAGE_NOACCESS yields 0 bytes without faulting.
+        assert_eq!(
+            copy_readable_stack(p0 + page_size * 2, p0 + page_size * 3, &mut snap),
+            0
+        );
+
+        // Live sleeping thread test: `frames_of` captures, unwinds, and resumes cleanly.
+        let gate = Arc::new((Mutex::new((false, 0u32)), Condvar::new()));
+        let gate_bg = gate.clone();
+        let worker = std::thread::spawn(move || {
+            let (lock, cv) = &*gate_bg;
+            // SAFETY: queries current Win32 thread id.
+            let tid = unsafe { GetCurrentThreadId() };
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            st.1 = tid;
+            cv.notify_all();
+            while !st.0 {
+                st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+        });
+        let tid = {
+            let (lock, cv) = &*gate;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while st.1 == 0 {
+                st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+            st.1
+        };
+        // SAFETY: opens live worker thread of this process.
+        let h = unsafe {
+            OpenThread(
+                THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION,
+                0,
+                tid,
+            )
+        };
+        assert!(!h.is_null());
+        let mut thread_snap = vec![0u8; SNAPSHOT_BYTES];
+        let (thread_frames, _) = frames_of(h, &mut thread_snap);
+        assert!(!thread_frames.is_empty());
+        // SAFETY: closes handle opened above.
+        unsafe { CloseHandle(h) };
+        {
+            let (lock, cv) = &*gate;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            st.0 = true;
+            cv.notify_all();
+        }
+        worker.join().unwrap();
+        // SAFETY: frees 3-page allocation.
+        unsafe { VirtualFree(base, 0, MEM_RELEASE) };
     }
 }

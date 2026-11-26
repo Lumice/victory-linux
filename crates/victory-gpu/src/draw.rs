@@ -1361,6 +1361,18 @@ impl State {
         if want[1] == SAMPLERS_OURS {
             tracing::debug!("the title binds no sampler heap: binding ours");
         }
+        if want[0] != MEMORY_HEAP
+            && want[0] != 0
+            && let Some(held) = crate::heap_worker::HeldHeap::from_alive(want[0] as This)
+        {
+            list.keep_lease(std::sync::Arc::new(held));
+        }
+        if want[1] != SAMPLERS_OURS
+            && want[1] != 0
+            && let Some(held) = crate::heap_worker::HeldHeap::from_alive(want[1] as This)
+        {
+            list.keep_lease(std::sync::Arc::new(held));
+        }
         list.keep(&view_host.heap);
         list.keep(&sampler_host.heap);
         let heaps = [Some(view_host.heap.clone()), Some(sampler_host.heap.clone())];
@@ -3385,15 +3397,13 @@ impl State {
         let (Some(host), Some(index)) = (heap.host(), heap.index(handle)) else {
             return;
         };
-        if let Some((view, deferred_tex)) = host.mirror_for_draw(index, handle) {
-            if let Some(tex) = deferred_tex {
-                if let Some(repair_hold) = crate::resource::hold_for_repair(tex as This) {
-                    list.defer_host(move || {
-                        let _hold = &repair_hold;
-                    });
-                }
-                readable_deferred(list, u.kind, tex as This);
-            } else {
+        if let Some((view, deferred_hold)) = host.mirror_for_draw(index, handle) {
+            if let Some(repair_hold) = deferred_hold {
+                readable_deferred(list, u.kind, repair_hold.ptr());
+                list.defer_host(move || {
+                    let _hold = &repair_hold;
+                });
+            } else if view.ahead_pending_texture().is_none() {
                 readable(list, u.kind, &view);
                 // Up to date by this draw: not the texture pass's to make.
                 if crate::descriptor::host::is_texture_view(&view) {
@@ -3520,15 +3530,12 @@ impl State {
                 for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
                     let handle = table + u64::from(u.table_offset_dwords) * 4;
                     if let Some(view) = crate::descriptor::view(handle) {
-                        if let Some(tex) = view.ahead_pending_texture() {
-                            if let Some(repair_hold) = crate::resource::hold_for_repair(tex as This)
-                            {
-                                list.defer_host(move || {
-                                    let _hold = &repair_hold;
-                                });
-                            }
-                            readable_deferred(list, u.kind, tex as This);
-                        } else {
+                        if let Some(repair_hold) = view.hold_ahead_pending_for_repair() {
+                            readable_deferred(list, u.kind, repair_hold.ptr());
+                            list.defer_host(move || {
+                                let _hold = &repair_hold;
+                            });
+                        } else if view.ahead_pending_texture().is_none() {
                             readable(list, u.kind, &view);
                         }
                     }
@@ -3541,15 +3548,12 @@ impl State {
                     if let Some(view) = crate::descriptor::view(handle)
                         && let Some(kind) = view_kind(&view)
                     {
-                        if let Some(tex) = view.ahead_pending_texture() {
-                            if let Some(repair_hold) = crate::resource::hold_for_repair(tex as This)
-                            {
-                                list.defer_host(move || {
-                                    let _hold = &repair_hold;
-                                });
-                            }
-                            readable_deferred(list, kind, tex as This);
-                        } else {
+                        if let Some(repair_hold) = view.hold_ahead_pending_for_repair() {
+                            readable_deferred(list, kind, repair_hold.ptr());
+                            list.defer_host(move || {
+                                let _hold = &repair_hold;
+                            });
+                        } else if view.ahead_pending_texture().is_none() {
                             readable(list, kind, &view);
                         }
                     }
@@ -3587,28 +3591,26 @@ impl State {
                         let kind = used.map(|u| u.kind).or_else(|| {
                             selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
                         });
-                        if let Some(deferred_tex) = host.make_at(index, &view) {
+                        if let Some(repair_hold) = host.make_at(index, &view) {
                             had_deferred = true;
-                            if let Some(repair_hold) =
-                                crate::resource::hold_for_repair(deferred_tex as This)
-                            {
-                                let heap_hold = crate::heap_worker::hold_heap(heap);
-                                let view_copy = view.clone();
-                                let ran = std::sync::atomic::AtomicBool::new(false);
-                                list.defer_host(move || {
-                                    let _hold = &repair_hold;
-                                    if !ran.swap(true, Ordering::AcqRel)
-                                        && let Some(host_heap) = heap_hold.heap().host()
-                                    {
-                                        let _ = host_heap.make_at(index, &view_copy);
-                                    }
-                                });
-                            }
                             if let Some(kind) = kind {
-                                readable_deferred(list, kind, deferred_tex as This);
+                                readable_deferred(list, kind, repair_hold.ptr());
                             }
+                            let heap_hold = crate::heap_worker::hold_heap(heap);
+                            let view_copy = view.clone();
+                            let ran = std::sync::atomic::AtomicBool::new(false);
+                            list.defer_host(move || {
+                                let _hold = &repair_hold;
+                                if !ran.swap(true, Ordering::AcqRel)
+                                    && let Some(host_heap) = heap_hold.heap().host()
+                                {
+                                    let _ = host_heap.make_at(index, &view_copy);
+                                }
+                            });
                         } else {
-                            if let Some(kind) = kind {
+                            if let Some(kind) = kind
+                                && view.ahead_pending_texture().is_none()
+                            {
                                 readable(list, kind, &view);
                             }
                             // The title's slot is a table's: out of the queue
