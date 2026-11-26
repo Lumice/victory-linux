@@ -138,8 +138,11 @@ do with textures: the patches stay put while the camera holds still.
 
 Use Microsoft's compiler instead of DXC:
 
-1. Copy Microsoft's x64 `d3dcompiler_47.dll` (4,346,120 bytes, from any Windows
-   install) into `$PREFIX/drive_c/windows/system32/`.
+1. Copy Microsoft's x64 `d3dcompiler_47.dll` into `$PREFIX/drive_c/windows/system32/`.
+   Use **build 10.0.26100** (4,346,120 bytes, from a Windows 11 24H2 install). Wine's
+   built-in one and the older 6.3.9600 build (winetricks) refuse some helper shaders
+   (`cs_5_1`, `InterlockedMax`), and then the indirect draws are dropped and the
+   screen is mostly black.
 2. Keep `d3dcompiler_47=n` in `WINEDLLOVERRIDES` — `run-linux.sh` sets it.
 3. **Remove `dxcompiler.dll` and `dxil.dll` from beside `victory.exe`.** While
    they are there the clamp falls back to DXC and the patches come back.

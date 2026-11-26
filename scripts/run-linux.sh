@@ -47,7 +47,9 @@ fi
 export WINEPREFIX="$PREFIX"
 export WINEDEBUG=${WINEDEBUG:--all}
 # `d3dcompiler_47=n` keeps Wine's stub out of the way so the prefix's real
-# Microsoft d3dcompiler_47.dll builds every shader. Without it the indirect
+# Microsoft d3dcompiler_47.dll (build 10.0.26100) builds every shader. Wine's own
+# and the older 6.3.9600 build refuse some helper shaders (cs_5_1, InterlockedMax)
+# and the world's indirect draws are then dropped: mostly black. Without it the indirect
 # clamp falls back to DXC (a dxcompiler.dll beside victory.exe), which rendered
 # rectangular patches of a decoration atlas over characters' skin and clothes
 # (report on issue #1, confirmed against a clean prefix).
