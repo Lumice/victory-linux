@@ -91,6 +91,14 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
                 &prepared.original_hash,
             );
         }
+        // SAFETY: just mapped, and no title code has run.
+        unsafe {
+            crate::hooks::apply_entity_lookup_fix(
+                loaded.base(),
+                loaded.info.size_of_image as usize,
+                &prepared.original_hash,
+            );
+        }
     }
     if crate::hooks::no_watchdog_enabled(
         std::env::var_os(crate::hooks::NO_WATCHDOG_ENV).as_deref(),
