@@ -56,6 +56,19 @@ pub(crate) fn set_test_before_make_hook(
         .unwrap_or_else(|e| e.into_inner()) = hook;
 }
 
+#[cfg(test)]
+static TEST_AFTER_MIRROR_FOR_DRAW_HOOK: Mutex<Option<std::sync::Arc<dyn Fn(u32) + Send + Sync>>> =
+    Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn set_test_after_mirror_for_draw_hook(
+    hook: Option<std::sync::Arc<dyn Fn(u32) + Send + Sync>>,
+) {
+    *TEST_AFTER_MIRROR_FOR_DRAW_HOOK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = hook;
+}
+
 /// Result of attempting to materialize a descriptor via [`make_checked`].
 enum MakeOutcome {
     Made(Kept),
@@ -2552,8 +2565,8 @@ impl HostHeap {
 
     /// Mirrors draw-time slot `index` and reports whether the view was
     /// deferred because a worker upload list has not yet been ordered onto the
-    /// submission queue (`(view, deferred_ahead)`).
-    pub(crate) fn mirror_for_draw(&self, index: u32, handle: u64) -> Option<(View, bool)> {
+    /// submission queue (`(view, deferred_tex)`).
+    pub(crate) fn mirror_for_draw(&self, index: u32, handle: u64) -> Option<(View, Option<usize>)> {
         if index >= self.count {
             let _ = self.mirror_words(index, handle, [0; 3], true);
             return None;
@@ -2563,8 +2576,17 @@ impl HostHeap {
             let _ = self.clear_unreadable_locked(&mut made, index);
             return None;
         };
-        let (view, deferred_ahead) = self.mirror_words_locked(&mut made, index, handle, words, true);
-        view.map(|v| (v, deferred_ahead))
+        let (view, deferred_tex) = self.mirror_words_locked(&mut made, index, handle, words, true);
+        drop(made);
+        #[cfg(test)]
+        if let Some(hook) = TEST_AFTER_MIRROR_FOR_DRAW_HOOK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            hook(index);
+        }
+        view.map(|v| (v, deferred_tex))
     }
 
     fn mirror_words(
@@ -2599,7 +2621,7 @@ impl HostHeap {
         handle: u64,
         [tag, i, generation]: [u32; 3],
         for_draw: bool,
-    ) -> (Option<View>, bool) {
+    ) -> (Option<View>, Option<usize>) {
         // Generations start at 1, so a made slot's key is never 0.
         let key = u64::from(generation) << 32 | u64::from(i);
         let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
@@ -2622,7 +2644,7 @@ impl HostHeap {
             }
             // Also drop deferred/unmade buffer and texture tracking on `!for_draw` overwrites.
             let _ = self.note_buffer(index, None, false);
-            return (None, false);
+            return (None, None);
         };
         if made[index as usize] != key {
             // Views of other textures in the memory this one describes
@@ -2642,8 +2664,9 @@ impl HostHeap {
             if let Some(texture) = waiting {
                 super::wait_for(texture, handle);
             }
-            let mut deferred_ahead = ahead.is_some();
-            let mut later = deferred_ahead || (!for_draw && (view.is_buffer() || waiting.is_some()));
+            let mut deferred_tex = ahead;
+            let mut later =
+                deferred_tex.is_some() || (!for_draw && (view.is_buffer() || waiting.is_some()));
             // Another view of the placed texture the slot shows already (a
             // title that streams a texture in writes its view again with
             // more mips each time some arrive): the slot goes on showing
@@ -2657,7 +2680,7 @@ impl HostHeap {
                     .is_some_and(|old| same_placed_texture(&old, &view))
             {
                 KEPT_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                return (Some(view), deferred_ahead);
+                return (Some(view), deferred_tex);
             }
             #[cfg(test)]
             if !later
@@ -2675,13 +2698,13 @@ impl HostHeap {
                     MakeOutcome::Made(kept) => Some(kept),
                     MakeOutcome::Deferred(texture) => {
                         super::wait_for(texture, handle);
-                        deferred_ahead = true;
+                        deferred_tex = Some(texture);
                         if keep_views()
                             && view_at(made[index as usize] as u32, (made[index as usize] >> 32) as u32)
                                 .is_some_and(|old| same_placed_texture(&old, &view))
                         {
                             KEPT_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            return (Some(view), true);
+                            return (Some(view), deferred_tex);
                         }
                         later = true;
                         None
@@ -2694,9 +2717,9 @@ impl HostHeap {
                 null_for(&view, self.cpu(index));
             }
             self.keep(index, kept.flatten());
-            return (Some(view), deferred_ahead);
+            return (Some(view), deferred_tex);
         }
-        (Some(view), false)
+        (Some(view), None)
     }
 
     /// Whether slot `index` is backed by a made host descriptor (tests).

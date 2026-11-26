@@ -8,16 +8,22 @@ use std::fmt::Write as _;
 use windows_sys::Wdk::System::Threading::{
     NtQueryInformationThread, ThreadBasicInformation, ThreadQuerySetWin32StartAddress,
 };
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, LocalFree};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, FreeLibrary, HANDLE, HMODULE, INVALID_HANDLE_VALUE, LocalFree,
+};
 use windows_sys::Win32::System::Diagnostics::Debug::{
-    CONTEXT, CONTEXT_FULL_AMD64, GetThreadContext, RtlLookupFunctionEntry,
+    CONTEXT, CONTEXT_FULL_AMD64, GetThreadContext, ReadProcessMemory, RtlLookupFunctionEntry,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
 };
+use windows_sys::Win32::System::LibraryLoader::{
+    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GetModuleHandleExW,
+};
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcessId, GetCurrentThreadId, GetThreadDescription, OpenThread, ResumeThread,
-    SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
+    GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, GetThreadDescription, OpenThread,
+    ResumeThread, SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION,
+    THREAD_SUSPEND_RESUME,
 };
 
 use crate::crash::{MAX_FRAMES, locate};
@@ -209,57 +215,170 @@ fn frames_of(thread: HANDLE, snapshot_buf: &mut [u8]) -> (Vec<u64>, (i32, i32)) 
     (frames, (info.priority, info.base_priority))
 }
 
-/// Maps `image_base` as a read-only PE byte slice after verifying DOS/PE64
-/// headers and `SizeOfImage`.
-unsafe fn pe_image_slice(image_base: usize) -> Option<&'static [u8]> {
-    if image_base == 0 {
-        return None;
+/// Loader reference pin keeping a PE module mapped while its unwind metadata
+/// is inspected.
+struct PinnedModule(HMODULE);
+
+impl Drop for PinnedModule {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was obtained with `GetModuleHandleExW` without
+        // `GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT`.
+        unsafe {
+            FreeLibrary(self.0);
+        }
     }
-    let base = image_base as *const u8;
-    // SAFETY: caller passes a loaded module base from `RtlLookupFunctionEntry`.
-    let dos_magic = u16::from_le_bytes(unsafe { base.cast::<[u8; 2]>().read_unaligned() });
-    if dos_magic != 0x5A4D {
-        return None;
-    }
-    // SAFETY: DOS header is at least 0x40 bytes at module start.
-    let lfanew = i32::from_le_bytes(unsafe { base.add(0x3C).cast::<[u8; 4]>().read_unaligned() });
-    let nt_off = usize::try_from(lfanew).ok()?;
-    if nt_off > 0x10_000 {
-        return None;
-    }
-    // SAFETY: `lfanew` is bounded inside the module header region.
-    let nt = unsafe { base.add(nt_off) };
-    // SAFETY: PE signature and file/optional headers begin at `nt`.
-    let pe_sig = u32::from_le_bytes(unsafe { nt.cast::<[u8; 4]>().read_unaligned() });
-    let opt_magic = u16::from_le_bytes(unsafe { nt.add(24).cast::<[u8; 2]>().read_unaligned() });
-    if pe_sig != 0x0000_4550 || opt_magic != 0x020B {
-        return None;
-    }
-    // SAFETY: `OptionalHeader64::SizeOfImage` sits at `+56`.
-    let size_of_image = usize::try_from(u32::from_le_bytes(unsafe {
-        nt.add(24 + 56).cast::<[u8; 4]>().read_unaligned()
-    }))
-    .ok()?;
-    if size_of_image < nt_off + 24 + 64 || size_of_image < 0x1000 {
-        return None;
-    }
-    // SAFETY: validated PE64 header bounds `size_of_image` at `base`.
-    Some(unsafe { std::slice::from_raw_parts(base, size_of_image) })
 }
 
-fn read_u16_le(slice: &[u8], off: usize) -> Option<u16> {
-    let bytes: [u8; 2] = slice.get(off..off.checked_add(2)?)?.try_into().ok()?;
-    Some(u16::from_le_bytes(bytes))
+fn pin_module_at(addr: u64) -> Option<PinnedModule> {
+    let mut module: HMODULE = std::ptr::null_mut();
+    // SAFETY: increments the module loader refcount for the image containing `addr`.
+    let ok = unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+            addr as usize as *const u16,
+            &mut module,
+        )
+    };
+    (ok != 0 && !module.is_null()).then_some(PinnedModule(module))
 }
 
-fn read_u32_le(slice: &[u8], off: usize) -> Option<u32> {
-    let bytes: [u8; 4] = slice.get(off..off.checked_add(4)?)?.try_into().ok()?;
-    Some(u32::from_le_bytes(bytes))
+/// Fault-safe reader over a loaded PE64 image using `ReadProcessMemory` and a
+/// single cached 4 KiB page so uncommitted PE section holes cannot fault.
+struct ImageView {
+    base: usize,
+    size: usize,
+    page: Option<(usize, [u8; 4096])>,
 }
 
-fn read_i32_le(slice: &[u8], off: usize) -> Option<i32> {
-    let bytes: [u8; 4] = slice.get(off..off.checked_add(4)?)?.try_into().ok()?;
-    Some(i32::from_le_bytes(bytes))
+impl ImageView {
+    fn from_base(base: usize) -> Option<Self> {
+        if base == 0 {
+            return None;
+        }
+        let mut view = Self {
+            base,
+            size: 0x10_100,
+            page: None,
+        };
+        if view.read_u16_le(0)? != 0x5A4D {
+            return None;
+        }
+        let lfanew = view.read_i32_le(0x3C)?;
+        let nt_off = usize::try_from(lfanew).ok()?;
+        if nt_off > 0x10_000 {
+            return None;
+        }
+        let pe_sig = view.read_u32_le(nt_off)?;
+        let opt_magic = view.read_u16_le(nt_off + 24)?;
+        if pe_sig != 0x0000_4550 || opt_magic != 0x020B {
+            return None;
+        }
+        let size_of_image = usize::try_from(view.read_u32_le(nt_off + 24 + 56)?).ok()?;
+        if size_of_image < nt_off + 24 + 64 || size_of_image < 0x1000 {
+            return None;
+        }
+        view.size = size_of_image;
+        Some(view)
+    }
+
+    fn read_bytes(&mut self, off: usize, out: &mut [u8]) -> Option<()> {
+        let end = off.checked_add(out.len())?;
+        if end > self.size {
+            return None;
+        }
+        let mut done = 0usize;
+        while done < out.len() {
+            let cur = off + done;
+            let page_off = cur & !0xFFF;
+            let in_page = cur & 0xFFF;
+            let chunk = (4096 - in_page).min(out.len() - done);
+            if let Some(page_bytes) = self.cached_page(page_off) {
+                out[done..done + chunk].copy_from_slice(&page_bytes[in_page..in_page + chunk]);
+            } else {
+                let addr = self.base.checked_add(cur)?;
+                let mut read = 0usize;
+                // SAFETY: `ReadProcessMemory` fails gracefully instead of faulting
+                // on uncommitted holes or partial non-page-aligned regions.
+                let ok = unsafe {
+                    ReadProcessMemory(
+                        GetCurrentProcess(),
+                        addr as *const c_void,
+                        out[done..done + chunk].as_mut_ptr().cast(),
+                        chunk,
+                        &mut read,
+                    )
+                };
+                if ok == 0 || read != chunk {
+                    return None;
+                }
+            }
+            done += chunk;
+        }
+        Some(())
+    }
+
+    fn cached_page(&mut self, page_off: usize) -> Option<&[u8; 4096]> {
+        let hit = self.page.as_ref().is_some_and(|(at, _)| *at == page_off);
+        if !hit {
+            let addr = self.base.checked_add(page_off)?;
+            let mut buf = [0u8; 4096];
+            let mut read = 0usize;
+            // SAFETY: reads one 4 KiB page via kernel copy into `buf`.
+            let ok = unsafe {
+                ReadProcessMemory(
+                    GetCurrentProcess(),
+                    addr as *const c_void,
+                    buf.as_mut_ptr().cast(),
+                    buf.len(),
+                    &mut read,
+                )
+            };
+            if ok == 0 || read != buf.len() {
+                return None;
+            }
+            self.page = Some((page_off, buf));
+        }
+        self.page.as_ref().map(|(_, buf)| buf)
+    }
+
+    fn check_range(&mut self, off: usize, len: usize) -> Option<()> {
+        let end = off.checked_add(len)?;
+        if end > self.size {
+            return None;
+        }
+        let mut scratch = [0u8; 4096];
+        let mut cur = off;
+        while cur < end {
+            let step = (4096 - (cur & 0xFFF)).min(end - cur);
+            self.read_bytes(cur, &mut scratch[..step])?;
+            cur += step;
+        }
+        Some(())
+    }
+
+    fn read_u8(&mut self, off: usize) -> Option<u8> {
+        let mut buf = [0u8; 1];
+        self.read_bytes(off, &mut buf)?;
+        Some(buf[0])
+    }
+
+    fn read_u16_le(&mut self, off: usize) -> Option<u16> {
+        let mut buf = [0u8; 2];
+        self.read_bytes(off, &mut buf)?;
+        Some(u16::from_le_bytes(buf))
+    }
+
+    fn read_u32_le(&mut self, off: usize) -> Option<u32> {
+        let mut buf = [0u8; 4];
+        self.read_bytes(off, &mut buf)?;
+        Some(u32::from_le_bytes(buf))
+    }
+
+    fn read_i32_le(&mut self, off: usize) -> Option<i32> {
+        let mut buf = [0u8; 4];
+        self.read_bytes(off, &mut buf)?;
+        Some(i32::from_le_bytes(buf))
+    }
 }
 
 fn read_stack_u64(snapshot: &[u8], orig_rsp: usize, addr: u64) -> Option<u64> {
@@ -275,7 +394,7 @@ fn check_stack_range(snapshot: &[u8], orig_rsp: usize, addr: u64, len: usize) ->
 }
 
 fn try_unwind_epilog(
-    image: &[u8],
+    image: &mut ImageView,
     rip_rva: usize,
     f_reg: u8,
     rip: &mut u64,
@@ -286,17 +405,17 @@ fn try_unwind_epilog(
     let mut pos = rip_rva;
     let mut tmp = *regs;
     if let (Some(b0), Some(b1), Some(b2)) = (
-        image.get(pos).copied(),
-        image.get(pos + 1).copied(),
-        image.get(pos + 2).copied(),
+        image.read_u8(pos),
+        image.read_u8(pos + 1),
+        image.read_u8(pos + 2),
     ) {
         if b0 == 0x48 && b1 == 0x83 && b2 == 0xC4 {
-            let imm8 = *image.get(pos + 3)? as i8;
+            let imm8 = image.read_u8(pos + 3)? as i8;
             let sz = u64::try_from(i64::from(imm8)).ok()?;
             tmp[4] = tmp[4].checked_add(sz)?;
             pos += 4;
         } else if b0 == 0x48 && b1 == 0x81 && b2 == 0xC4 {
-            let imm32 = read_i32_le(image, pos + 3)?;
+            let imm32 = image.read_i32_le(pos + 3)?;
             let sz = u64::try_from(i64::from(imm32)).ok()?;
             tmp[4] = tmp[4].checked_add(sz)?;
             pos += 7;
@@ -306,7 +425,7 @@ fn try_unwind_epilog(
             let base = rm | ((b0 & 1) << 3);
             if mod_bits != 3 && base == f_reg && !(mod_bits == 0 && rm == 5) {
                 let disp_off = if rm == 4 {
-                    if image.get(pos + 3).copied()? != 0x24 {
+                    if image.read_u8(pos + 3)? != 0x24 {
                         return None;
                     }
                     pos + 4
@@ -315,8 +434,8 @@ fn try_unwind_epilog(
                 };
                 let (disp, end) = match mod_bits {
                     0 => (0i64, disp_off),
-                    1 => (i64::from(*image.get(disp_off)? as i8), disp_off + 1),
-                    2 => (i64::from(read_i32_le(image, disp_off)?), disp_off + 4),
+                    1 => (i64::from(image.read_u8(disp_off)? as i8), disp_off + 1),
+                    2 => (i64::from(image.read_i32_le(disp_off)?), disp_off + 4),
                     _ => return None,
                 };
                 tmp[4] = tmp[usize::from(base)].checked_add_signed(disp)?;
@@ -327,10 +446,10 @@ fn try_unwind_epilog(
 
     let mut pops: Vec<(usize, u64)> = Vec::new();
     for _ in 0..16 {
-        let Some(&b0) = image.get(pos) else {
+        let Some(b0) = image.read_u8(pos) else {
             return None;
         };
-        if b0 == 0xC3 || (b0 == 0xF3 && image.get(pos + 1).copied() == Some(0xC3)) {
+        if b0 == 0xC3 || (b0 == 0xF3 && image.read_u8(pos + 1) == Some(0xC3)) {
             let mut sp = tmp[4];
             for (reg_idx, val) in pops {
                 tmp[reg_idx] = val;
@@ -350,11 +469,10 @@ fn try_unwind_epilog(
         let (reg, step) = if (0x58..=0x5F).contains(&b0) {
             (usize::from(b0 - 0x58), 1usize)
         } else if (b0 == 0x41 || b0 == 0x49)
-            && image
-                .get(pos + 1)
-                .is_some_and(|b1| (0x58..=0x5F).contains(b1))
+            && let Some(b1) = image.read_u8(pos + 1)
+            && (0x58..=0x5F).contains(&b1)
         {
-            (usize::from(image[pos + 1] - 0x58) + 8, 2usize)
+            (usize::from(b1 - 0x58) + 8, 2usize)
         } else {
             return None;
         };
@@ -375,7 +493,7 @@ fn try_unwind_epilog(
 /// thread virtual stack addresses in `regs`), honoring `UNW_FLAG_CHAININFO`
 /// (`(ver_flags >> 3) & 0x04`).
 fn unwind_frame_from_table(
-    image: &[u8],
+    image: &mut ImageView,
     entry_rva: usize,
     rip: &mut u64,
     regs: &mut [u64; 16],
@@ -383,14 +501,14 @@ fn unwind_frame_from_table(
     snapshot: &[u8],
 ) -> Option<()> {
     const UNW_FLAG_CHAININFO: u8 = 0x04;
-    let rip_rva = usize::try_from(rip.checked_sub(image.as_ptr() as u64)?).ok()?;
+    let rip_rva = usize::try_from(rip.checked_sub(image.base as u64)?).ok()?;
     let mut cur_rva = entry_rva;
     let mut mach_rip: Option<u64> = None;
 
     for depth in 0..16 {
-        let mut begin_rva = usize::try_from(read_u32_le(image, cur_rva)?).ok()?;
-        let mut end_rva = usize::try_from(read_u32_le(image, cur_rva + 4)?).ok()?;
-        let mut unwind_rva = read_u32_le(image, cur_rva + 8)?;
+        let mut begin_rva = usize::try_from(image.read_u32_le(cur_rva)?).ok()?;
+        let mut end_rva = usize::try_from(image.read_u32_le(cur_rva + 4)?).ok()?;
+        let mut unwind_rva = image.read_u32_le(cur_rva + 8)?;
         if depth == 0 && (rip_rva < begin_rva || rip_rva >= end_rva) {
             return None;
         }
@@ -401,12 +519,13 @@ fn unwind_frame_from_table(
                 return None;
             }
             cur_rva = usize::try_from(unwind_rva & !1).ok()?;
-            begin_rva = usize::try_from(read_u32_le(image, cur_rva)?).ok()?;
-            end_rva = usize::try_from(read_u32_le(image, cur_rva + 4)?).ok()?;
-            unwind_rva = read_u32_le(image, cur_rva + 8)?;
+            begin_rva = usize::try_from(image.read_u32_le(cur_rva)?).ok()?;
+            end_rva = usize::try_from(image.read_u32_le(cur_rva + 4)?).ok()?;
+            unwind_rva = image.read_u32_le(cur_rva + 8)?;
         }
         let info_rva = usize::try_from(unwind_rva).ok()?;
-        let hdr: [u8; 4] = image.get(info_rva..info_rva.checked_add(4)?)?.try_into().ok()?;
+        let mut hdr = [0u8; 4];
+        image.read_bytes(info_rva, &mut hdr)?;
         let [ver_flags, prolog, count_codes, frame_reg_off] = hdr;
         let ver = ver_flags & 0x07;
         let flags = ver_flags >> 3;
@@ -428,7 +547,7 @@ fn unwind_frame_from_table(
         let count = usize::from(count_codes);
         let codes_rva = info_rva.checked_add(4)?;
         let codes_bytes = count.checked_mul(2)?;
-        image.get(codes_rva..codes_rva.checked_add(codes_bytes)?)?;
+        image.check_range(codes_rva, codes_bytes)?;
 
         let rip_in_fn = if depth == 0 || (rip_rva >= begin_rva && rip_rva < end_rva) {
             rip_rva.saturating_sub(begin_rva)
@@ -440,7 +559,7 @@ fn unwind_frame_from_table(
         let mut executed_set_fpreg = false;
         let mut pre = 0usize;
         while pre < count {
-            let w = read_u16_le(image, codes_rva + pre * 2)?;
+            let w = image.read_u16_le(codes_rva + pre * 2)?;
             let code_off = usize::from(w & 0xFF);
             let op = ((w >> 8) & 0x0F) as u8;
             let info = ((w >> 12) & 0x0F) as u8;
@@ -475,7 +594,7 @@ fn unwind_frame_from_table(
         let mut using_fpreg = f_reg != 0 && (!has_set_fpreg || executed_set_fpreg);
         let mut idx = 0usize;
         while idx < count {
-            let word = read_u16_le(image, codes_rva + idx * 2)?;
+            let word = image.read_u16_le(codes_rva + idx * 2)?;
             let code_off = usize::from(word & 0xFF);
             let op = ((word >> 8) & 0x0F) as u8;
             let info = ((word >> 12) & 0x0F) as u8;
@@ -497,11 +616,11 @@ fn unwind_frame_from_table(
                 1 => {
                     // UWOP_ALLOC_LARGE
                     let (step, sz) = if info == 0 {
-                        let w1 = read_u16_le(image, codes_rva + (idx + 1) * 2)?;
+                        let w1 = image.read_u16_le(codes_rva + (idx + 1) * 2)?;
                         (2usize, u64::from(w1) * 8)
                     } else {
-                        let lo = u32::from(read_u16_le(image, codes_rva + (idx + 1) * 2)?);
-                        let hi = u32::from(read_u16_le(image, codes_rva + (idx + 2) * 2)?);
+                        let lo = u32::from(image.read_u16_le(codes_rva + (idx + 1) * 2)?);
+                        let hi = u32::from(image.read_u16_le(codes_rva + (idx + 2) * 2)?);
                         (3usize, u64::from(lo | (hi << 16)))
                     };
                     if executed {
@@ -527,7 +646,7 @@ fn unwind_frame_from_table(
                 4 => {
                     // UWOP_SAVE_NONVOL
                     if executed {
-                        let off = u64::from(read_u16_le(image, codes_rva + (idx + 1) * 2)?) * 8;
+                        let off = u64::from(image.read_u16_le(codes_rva + (idx + 1) * 2)?) * 8;
                         let addr = frame_base.checked_add(off)?;
                         regs[usize::from(info)] = read_stack_u64(snapshot, orig_rsp, addr)?;
                     }
@@ -536,8 +655,8 @@ fn unwind_frame_from_table(
                 5 => {
                     // UWOP_SAVE_NONVOL_FAR
                     if executed {
-                        let lo = u32::from(read_u16_le(image, codes_rva + (idx + 1) * 2)?);
-                        let hi = u32::from(read_u16_le(image, codes_rva + (idx + 2) * 2)?);
+                        let lo = u32::from(image.read_u16_le(codes_rva + (idx + 1) * 2)?);
+                        let hi = u32::from(image.read_u16_le(codes_rva + (idx + 2) * 2)?);
                         let addr = frame_base.checked_add(u64::from(lo | (hi << 16)))?;
                         regs[usize::from(info)] = read_stack_u64(snapshot, orig_rsp, addr)?;
                     }
@@ -547,7 +666,7 @@ fn unwind_frame_from_table(
                 8 => {
                     // UWOP_SAVE_XMM128
                     if executed {
-                        let off = u64::from(read_u16_le(image, codes_rva + (idx + 1) * 2)?) * 16;
+                        let off = u64::from(image.read_u16_le(codes_rva + (idx + 1) * 2)?) * 16;
                         let addr = frame_base.checked_add(off)?;
                         check_stack_range(snapshot, orig_rsp, addr, 16)?;
                     }
@@ -556,8 +675,8 @@ fn unwind_frame_from_table(
                 9 => {
                     // UWOP_SAVE_XMM128_FAR
                     if executed {
-                        let lo = u32::from(read_u16_le(image, codes_rva + (idx + 1) * 2)?);
-                        let hi = u32::from(read_u16_le(image, codes_rva + (idx + 2) * 2)?);
+                        let lo = u32::from(image.read_u16_le(codes_rva + (idx + 1) * 2)?);
+                        let hi = u32::from(image.read_u16_le(codes_rva + (idx + 2) * 2)?);
                         let addr = frame_base.checked_add(u64::from(lo | (hi << 16)))?;
                         check_stack_range(snapshot, orig_rsp, addr, 16)?;
                     }
@@ -606,10 +725,38 @@ fn unwind_snapshot(context: CONTEXT, orig_rsp: usize, snapshot: &[u8], frames: &
         return;
     }
     while frames.len() < MAX_FRAMES {
-        let mut image_base = 0u64;
-        // SAFETY: looks up unwind data in already-resumed state for `rip`.
-        let entry = unsafe { RtlLookupFunctionEntry(rip, &mut image_base, std::ptr::null_mut()) };
-        if entry.is_null() {
+        let mut handled = false;
+        if let Some(_pinned) = pin_module_at(rip) {
+            let mut image_base = 0u64;
+            // SAFETY: `_pinned` holds a loader reference on the module owning `rip`.
+            let entry =
+                unsafe { RtlLookupFunctionEntry(rip, &mut image_base, std::ptr::null_mut()) };
+            if !entry.is_null() {
+                handled = true;
+                if image_base as usize != _pinned.0 as usize {
+                    break;
+                }
+                let Some(mut image) = ImageView::from_base(_pinned.0 as usize) else {
+                    break;
+                };
+                let Some(entry_rva) = (entry as usize).checked_sub(image.base) else {
+                    break;
+                };
+                if unwind_frame_from_table(
+                    &mut image,
+                    entry_rva,
+                    &mut rip,
+                    &mut regs,
+                    orig_rsp,
+                    snapshot,
+                )
+                .is_none()
+                {
+                    break;
+                }
+            }
+        }
+        if !handled {
             let Some(next_rip) = read_stack_u64(snapshot, orig_rsp, regs[4]) else {
                 break;
             };
@@ -618,19 +765,6 @@ fn unwind_snapshot(context: CONTEXT, orig_rsp: usize, snapshot: &[u8], frames: &
             };
             rip = next_rip;
             regs[4] = next_rsp;
-        } else {
-            // SAFETY: `image_base` is a loaded module returned by `RtlLookupFunctionEntry`.
-            let Some(image) = (unsafe { pe_image_slice(image_base as usize) }) else {
-                break;
-            };
-            let Some(entry_rva) = (entry as usize).checked_sub(image.as_ptr() as usize) else {
-                break;
-            };
-            if unwind_frame_from_table(image, entry_rva, &mut rip, &mut regs, orig_rsp, snapshot)
-                .is_none()
-            {
-                break;
-            }
         }
         if rip == 0 {
             break;
@@ -815,15 +949,14 @@ mod tests {
             u16::from(code_off) | (u16::from(op) << 8) | (u16::from(info) << 12)
         };
 
-        // Synthetic valid PE64 header so `pe_image_slice` validates `SizeOfImage`.
+        // Synthetic valid PE64 header so `ImageView::from_base` validates `SizeOfImage`.
         put_u16(&mut image, 0, 0x5A4D); // MZ
         put_u32(&mut image, 0x3C, 0x80);
         put_u32(&mut image, 0x80, 0x0000_4550); // PE\0\0
         put_u16(&mut image, 0x80 + 24, 0x020B); // PE32+
         put_u32(&mut image, 0x80 + 24 + 56, 0x4000);
-        // SAFETY: `image` holds valid PE64 headers of `SizeOfImage == 0x4000`.
-        let pe = unsafe { pe_image_slice(image.as_ptr() as usize) }.expect("valid PE64 image");
-        assert_eq!(pe.len(), 0x4000);
+        // Epilog bytes at 0x1050 (`add rsp, 0x10; pop rbx; ret`): [48 83 C4 10 5B C3].
+        image[0x1050..0x1056].copy_from_slice(&[0x48, 0x83, 0xC4, 0x10, 0x5B, 0xC3]);
 
         // Chained child entry at 0x200 (`ver=1, flags=UNW_FLAG_CHAININFO -> ver_flags=0x21`).
         put_u32(&mut image, 0x200, 0x1000);
@@ -875,8 +1008,10 @@ mod tests {
         regs[4] = full_rsp as u64;
         regs[5] = (full_rsp + 32) as u64; // rbp -> rbp - 16 == full_rsp + 16
         let mut rip = image.as_ptr() as u64 + 0x1020; // body before any epilog
+        let mut pe = ImageView::from_base(image.as_ptr() as usize).expect("valid PE64 image");
+        assert_eq!(pe.size, 0x4000);
         assert!(
-            unwind_frame_from_table(&image, 0x200, &mut rip, &mut regs, full_rsp, snap_full)
+            unwind_frame_from_table(&mut pe, 0x200, &mut rip, &mut regs, full_rsp, snap_full)
                 .is_some()
         );
         assert_eq!(rip, 0x7FF7_1234_5678_0000);
@@ -908,7 +1043,7 @@ mod tests {
         let mut trunc_rip = image.as_ptr() as u64 + 0x1020;
         assert!(
             unwind_frame_from_table(
-                &image,
+                &mut pe,
                 0x200,
                 &mut trunc_rip,
                 &mut trunc_regs,
@@ -928,6 +1063,8 @@ mod tests {
         image[0x383] = 0;
         put_u16(&mut image, 0x384, uwop(0x02, 10, 1)); // UWOP_PUSH_MACHFRAME errcode
 
+        // Refresh view after writing 0x210/0x380 entries in page 0.
+        let mut pe = ImageView::from_base(image.as_ptr() as usize).expect("valid PE64 image");
         let mach_rsp = page0_end - 48;
         let mach_frame = [
             0xEEu64,               // +0 errcode
@@ -950,7 +1087,7 @@ mod tests {
         let mut mach_rip = image.as_ptr() as u64 + 0x1110;
         assert!(
             unwind_frame_from_table(
-                &image,
+                &mut pe,
                 0x210,
                 &mut mach_rip,
                 &mut mach_regs,
@@ -962,8 +1099,6 @@ mod tests {
         assert_eq!(mach_rip, 0x7FF7_9999_0001_0000);
         assert_eq!(mach_regs[4], 0x0000_0000_8888_7777);
 
-        // Epilog bytes at 0x1050 (`add rsp, 0x10; pop rbx; ret`): [48 83 C4 10 5B C3].
-        image[0x1050..0x1056].copy_from_slice(&[0x48, 0x83, 0xC4, 0x10, 0x5B, 0xC3]);
         let ep_rsp = page0_end - 32;
         let ep_words = [0u64, 0u64, 0xBBBB_1111_2222_3333u64, 0x7FF7_ABCD_0000_0000u64];
         unsafe {
@@ -974,7 +1109,7 @@ mod tests {
         ep_regs[4] = ep_rsp as u64;
         let mut ep_rip = image.as_ptr() as u64 + 0x1050;
         assert!(
-            unwind_frame_from_table(&image, 0x200, &mut ep_rip, &mut ep_regs, ep_rsp, snap_ep)
+            unwind_frame_from_table(&mut pe, 0x200, &mut ep_rip, &mut ep_regs, ep_rsp, snap_ep)
                 .is_some()
         );
         assert_eq!(ep_rip, 0x7FF7_ABCD_0000_0000);
@@ -997,7 +1132,7 @@ mod tests {
         let mut trunc_ep_rip = image.as_ptr() as u64 + 0x1050;
         assert!(
             unwind_frame_from_table(
-                &image,
+                &mut pe,
                 0x200,
                 &mut trunc_ep_rip,
                 &mut trunc_ep_regs,
@@ -1010,5 +1145,56 @@ mod tests {
 
         // SAFETY: frees the reserved guard allocation.
         unsafe { VirtualFree(guard_region, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn uncommitted_section_hole_inside_size_of_image_fails_without_fault() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        let page_size = 4096usize;
+        // Reserve two contiguous pages (SizeOfImage = 0x2000), commit only page 0 so page 1
+        // acts as an uncommitted PE section hole.
+        // SAFETY: private 2-page VirtualAlloc with page 1 intentionally uncommitted.
+        let region =
+            unsafe { VirtualAlloc(std::ptr::null(), page_size * 2, MEM_RESERVE, PAGE_READWRITE) };
+        assert!(!region.is_null());
+        // SAFETY: commits only page 0.
+        assert_eq!(
+            unsafe { VirtualAlloc(region, page_size, MEM_COMMIT, PAGE_READWRITE) },
+            region
+        );
+        // SAFETY: page 0 is 4096 committed RW bytes.
+        let p0 = unsafe { std::slice::from_raw_parts_mut(region.cast::<u8>(), page_size) };
+        let put_u16 = |buf: &mut [u8], off: usize, val: u16| {
+            buf[off..off + 2].copy_from_slice(&val.to_le_bytes());
+        };
+        let put_u32 = |buf: &mut [u8], off: usize, val: u32| {
+            buf[off..off + 4].copy_from_slice(&val.to_le_bytes());
+        };
+        put_u16(p0, 0, 0x5A4D);
+        put_u32(p0, 0x3C, 0x80);
+        put_u32(p0, 0x80, 0x0000_4550);
+        put_u16(p0, 0x80 + 24, 0x020B);
+        put_u32(p0, 0x80 + 24 + 56, 0x2000);
+        // RUNTIME_FUNCTION at 0x200 covering RIP RVA 0x0FF0..0x1040, pointing unwind metadata
+        // into uncommitted page 1 at RVA 0x1020.
+        put_u32(p0, 0x200, 0x0FF0);
+        put_u32(p0, 0x204, 0x1040);
+        put_u32(p0, 0x208, 0x1020);
+
+        let mut pe = ImageView::from_base(region as usize).expect("header in page 0 validates");
+        assert_eq!(pe.size, 0x2000);
+        let snap = [0u8; 64];
+        let mut regs = [0u64; 16];
+        regs[4] = snap.as_ptr() as u64;
+        let mut rip = region as u64 + 0x0FF0;
+        assert!(
+            unwind_frame_from_table(&mut pe, 0x200, &mut rip, &mut regs, snap.as_ptr() as usize, &snap)
+                .is_none(),
+            "reading unwind info from uncommitted page 1 must fail cleanly without faulting"
+        );
+        // SAFETY: releases the 2-page reservation.
+        unsafe { VirtualFree(region, 0, MEM_RELEASE) };
     }
 }

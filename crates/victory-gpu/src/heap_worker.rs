@@ -124,6 +124,12 @@ impl HeldHeap {
         HeldHeap(this)
     }
 
+    /// Holds `this` alive if it still has at least one live COM reference.
+    #[cfg(windows)]
+    pub(crate) fn from_alive(this: This) -> Option<Self> {
+        crate::object::add_ref_alive(this).then_some(HeldHeap(this))
+    }
+
     pub(crate) fn heap(&self) -> &Heap {
         crate::descriptor::heap(self.0)
     }
@@ -280,17 +286,19 @@ pub(crate) fn take_pending() -> PendingReady {
 }
 
 /// Releases `pending`'s texture-creation gates, publishes its host slots while
-/// keeping `_heap` and `_held` alive, and returns `(lists, held_guards)` where
-/// `held_guards` must stay alive through `descriptor::make_waiting()`.
+/// keeping `_heap` and `_held` alive, and returns `(lists, held_guards,
+/// heap_guards)` where both guard vectors must stay alive through
+/// `descriptor::make_waiting()` and upload submission.
 pub(crate) fn publish_pending(
     mut pending: PendingReady,
-) -> (Vec<HostList>, Vec<crate::resource::Held>) {
+) -> (Vec<HostList>, Vec<crate::resource::Held>, Vec<HeldHeap>) {
     if pending.0.is_empty() {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), Vec::new());
     }
     STATS[2].fetch_add(pending.0.len() as u64, Relaxed);
     let mut lists = Vec::with_capacity(pending.0.len());
     let mut held_guards = Vec::new();
+    let mut heap_guards = Vec::with_capacity(pending.0.len());
     for r in &mut pending.0 {
         for h in r.made_textures.drain(..) {
             crate::resource::clear_ahead_pending(h.ptr());
@@ -299,18 +307,29 @@ pub(crate) fn publish_pending(
         }
     }
     for r in pending.0 {
+        let ready_heap = r._heap;
         for p in r.publish {
-            if let Some(host) = crate::descriptor::heap(p.heap as This).host() {
+            let publish_heap = if p.heap == ready_heap.0 as usize {
+                None
+            } else {
+                HeldHeap::from_alive(p.heap as This)
+            };
+            let heap = publish_heap.as_ref().unwrap_or(&ready_heap).heap();
+            if let Some(host) = heap.host() {
                 let shown = host.publish(p.index, p.handle, p.key);
                 STATS[if shown { 3 } else { 4 }].fetch_add(1, Relaxed);
+            }
+            if let Some(h) = publish_heap {
+                heap_guards.push(h);
             }
             if let Some(h) = p._held {
                 held_guards.push(h);
             }
         }
+        heap_guards.push(ready_heap);
         lists.push(r.list);
     }
-    (lists, held_guards)
+    (lists, held_guards, heap_guards)
 }
 
 /// The heap the next pass is over, and what wakes the worker.
@@ -461,14 +480,14 @@ mod tests {
         // Publish on submission: clears gate, makes slot 1, and lets make_waiting() make slot 0.
         let pending = take_pending();
         assert!(!pending.is_empty());
-        let (lists, guards) = publish_pending(pending);
+        let (lists, guards, heap_guards) = publish_pending(pending);
         assert_eq!(lists.len(), 1);
         assert!(host_heap.made(1), "slot 1 published at submission");
         assert!(!crate::resource::host_waits(tex));
         crate::descriptor::make_waiting();
         assert!(host_heap.made(0), "slot 0 made after publish_pending + make_waiting");
 
-        drop(guards);
+        drop((guards, heap_guards));
         assert!(
             crate::resource::hold(tex).is_some(),
             "Step::Texture must keep released texture alive until submission reset"
@@ -651,14 +670,14 @@ mod tests {
 
         let pending = take_pending();
         assert_eq!(pending.0.len(), 1);
-        let (lists, guards) = publish_pending(pending);
+        let (lists, guards, heap_guards) = publish_pending(pending);
         crate::descriptor::make_waiting();
 
         for i in 0..=5 {
             assert!(host_heap.made(i), "slot {i} must be populated after publish + make_waiting");
             assert!(host_heap.keeps(i), "slot {i} must hold host texture after publish + make_waiting");
         }
-        drop(guards);
+        drop((guards, heap_guards));
 
         let refs: Vec<&HostList> = lists.iter().collect();
         host.execute(&refs);
@@ -813,8 +832,8 @@ mod tests {
                 // then pauses inside `TEST_BEFORE_MAKE_HOOK(0)` until worker sets `ahead_pending = true`.
                 let res = outer_host.mirror_for_draw(0, h0);
                 assert!(
-                    matches!(res, Some((_, true))),
-                    "raced draw-time mirror must report deferred_ahead=true"
+                    matches!(res, Some((_, Some(_)))),
+                    "raced draw-time mirror must report deferred_tex=Some(_)"
                 );
                 assert!(
                     !outer_host.made(0),
@@ -832,7 +851,7 @@ mod tests {
                 }
                 drop(g);
                 let res1 = outer_host.mirror_for_draw(1, h1);
-                assert!(matches!(res1, Some((_, true))));
+                assert!(matches!(res1, Some((_, Some(_)))));
                 assert!(!outer_host.made(1), "slot 1 stayed unmade while placed texture is ahead_pending");
                 assert!(!outer_host.keeps(1));
             });
@@ -907,11 +926,11 @@ mod tests {
 
         let pending = take_pending();
         assert_eq!(pending.0.len(), 1);
-        let (lists, guards) = publish_pending(pending);
+        let (lists, guards, heap_guards) = publish_pending(pending);
         crate::descriptor::make_waiting();
         assert!(host_heap.made(0) && host_heap.keeps(0), "slot 0 repaired after publish");
         assert!(host_heap.made(1) && host_heap.keeps(1), "slot 1 repaired after publish");
-        drop(guards);
+        drop((guards, heap_guards));
 
         let refs: Vec<&HostList> = lists.iter().collect();
         host.execute(&refs);
@@ -1138,6 +1157,242 @@ mod tests {
         drop(list_after);
         crate::resource::test_release_resource(cb_buf);
         crate::resource::test_release_resource(obj_tex);
+        crate::descriptor::test_release_heap(vh);
+    }
+
+    #[test]
+    fn deferred_draws_preserve_copy_barriers_race_publication_and_retain_heaps() {
+        use victory_shader::{ResourceType, RootType, UsedResource};
+
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(host) = crate::host::test_host() else {
+            return;
+        };
+
+        let vh = crate::descriptor::test_create_heap(0, 8, 0, 0);
+        let heap = crate::descriptor::heap(vh);
+        let host_heap = heap.host().expect("host heap");
+
+        let tex_a = crate::resource::test_filled_texture(4, 4, DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32);
+        let tex_b = crate::resource::test_filled_texture(4, 4, DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32);
+        let tex_c = crate::resource::test_filled_texture(4, 4, DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32);
+        for tex in [tex_a, tex_b, tex_c] {
+            // SAFETY: each 4x4 RGBA8 filled texture holds at least 64 bytes.
+            unsafe { std::ptr::write_bytes(crate::resource::test_texture_data(tex), 0x4E, 64) };
+        }
+
+        let h_a = heap.handle(0).expect("slot 0");
+        let h_b = heap.handle(1).expect("slot 1");
+        let h_c = heap.handle(2).expect("slot 2");
+        crate::descriptor::create_srv(std::ptr::null(), tex_a, std::ptr::null(), h_a);
+        crate::descriptor::create_srv(std::ptr::null(), tex_b, std::ptr::null(), h_b);
+        crate::descriptor::create_srv(std::ptr::null(), tex_c, std::ptr::null(), h_c);
+
+        let used_srv = [UsedResource {
+            kind: ResourceType::Srv,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 0,
+            slot: 0,
+        }];
+
+        let list_copy_first = host.new_list().expect("copy-first list");
+        let list_draw_first = host.new_list().expect("draw-first list");
+        let list_race = host.new_list().expect("race list");
+
+        let mut state_a = crate::draw::State::default();
+        let mut state_b = crate::draw::State::default();
+        let mut state_c = crate::draw::State::default();
+        state_a.set_heaps(&[vh]);
+        state_a.set_table(false, 0, h_a);
+        state_b.set_heaps(&[vh]);
+        state_b.set_table(false, 0, h_b);
+        state_c.set_heaps(&[vh]);
+        state_c.set_table(false, 0, h_c);
+
+        // Prepare `tex_a`, `tex_b`, and `tex_c` on the worker while keeping the
+        // batch open so all three are `ahead_pending` during (a).
+        let gate = Arc::new((Mutex::new(0u8), Condvar::new()));
+        let vh_addr = vh as usize;
+        let tex_addrs = [tex_a as usize, tex_b as usize, tex_c as usize];
+        let handles = [h_a, h_b, h_c];
+
+        std::thread::scope(|s| {
+            let gate_w = gate.clone();
+            let worker = s.spawn(move || {
+                with_worker_scope(|| {
+                    let w_heap = crate::descriptor::heap(vh_addr as This);
+                    let mut batch = Batch::new(w_heap);
+                    for (slot, (&addr, &handle)) in tex_addrs.iter().zip(handles.iter()).enumerate() {
+                        let tex = addr as This;
+                        let ht = crate::resource::host_copy(tex).expect("host copy");
+                        crate::texture::upload(batch.list().expect("worker list"), tex, &ht.texture);
+                        batch.take_worker_made();
+                        let (_, key) = crate::descriptor::view_and_key(handle).expect("view");
+                        batch.publish(slot as u32, handle, key, crate::resource::hold(tex));
+                    }
+                    let (lock, cv) = &*gate_w;
+                    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    *st = 1;
+                    cv.notify_all();
+                    while *st < 2 {
+                        st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                    }
+                    drop(batch);
+                });
+            });
+
+            {
+                let (lock, cv) = &*gate;
+                let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while *st < 1 {
+                    st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+
+            // (a) Copy-then-deferred-draw and deferred-draw-then-copy preserve intra-list states.
+            crate::list::ensure_state(&list_copy_first, tex_a, 0x800);
+            assert_eq!(list_copy_first.state_pair(tex_a), Some((0x800, 0x800)));
+            state_a.tables(&list_copy_first, &used_srv, &[], false);
+            assert_eq!(
+                list_copy_first.state_pair(tex_a),
+                Some((0x800, 0xC0)),
+                "copy-then-deferred-draw must transition last state to SHADER_RESOURCE"
+            );
+            list_copy_first.close();
+
+            state_b.tables(&list_draw_first, &used_srv, &[], false);
+            assert_eq!(
+                list_draw_first.state_pair(tex_b),
+                Some((0xC0, 0xC0)),
+                "deferred draw must record initial SHADER_RESOURCE state"
+            );
+            crate::list::ensure_state(&list_draw_first, tex_b, 0x800);
+            assert_eq!(
+                list_draw_first.state_pair(tex_b),
+                Some((0xC0, 0x800)),
+                "deferred-draw-then-copy must advance last state to COPY_SOURCE"
+            );
+            list_draw_first.close();
+
+            // Wake worker so READY holds the closed upload batch without publishing yet.
+            {
+                let (lock, cv) = &*gate;
+                let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                *st = 2;
+                cv.notify_all();
+            }
+            worker.join().unwrap();
+        });
+
+        // (c-1) While `tex_a` has `RepairHold` pinned onto `list_copy_first`, `let_go_idle`
+        // cannot evict its host copy. (Release extra descriptor slot ref isn't held yet since
+        // shared slot 0 stays null while deferred; `RepairHold` alone must block eviction once published.)
+        // First capture published upload lists during (b) race hook!
+        struct SyncPublished(
+            Option<(Vec<HostList>, Vec<crate::resource::Held>, Vec<HeldHeap>)>,
+        );
+        // SAFETY: `Ready` guarantees D3D12 command lists inside pending uploads are
+        // free-threaded and unreferenced elsewhere while staged for this test hook.
+        unsafe impl Send for SyncPublished {}
+
+        let published_during_race = Arc::new(Mutex::new(SyncPublished(None)));
+        let published_ref = published_during_race.clone();
+        crate::descriptor::host::set_test_after_mirror_for_draw_hook(Some(Arc::new(
+            move |index| {
+                if index == 2 {
+                    let pending = take_pending();
+                    let (lists, guards, heap_guards) = publish_pending(pending);
+                    crate::descriptor::make_waiting();
+                    published_ref.lock().unwrap_or_else(|e| e.into_inner()).0 =
+                        Some((lists, guards, heap_guards));
+                }
+            },
+        )));
+
+        // (b) Trigger `State::table_entry` for shared slot 2 (`tex_c`): hook publishes READY and runs
+        // `make_waiting()` mid-call right after `mirror_for_draw` drops `made`.
+        state_c.tables(&list_race, &used_srv, &[], false);
+        crate::descriptor::host::set_test_after_mirror_for_draw_hook(None);
+
+        assert!(
+            host_heap.made(2) && host_heap.keeps(2),
+            "shared slot 2 must be populated by concurrent make_waiting during race"
+        );
+        assert_eq!(
+            list_race.state_pair(tex_c),
+            Some((0xC0, 0xC0)),
+            "State::table_entry must still record SHADER_RESOURCE via deferred_tex when published mid-call"
+        );
+        list_race.close();
+
+        let (lists, guards, heap_guards) = published_during_race
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .0
+            .take()
+            .expect("race hook must capture published READY");
+        assert!(!lists.is_empty());
+
+        let mut all_refs: Vec<&HostList> = lists.iter().collect();
+        all_refs.push(&list_copy_first);
+        all_refs.push(&list_draw_first);
+        all_refs.push(&list_race);
+        host.execute(&all_refs);
+        // SAFETY: live device query after prelude + copy + deferred draw barriers on RTX 5070.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+
+        // Clear shared descriptor slots so `host_heap` no longer holds extra `Arc<HostTexture>`
+        // references, allowing isolated testing of `hold_for_repair` blocking `test_let_go_idle`.
+        let vh_ret = crate::descriptor::test_create_heap(0, 4, 0, 0);
+        let heap_ret = crate::descriptor::heap(vh_ret);
+        let ret_hold = hold_heap(heap_ret);
+        crate::descriptor::test_release_heap(vh_ret);
+        // Title COM ref released while `HeldHeap` remains alive: `release_dynamic` and `sync_heaps`
+        // must still operate safely, then stop touching it once `ret_hold` drops.
+        crate::descriptor::release_dynamic(vh_ret as usize, 0, 1);
+        crate::descriptor::sync_heaps();
+        drop(ret_hold);
+        crate::descriptor::release_dynamic(vh_ret as usize, 0, 1);
+        crate::descriptor::sync_heaps();
+        crate::descriptor::make_waiting();
+
+        let tex_rep = crate::resource::test_filled_texture(4, 4, DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32);
+        // SAFETY: 4x4 RGBA8 filled texture holds at least 64 bytes.
+        unsafe { std::ptr::write_bytes(crate::resource::test_texture_data(tex_rep), 0x3A, 64) };
+        let _ = crate::resource::host_resource(tex_rep).expect("host resource");
+        assert!(crate::resource::test_has_host_copy(tex_rep));
+
+        let rep_guard = crate::resource::hold_for_repair(tex_rep).expect("repair hold");
+        crate::resource::test_let_go_idle(tex_rep);
+        assert!(
+            crate::resource::test_has_host_copy(tex_rep),
+            "hold_for_repair must block let_go_idle eviction while repair guard is held"
+        );
+        drop(rep_guard);
+        crate::resource::test_let_go_idle(tex_rep);
+        assert!(
+            !crate::resource::test_has_host_copy(tex_rep),
+            "dropping repair guard must allow test_let_go_idle eviction"
+        );
+        crate::resource::test_release_resource(tex_rep);
+
+        state_a.tables_done();
+        state_b.tables_done();
+        state_c.tables_done();
+        drop((guards, heap_guards));
+        drop((list_copy_first, list_draw_first, list_race));
+        let order: Vec<usize> = (0..lists.len()).collect();
+        crate::list::recycle(
+            lists.into_iter().map(crate::list::Detached::ours).collect(),
+            &order,
+        );
+        for tex in [tex_a, tex_b, tex_c] {
+            crate::resource::test_release_resource(tex);
+        }
         crate::descriptor::test_release_heap(vh);
     }
 }

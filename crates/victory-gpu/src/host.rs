@@ -2803,8 +2803,6 @@ enum Step {
     Run(Box<dyn Fn() + Send>),
     /// Work that writes host memory only.
     Host(Box<dyn Fn() + Send>),
-    /// Work that runs on host state alongside its [`HostList`] before prelude generation.
-    HostWithList(Box<dyn Fn(&HostList) + Send>),
     /// Shaders write a range (address, bytes) of a buffer's host copy.
     GpuWrite(std::sync::Arc<crate::shadow::Shadow>, usize, usize),
     /// Brings a texture's staging buffer up to date: once per submission,
@@ -3541,7 +3539,7 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                     }
                 }
                 Step::Run(_) => return Some(WHY_RUN),
-                Step::Refresh(..) | Step::GpuWrite(..) | Step::Host(_) | Step::HostWithList(_) => {}
+                Step::Refresh(..) | Step::GpuWrite(..) | Step::Host(_) => {}
             }
         }
     }
@@ -6389,7 +6387,8 @@ impl Host {
             SWEPT.store(now_ms(), Ordering::Relaxed);
         }
         let behind = late && flying();
-        let (ahead_lists, _ahead_held) = crate::heap_worker::publish_pending(pending_ahead);
+        let (ahead_lists, _ahead_held, _ahead_heaps) =
+            crate::heap_worker::publish_pending(pending_ahead);
         let all_runs: Vec<&HostList>;
         let runs: &[&HostList] = if ahead_lists.is_empty() {
             runs
@@ -6460,7 +6459,7 @@ impl Host {
         }
         batch.flush();
         crate::watch::ask_once_end();
-        drop(_ahead_held);
+        drop((_ahead_held, _ahead_heaps));
         // The snapshots of the ranges shaders may write, if they were left
         // for now (`crate::shadow::wide_back`): the refreshes are done, the
         // lists have not gone to the card.
@@ -8048,27 +8047,6 @@ impl HostList {
         self.deferred().copies.push(Step::Host(Box::new(work)));
     }
 
-    /// As [`HostList::defer_host`], passing the owning [`HostList`] at
-    /// submission time (before `prelude()` builds).
-    pub(crate) fn defer_with_list(&self, work: impl Fn(&HostList) + Send + 'static) {
-        self.deferred().copies.push(Step::HostWithList(Box::new(work)));
-    }
-
-    /// Ensures `self.prelude()` transitions `resource`'s host copy into
-    /// `wanted` when a submission-time descriptor repair activates a texture on
-    /// an already-closed list.
-    pub(crate) fn ensure_prelude_state(&self, resource: crate::object::This, wanted: u32) {
-        let Some(copy) = crate::resource::host_copy(resource) else {
-            return;
-        };
-        let wanted = legal_state(&copy.texture, wanted);
-        self.states
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entry(std::sync::Arc::as_ptr(&copy) as usize)
-            .or_insert((wanted, wanted, copy));
-    }
-
     /// Brings a texture's staging buffer up to date when the list is
     /// submitted, keeping both it and `held` alive until the list is reset.
     pub(crate) fn defer_texture(
@@ -8155,15 +8133,6 @@ impl HostList {
                     }
                     continue;
                 }
-                Step::HostWithList(work) => {
-                    work(self);
-                    #[cfg(feature = "diagnostics")]
-                    {
-                        add(C::Runs, 1);
-                        add(C::RunUs, started.elapsed().as_micros() as u64);
-                    }
-                    continue;
-                }
                 Step::GpuWrite(shadow, address, len) => {
                     // The shaders start from the title's data: this copy's
                     // pending refresh first. The other copies' wait for
@@ -8191,6 +8160,16 @@ impl HostList {
             preparing(0, started.elapsed().as_micros() as u64);
             preparing(1, copied as u64);
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn state_pair(&self, resource: crate::object::This) -> Option<(u32, u32)> {
+        let copy = crate::resource::host_copy(resource)?;
+        self.states
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(std::sync::Arc::as_ptr(&copy) as usize))
+            .map(|&(first, last, _)| (first, last))
     }
 }
 

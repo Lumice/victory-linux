@@ -3385,19 +3385,14 @@ impl State {
         let (Some(host), Some(index)) = (heap.host(), heap.index(handle)) else {
             return;
         };
-        if let Some((view, deferred_ahead)) = host.mirror_for_draw(index, handle) {
-            if deferred_ahead {
-                if u.kind == ResourceType::Srv
-                    && let Some(tex) = view.ahead_pending_texture()
-                    && let Some(repair_hold) = crate::resource::hold_for_repair(tex as This)
-                {
-                    list.defer_with_list(move |list| {
+        if let Some((view, deferred_tex)) = host.mirror_for_draw(index, handle) {
+            if let Some(tex) = deferred_tex {
+                if let Some(repair_hold) = crate::resource::hold_for_repair(tex as This) {
+                    list.defer_host(move || {
                         let _hold = &repair_hold;
-                        if !crate::resource::is_ahead_pending(tex as This) {
-                            list.ensure_prelude_state(tex as This, SHADER_RESOURCE);
-                        }
                     });
                 }
+                readable_deferred(list, u.kind, tex as This);
             } else {
                 readable(list, u.kind, &view);
                 // Up to date by this draw: not the texture pass's to make.
@@ -3524,10 +3519,18 @@ impl State {
             if let Some(&first) = self.fresh_tables.get(&key) {
                 for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
                     let handle = table + u64::from(u.table_offset_dwords) * 4;
-                    if let Some(view) = crate::descriptor::view(handle)
-                        && view.ahead_pending_texture().is_none()
-                    {
-                        readable(list, u.kind, &view);
+                    if let Some(view) = crate::descriptor::view(handle) {
+                        if let Some(tex) = view.ahead_pending_texture() {
+                            if let Some(repair_hold) = crate::resource::hold_for_repair(tex as This)
+                            {
+                                list.defer_host(move || {
+                                    let _hold = &repair_hold;
+                                });
+                            }
+                            readable_deferred(list, u.kind, tex as This);
+                        } else {
+                            readable(list, u.kind, &view);
+                        }
                     }
                 }
                 for k in selected {
@@ -3536,10 +3539,19 @@ impl State {
                     }
                     let handle = table + u64::from(k) * 32;
                     if let Some(view) = crate::descriptor::view(handle)
-                        && view.ahead_pending_texture().is_none()
                         && let Some(kind) = view_kind(&view)
                     {
-                        readable(list, kind, &view);
+                        if let Some(tex) = view.ahead_pending_texture() {
+                            if let Some(repair_hold) = crate::resource::hold_for_repair(tex as This)
+                            {
+                                list.defer_host(move || {
+                                    let _hold = &repair_hold;
+                                });
+                            }
+                            readable_deferred(list, kind, tex as This);
+                        } else {
+                            readable(list, kind, &view);
+                        }
                     }
                 }
                 made.push((slot, first * 32));
@@ -3583,19 +3595,17 @@ impl State {
                                 let heap_hold = crate::heap_worker::hold_heap(heap);
                                 let view_copy = view.clone();
                                 let ran = std::sync::atomic::AtomicBool::new(false);
-                                list.defer_with_list(move |list| {
+                                list.defer_host(move || {
                                     let _hold = &repair_hold;
                                     if !ran.swap(true, Ordering::AcqRel)
                                         && let Some(host_heap) = heap_hold.heap().host()
-                                        && host_heap.make_at(index, &view_copy).is_none()
-                                        && kind == Some(ResourceType::Srv)
                                     {
-                                        list.ensure_prelude_state(
-                                            deferred_tex as This,
-                                            SHADER_RESOURCE,
-                                        );
+                                        let _ = host_heap.make_at(index, &view_copy);
                                     }
                                 });
+                            }
+                            if let Some(kind) = kind {
+                                readable_deferred(list, kind, deferred_tex as This);
                             }
                         } else {
                             if let Some(kind) = kind {
@@ -4269,6 +4279,37 @@ fn depth_state(texture: &ID3D12Resource, desc: Option<&D3D12_DEPTH_STENCIL_VIEW_
         DEPTH_READ
     } else {
         DEPTH_WRITE
+    }
+}
+
+/// Records intra-list state transitions and `self.states` prelude tracking
+/// for a draw that reads or writes a worker-created texture before the
+/// worker's upload list is published, without re-triggering staging uploads.
+fn readable_deferred(list: &HostList, kind: ResourceType, tex: This) {
+    const UNORDERED_ACCESS: u32 = 0x8;
+    match kind {
+        ResourceType::Srv => {
+            if let Some(source) = crate::resource::alias_of(tex) {
+                let _ = crate::texture::alias(list, tex, source);
+            }
+            list.twin_use(tex, false, false);
+            let (tested, _) = TESTED_DEPTH.get();
+            let state = if tested != 0 && tested == tex as usize {
+                TESTED_DEPTH.set((tested, true));
+                DEPTH_READ | SHADER_RESOURCE
+            } else {
+                SHADER_RESOURCE
+            };
+            crate::list::ensure_state(list, tex, state);
+        }
+        ResourceType::Uav => {
+            #[cfg(feature = "diagnostics")]
+            crate::capture::note_target(tex);
+            if !list.twin_use(tex, true, true) {
+                crate::list::ensure_state(list, tex, UNORDERED_ACCESS);
+            }
+        }
+        ResourceType::Cbv | ResourceType::Sampler | ResourceType::Other(_) => {}
     }
 }
 

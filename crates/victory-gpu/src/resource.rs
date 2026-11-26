@@ -1304,7 +1304,11 @@ impl Drop for RepairHold {
 /// Acquires a [`RepairHold`] on `this` if it is a live title texture.
 #[cfg(windows)]
 pub(crate) fn hold_for_repair(this: This) -> Option<RepairHold> {
-    let held = hold(this)?;
+    // Increment `pending_repairs` under `textures()` so `let_go_idle` cannot
+    // observe this texture as idle before the repair hold is recorded.
+    let all = textures();
+    let held = (all.contains(&(this as usize)) && crate::object::add_ref_alive(this))
+        .then(|| Held(this))?;
     resource(held.ptr())
         .host
         .pending_repairs
@@ -1952,28 +1956,7 @@ pub(crate) fn let_go_idle() {
         if !fills(&r.desc) || crate::texture::host_wrote(at) {
             continue;
         }
-        let gone = {
-            let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-            let idle = !r.host.ahead_pending.load(std::sync::atomic::Ordering::Acquire)
-                && r.host
-                    .pending_repairs
-                    .load(std::sync::atomic::Ordering::Acquire)
-                    == 0
-                && made.as_ref().is_some_and(|(host, _)| {
-                crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
-                    && std::sync::Arc::strong_count(host) == 1
-                    && crate::host::references(&host.texture) == 1
-            });
-            if idle {
-                // Under the lock: the next use must not find the staging
-                // state of the texture let go (it says "uploaded").
-                crate::texture::unstage(at as This);
-                made.take()
-            } else {
-                None
-            }
-        };
-        if let Some((host, _)) = gone {
+        if let Some(host) = take_idle_copy(at, r, idle_ms, IDLE_FRAMES) {
             r.host.gone.store(true, Relaxed);
             KINDS[2].fetch_add(1, Relaxed);
             KINDS[3].fetch_add(host.bytes, Relaxed);
@@ -3120,6 +3103,55 @@ pub(crate) fn test_filled_texture(width: u64, height: u32, format: u32) -> This 
 #[cfg(all(windows, test))]
 pub(crate) fn test_release_resource(resource: This) {
     crate::object::slot::<extern "system" fn(This) -> u32>(resource, 0x10)(resource);
+}
+
+#[cfg(windows)]
+fn take_idle_copy(
+    at: usize,
+    r: &Resource,
+    idle_ms: u64,
+    idle_frames: u64,
+) -> Option<std::sync::Arc<HostTexture>> {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed};
+    let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    let idle = !r.host.ahead_pending.load(Acquire)
+        && r.host.pending_repairs.load(Acquire) == 0
+        && made.as_ref().is_some_and(|(host, _)| {
+            crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, idle_frames)
+                && std::sync::Arc::strong_count(host) == 1
+                && crate::host::references(&host.texture) == 1
+        });
+    if idle {
+        // Under the lock: the next use must not find the staging
+        // state of the texture let go (it says "uploaded").
+        crate::texture::unstage(at as This);
+        made.take().map(|(host, _)| host)
+    } else {
+        None
+    }
+}
+
+#[cfg(all(windows, test))]
+pub(crate) fn test_has_host_copy(this: This) -> bool {
+    hosted(this, false).is_some()
+}
+
+#[cfg(all(windows, test))]
+pub(crate) fn test_let_go_idle(this: This) {
+    // Exercise the idle eviction check immediately under `textures()` without
+    // requiring 5s wall-clock elapsed or `frame::current() >= 4`.
+    let all = textures();
+    if all.contains(&(this as usize)) {
+        // SAFETY: `this` is registered in `textures()` while `all` is held.
+        let r = unsafe { &*(this as *const Resource) };
+        r.host.used.store(0, std::sync::atomic::Ordering::Relaxed);
+        if let Some(host) = take_idle_copy(this as usize, r, 0, 0) {
+            r.host
+                .gone
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            crate::host::retire(host);
+        }
+    }
 }
 
 #[cfg(all(windows, test))]

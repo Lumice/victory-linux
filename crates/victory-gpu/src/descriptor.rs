@@ -174,23 +174,24 @@ static SYNCING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// The shader-visible heap holding `handle`, and the descriptor's index.
 #[cfg(windows)]
-fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
+fn shader_slot(handle: u64) -> Option<(crate::heap_worker::HeldHeap, u32)> {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     let &(_, _, at) = heaps
         .iter()
         .find(|&&(start, end, _)| (start..end).contains(&handle))?;
-    // SAFETY: registered heaps are live (removed when dropped).
-    let heap = unsafe { &*(at as *const Heap) };
-    Some((heap, heap.index(handle)?))
+    let held = crate::heap_worker::HeldHeap::from_alive(at as This)?;
+    let index = held.heap().index(handle)?;
+    Some((held, index))
 }
 
 /// Makes the host descriptor for what the title wrote at `handle`, if it
 /// is in a shader-visible heap.
 #[cfg(windows)]
 fn mirror(handle: u64) {
-    let Some((heap, index)) = shader_slot(handle) else {
+    let Some((held, index)) = shader_slot(handle) else {
         return;
     };
+    let heap = held.heap();
     let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
     match heap.host.get() {
         None => pending.push(index),
@@ -221,10 +222,23 @@ pub(crate) fn sync_heaps() {
     let (mut pages, mut looked, mut mirrored) = (0u64, 0u64, 0u64);
     let mut page_bytes: Vec<u8> = Vec::new();
     let _one = SYNCING.lock().unwrap_or_else(|e| e.into_inner());
-    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    for &(start, end, at) in heaps.iter() {
-        // SAFETY: registered heaps are live (removed when dropped).
-        let heap = unsafe { &*(at as *const Heap) };
+    // Snapshot live heap refs under `SHADER_HEAPS.read()`, then drop the lock
+    // before touching or dropping `HeldHeap`s (`Heap::drop` takes `write()`).
+    let active: Vec<(u64, u64, crate::heap_worker::HeldHeap)> = {
+        let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+        heaps
+            .iter()
+            .filter_map(|&(start, end, at)| {
+                Some((
+                    start,
+                    end,
+                    crate::heap_worker::HeldHeap::from_alive(at as This)?,
+                ))
+            })
+            .collect()
+    };
+    for (start, end, held) in active {
+        let heap = held.heap();
         let (Some(host), Some(written), Some(step)) =
             (heap.host.get(), &heap.written, increment(heap.desc.kind))
         else {
@@ -279,7 +293,6 @@ pub(crate) fn sync_heaps() {
             }
         }
     }
-    drop(heaps);
     for (count, n) in SYNCED.iter().zip([pages, looked, mirrored, started.elapsed().as_micros() as u64]) {
         count.fetch_add(n, Relaxed);
     }
@@ -341,10 +354,16 @@ fn changed_slots(
 /// `heap`, if that heap still exists.
 #[cfg(windows)]
 pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
-    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    if heaps.iter().any(|&(_, _, h)| h == heap)
-        // SAFETY: registered heaps are live (removed when dropped).
-        && let Some(host) = unsafe { &*(heap as *const Heap) }.host.get()
+    let held = {
+        let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+        heaps
+            .iter()
+            .any(|&(_, _, h)| h == heap)
+            .then(|| crate::heap_worker::HeldHeap::from_alive(heap as This))
+            .flatten()
+    };
+    if let Some(held) = held
+        && let Some(host) = held.heap().host.get()
     {
         host.release(first, n);
     }
@@ -910,9 +929,10 @@ pub(crate) fn make_waiting() {
             // texture without a host copy must go on waiting).
             // (Looked up first: the handle is read only while its heap is
             // there.)
-            let Some((heap, index)) = shader_slot(handle) else {
+            let Some((held, index)) = shader_slot(handle) else {
                 continue;
             };
+            let heap = held.heap();
             let same = match view(handle) {
                 Some(View::Shader(r, _) | View::Unordered(r, _, _)) => r == resource,
                 Some(View::Placed(false, res_words, desc)) if res_words[0] != 1 => {
@@ -1293,15 +1313,27 @@ pub(crate) extern "system" fn create_heap(
             .then(|| crate::watch::track(start as usize, size as usize, true))
             .flatten(),
     });
+    if out.is_null() {
+        #[cfg(not(windows))]
+        let _ = visible;
+        return object::hand_out(DESCRIPTOR_HEAP, heap, iid, &HEAP_IIDS, out);
+    }
+    let at = std::ptr::from_ref::<Heap>(&heap) as usize;
+    let mut handed: This = std::ptr::null();
+    let hr = object::hand_out(DESCRIPTOR_HEAP, heap, iid, &HEAP_IIDS, &mut handed);
     #[cfg(windows)]
-    if visible {
-        let at = std::ptr::from_ref::<Heap>(&heap) as usize;
+    if visible && hr == object::S_OK {
+        // Register after `hand_out` establishes `refs = 1` and before exposing
+        // `*out`, so readers never see zero-ref heaps and concurrent releases
+        // cannot outrace registration.
         let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
         heaps.push((start, start + size, at));
     }
     #[cfg(not(windows))]
     let _ = visible;
-    object::hand_out(DESCRIPTOR_HEAP, heap, iid, &HEAP_IIDS, out)
+    // SAFETY: `out` was checked non-null above.
+    unsafe { out.write(handed) };
+    hr
 }
 
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
