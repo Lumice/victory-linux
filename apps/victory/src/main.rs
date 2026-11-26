@@ -69,6 +69,11 @@ enum Command {
     },
     /// Run every shader found (containers, SGD5 files) through the
     /// translator and report what it cannot handle yet.
+    ///
+    /// `VICTORY_HOST_WAVE` overrides the host wave width (including with
+    /// `--warm`); `VICTORY_HOST_MAX_WAVE` is a compatibility alias, with
+    /// `VICTORY_HOST_WAVE` taking precedence. `VICTORY_VIEW_LIMIT` sets the
+    /// host view heap null-slot index (`views - 1`, e.g. `999999` on NVIDIA).
     Translate {
         paths: Vec<PathBuf>,
         /// Check emitted DXIL with dxil.dll's validator (`VICTORY_DXIL`,
@@ -161,16 +166,10 @@ fn main() -> Result<()> {
             jobs,
             warm,
         } => {
-            // `VICTORY_VIEW_LIMIT=<null slot>`: translate as on a host whose view heap is capped
-            if let Some(n) = std::env::var("VICTORY_VIEW_LIMIT").ok().and_then(|v| v.parse().ok()) {
-                victory_shader::emit::set_view_heap_limit(n);
-            }
-            // `VICTORY_HOST_WAVE=32`: translate as for a GPU whose waves are at most 32 lanes
-            if let Some(n) = std::env::var("VICTORY_HOST_WAVE").ok().and_then(|v| v.parse().ok()) {
-                victory_shader::emit::set_host_max_wave(n);
-            }
+            let host = translate::host_wave::HostOverrides::from_env(|message| eprintln!("{message}"));
+            host.apply();
             if let Some(file) = warm {
-                return translate::warm(paths, &file, jobs);
+                return translate::warm(paths, &file, jobs, host);
             }
             translate::run(paths, validate, pipelines, list, jobs)
         }
