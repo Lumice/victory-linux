@@ -810,7 +810,10 @@ impl HostPipeline {
         } else {
             false
         };
-        let state = g.describe();
+        let mut state = g.describe();
+        if cull_none() {
+            state.push_str("+cull0");
+        }
         if let Some(ms) = mesh {
             // A mesh program whose outputs pass D3D12's 32 KiB is linked with this pixel
             // program ([`linked`]): the pipeline gets the two made for each other, which bind
@@ -871,16 +874,9 @@ impl HostPipeline {
                 Err(e) => tracing::warn!(error = %e, ?shaders, "no rectangle geometry stage"),
             }
         }
-        // Diagnostic: make every pipeline draw both faces, to tell a
-        // winding/cull loss (a whole mesh gone) from a shading one.
-        let rasterizer = if std::env::var_os("VICTORY_CULL_NONE").is_some() {
-            D3D12_RASTERIZER_DESC {
-                CullMode: D3D12_CULL_MODE_NONE,
-                ..g.rasterizer
-            }
-        } else {
-            g.rasterizer
-        };
+        // Diagnostic: make every pipeline draw both faces (`VICTORY_CULL_NONE=1`),
+        // to tell a winding/cull loss (a whole mesh gone) from a shading one.
+        let rasterizer = rasterizer_for(g.rasterizer, cull_none());
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             // SAFETY: a borrowed pointer the description never releases.
             pRootSignature: unsafe { std::mem::transmute_copy(&root) },
@@ -1163,6 +1159,32 @@ fn linked(
 /// "already exists"). The translation makes triangle mesh shaders only
 /// (`mesh_prologue` refuses others), and the debug layer wants the two to
 /// agree (1323).
+fn cull_none_from(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| !v.is_empty() && v != "0")
+}
+
+fn cull_none() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = cull_none_from(std::env::var_os("VICTORY_CULL_NONE").as_deref());
+        if on {
+            tracing::info!("VICTORY_CULL_NONE active: forcing D3D12_CULL_MODE_NONE on graphics and mesh pipelines");
+        }
+        on
+    })
+}
+
+fn rasterizer_for(rasterizer: D3D12_RASTERIZER_DESC, disable_cull: bool) -> D3D12_RASTERIZER_DESC {
+    if disable_cull {
+        D3D12_RASTERIZER_DESC {
+            CullMode: D3D12_CULL_MODE_NONE,
+            ..rasterizer
+        }
+    } else {
+        rasterizer
+    }
+}
+
 fn mesh_pipeline(
     device: &ID3D12Device,
     root: &ID3D12RootSignature,
@@ -1187,6 +1209,7 @@ fn mesh_pipeline(
         samples: Sub<DXGI_SAMPLE_DESC>,
         topology: Sub<D3D12_PRIMITIVE_TOPOLOGY_TYPE>,
     }
+    let rasterizer = rasterizer_for(g.rasterizer, cull_none());
     let build = |depth: Sub<_>| {
         let mut stream = Stream {
             root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
@@ -1194,7 +1217,7 @@ fn mesh_pipeline(
             ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
             blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, g.host_blend()),
             mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, g.sample_mask),
-            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
+            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, rasterizer),
             depth,
             targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, g.targets),
             dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, g.depth_format),
@@ -1213,7 +1236,7 @@ fn mesh_pipeline(
             ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
             blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, g.host_blend()),
             mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, g.sample_mask),
-            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
+            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, rasterizer),
             depth: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, g.depth1()),
             targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, g.targets),
             dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, g.depth_format),
@@ -1788,5 +1811,18 @@ mod tests {
         with_trailing.push(0);
         assert!(GraphicsState::get(&with_trailing).is_none());
         assert!(GraphicsState::get(&encoded[..8]).is_none());
+    }
+
+    #[test]
+    fn cull_none_parses_off_by_default_and_overrides_rasterizer() {
+        use std::ffi::OsStr;
+        assert!(!cull_none_from(None));
+        assert!(!cull_none_from(Some(OsStr::new(""))));
+        assert!(!cull_none_from(Some(OsStr::new("0"))));
+        assert!(cull_none_from(Some(OsStr::new("1"))));
+        let base = GraphicsState::default().rasterizer;
+        assert_eq!(base.CullMode, D3D12_CULL_MODE_BACK);
+        assert_eq!(rasterizer_for(base, false).CullMode, D3D12_CULL_MODE_BACK);
+        assert_eq!(rasterizer_for(base, true).CullMode, D3D12_CULL_MODE_NONE);
     }
 }
