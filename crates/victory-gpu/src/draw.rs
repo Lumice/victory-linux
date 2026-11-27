@@ -2411,9 +2411,20 @@ impl State {
                     continue;
                 }
                 if mapped < len {
+                    let retry_frames = crate::texture_retry::partial_retry();
                     if mapped <= host.texture_slot_mapped(index) {
                         HEAP_TEXTURES_PARTLY[0].fetch_add(1, Ordering::Relaxed);
-                        host.texture_slot_later(index, write, frame, most);
+                        let page0 = if retry_frames > 0 {
+                            crate::texture::committed(address as *const u8, 1)
+                        } else {
+                            true
+                        };
+                        let cap = crate::texture_retry::heap_partial_backoff_cap(
+                            most,
+                            page0,
+                            retry_frames,
+                        );
+                        host.texture_slot_later(index, write, frame, cap);
                         continue;
                     }
                     if !crate::texture::committed(address as *const u8, 1) {
@@ -2540,9 +2551,12 @@ impl State {
             // then on as a slot with nothing new (a placed texture: until
             // more of it is mapped; a texture object at an address the
             // title mapped: again in 120 frames, as before).
+            let obj_retry = crate::texture_retry::object_partial_retry_delay(
+                crate::texture_retry::partial_retry(),
+            );
             let again = match partly {
                 Some(mapped) => Some((frame + 1, mapped)),
-                None => (!whole).then_some((frame + 120, 0)),
+                None => (!whole).then_some((frame + obj_retry, 0)),
             };
             if again.is_some() {
                 HEAP_TEXTURES_PARTLY[1].fetch_add(1, Ordering::Relaxed);
@@ -4849,7 +4863,7 @@ fn readable_uav(list: &HostList, kind: ResourceType, view: &View, uav_mode: UavW
             // a texture the host writes: that texture's texels, copied on
             // the host (title memory does not have them).
             let aliased = crate::resource::alias_of(*resource as This)
-                .is_some_and(|source| crate::texture::alias(list, *resource as This, source));
+                .is_some_and(|source| crate::texture::alias(list, *resource as This, source.get()));
             if !aliased
                 && let Some(t) = crate::resource::host_resource(*resource as This)
                 && crate::texture::title_written(t)

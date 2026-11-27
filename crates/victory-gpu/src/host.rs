@@ -11571,6 +11571,19 @@ impl Meter {
                      {through:.1} read through the kernel, {left:.1} left for the next refresh (a page was not there)"
                 );
             }
+            if crate::texture_retry::no_wait_mapped() || crate::texture_retry::partial_retry() > 0 {
+                let rescued = crate::texture_retry::NO_WAIT_FALLBACK[0].load(Ordering::Relaxed);
+                let still_zero = crate::texture_retry::NO_WAIT_FALLBACK[1].load(Ordering::Relaxed);
+                let fast_retries = crate::texture_retry::PARTIAL_FAST_RETRIES.load(Ordering::Relaxed);
+                if rescued + still_zero + fast_retries > 0 {
+                    tracing::info!(
+                        "partial texture recovery (VICTORY_TEXTURE_NO_WAIT_MAPPED={}, VICTORY_TEXTURE_PARTIAL_RETRY={}), since the start: \
+                         copy_mapped rescued {rescued} never-filled textures ({still_zero} still all-zero), {fast_retries} fast partial retries (<30f)",
+                        u8::from(crate::texture_retry::no_wait_mapped()),
+                        crate::texture_retry::partial_retry(),
+                    );
+                }
+            }
         }
         if crate::texture::alias_once() {
             let [made, left] = [0, 1].map(|i| ALIAS_COUNTS[i].swap(0, Ordering::Relaxed) as f64 / frames);

@@ -1251,14 +1251,35 @@ impl Staging {
             // there, the usual state while it streams in. Read through the
             // copy, which stands unmapped pages (zeros), and upload what
             // is there; nothing at all mapped changes nothing.
-            // shortcut: read again at most every 30 frames (reading around
-            // unmapped pages is slow, and nothing tells us when pages
-            // arrive): a mip that streams in shows up to 30 frames late.
+            // With `VICTORY_TEXTURE_PARTIAL_RETRY=<N>` (default 0 = legacy 30
+            // frames), retry faster while streaming, and fastest while never
+            // detiled or missing page 0.
             let frame = crate::frame::current();
-            if last.partial.is_some_and(|at| frame < at + 30) {
+            let retry_frames = crate::texture_retry::partial_retry();
+            let page0 = if retry_frames > 0 {
+                committed(self.memory, 1)
+            } else {
+                true
+            };
+            if !crate::texture_retry::partial_refresh_due(
+                frame,
+                last.partial,
+                last.hash.is_none(),
+                page0,
+                retry_frames,
+            ) {
                 return 0;
             }
+            if retry_frames > 0
+                && last
+                    .partial
+                    .is_some_and(|at| frame < at + crate::texture_retry::LEGACY_PARTIAL_RETRY_FRAMES)
+            {
+                crate::texture_retry::PARTIAL_FAST_RETRIES
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             last.partial = Some(frame);
+            let keep_unfilled = retry_frames > 0 || crate::texture_retry::no_wait_mapped();
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
             let changed = with_read(size, |read| {
@@ -1267,10 +1288,16 @@ impl Staging {
                 if last.hash == Some(hash) {
                     return false;
                 }
-                last.hash = Some(hash);
                 if read.iter().all(|&b| b == 0) {
+                    // When enhanced partial handling is enabled, do not lock
+                    // `last.hash` to an all-zero hash on a never-filled texture
+                    // so `refresh_unlocked` still recognizes it as never filled.
+                    if !keep_unfilled || last.hash.is_some() {
+                        last.hash = Some(hash);
+                    }
                     return false;
                 }
+                last.hash = Some(hash);
                 self.detile(read);
                 true
             });
@@ -1345,31 +1372,20 @@ impl Staging {
 
     /// A refresh while the runtime is remapping title memory ([`no_wait`]):
     /// the texture is read through the kernel, which fails if a page of it
-    /// is not there at this moment. Then nothing is taken and the texture
-    /// is looked at again at its next refresh (what was learnt about writes
-    /// to it is forgotten, so that it is not passed over as unwritten).
-    /// Returns the bytes read.
+    /// is not there at this moment. With `VICTORY_TEXTURE_NO_WAIT_MAPPED=1`
+    /// (fxceless `83a5593b`), when the staging buffer has never been filled
+    /// (`last.hash.is_none()`), falls back to [`crate::host::copy_mapped`] so
+    /// a partly mapped texture still gets its mapped pages detiled instead of
+    /// staying all zeros; otherwise nothing is taken and the texture is looked
+    /// at again at its next refresh. Returns the bytes read.
     fn refresh_unlocked(&self, last: &mut Last, size: usize) -> usize {
-        use std::sync::atomic::Ordering::Relaxed;
-        let read = with_read(size, |read| {
-            if !crate::host::read_into(self.memory, read) {
-                return false;
-            }
-            let hash = blake3::hash(read);
-            if last.hash != Some(hash) {
-                last.hash = Some(hash);
-                self.detile(read);
-            }
-            true
-        });
-        if read {
-            UNLOCKED[0].fetch_add(1, Relaxed);
-            size
-        } else {
-            UNLOCKED[1].fetch_add(1, Relaxed);
-            last.asked = 0;
-            0
-        }
+        refresh_unlocked_with(
+            self.memory,
+            last,
+            size,
+            crate::texture_retry::no_wait_mapped(),
+            |bytes| self.detile(bytes),
+        )
     }
 
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
@@ -1809,6 +1825,51 @@ fn staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<Staging>> {
     Some(s)
 }
 
+/// Shared body of [`Staging::refresh_unlocked`], separated for unit tests
+/// (ported from fxceless `83a5593b` / PR #1392, gated by `fallback_mapped`).
+fn refresh_unlocked_with(
+    memory: *const u8,
+    last: &mut Last,
+    size: usize,
+    fallback_mapped: bool,
+    detile: impl FnOnce(&[u8]),
+) -> usize {
+    use std::sync::atomic::Ordering::Relaxed;
+    let read = with_read(size, |read| {
+        if crate::host::read_into(memory, read) {
+            let hash = blake3::hash(read);
+            if last.hash != Some(hash) {
+                last.hash = Some(hash);
+                detile(read);
+            }
+            return true;
+        }
+        // If the staging buffer was never filled, a partly mapped streamed
+        // texture would otherwise stay all zeros when `no_wait()` misses the
+        // remap lock. Read mapped pages via `copy_mapped` instead.
+        if fallback_mapped && last.hash.is_none() {
+            crate::host::copy_mapped(read.as_mut_ptr(), memory, size, false);
+            if read.iter().any(|&b| b != 0) {
+                last.hash = Some(blake3::hash(read));
+                last.partial = Some(crate::frame::current());
+                detile(read);
+                crate::texture_retry::NO_WAIT_FALLBACK[0].fetch_add(1, Relaxed);
+                return true;
+            }
+            crate::texture_retry::NO_WAIT_FALLBACK[1].fetch_add(1, Relaxed);
+        }
+        false
+    });
+    if read {
+        UNLOCKED[0].fetch_add(1, Relaxed);
+        size
+    } else {
+        UNLOCKED[1].fetch_add(1, Relaxed);
+        last.asked = 0;
+        0
+    }
+}
+
 #[cfg(test)]
 mod title_memory_tests {
     use super::with_title;
@@ -2025,6 +2086,56 @@ mod title_memory_tests {
                 object::slot::<extern "system" fn(object::This) -> u32>(image, 0x10)(image),
                 0
             );
+        }
+    }
+
+    #[test]
+    fn no_wait_unlocked_falls_back_for_never_filled_partly_mapped_texture() {
+        use windows_sys::Win32::System::Memory::*;
+        const MAPPED: usize = 0x1000;
+        const SIZE: usize = 0x4000;
+        // SAFETY: private reservation owned by this test; committed head has
+        // known bytes, uncommitted tail forces `read_into` to fail.
+        unsafe {
+            let base = VirtualAlloc(std::ptr::null(), SIZE, MEM_RESERVE, PAGE_NOACCESS).cast::<u8>();
+            assert!(!base.is_null());
+            assert_eq!(VirtualAlloc(base.cast(), MAPPED, MEM_COMMIT, PAGE_READWRITE), base.cast());
+            base.write_bytes(0x3c, MAPPED);
+
+            // Switch off: fails and leaves staging untouched.
+            let mut last_off = super::Last { asked: 7, ..Default::default() };
+            let mut detiled_off = false;
+            assert_eq!(
+                super::refresh_unlocked_with(base, &mut last_off, SIZE, false, |_| detiled_off = true),
+                0
+            );
+            assert!(!detiled_off);
+            assert!(last_off.hash.is_none());
+            assert_eq!(last_off.asked, 0);
+
+            // Switch on: falls back to copy_mapped for never-filled staging.
+            let mut last = super::Last { asked: 7, ..Default::default() };
+            let mut detiled = Vec::new();
+            let read = super::refresh_unlocked_with(base, &mut last, SIZE, true, |bytes| {
+                detiled = bytes.to_vec();
+            });
+            assert_eq!(read, SIZE);
+            assert!(last.hash.is_some());
+            assert!(last.partial.is_some());
+            assert_eq!(detiled.len(), SIZE);
+            assert!(detiled[..MAPPED].iter().all(|&b| b == 0x3c));
+            assert!(detiled[MAPPED..].iter().all(|&b| b == 0));
+
+            // Once filled, a failed `read_into` does not overwrite the staging buffer.
+            let mut detiled_again = false;
+            let read2 = super::refresh_unlocked_with(base, &mut last, SIZE, true, |_| {
+                detiled_again = true;
+            });
+            assert_eq!(read2, 0);
+            assert_eq!(last.asked, 0);
+            assert!(!detiled_again);
+
+            assert_ne!(VirtualFree(base.cast(), 0, MEM_RELEASE), 0);
         }
     }
 
