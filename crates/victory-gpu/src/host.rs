@@ -673,6 +673,15 @@ fn create() -> windows::core::Result<Host> {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host wave lanes");
             victory_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
         }
+        let mut o4 = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
+        if device
+            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS4, (&raw mut o4).cast(), size_of_val(&o4) as u32)
+            .is_ok()
+        {
+            let native16 = o4.Native16BitShaderOpsSupported.as_bool();
+            tracing::info!(native16, "host native 16-bit shader ops");
+            victory_shader::emit::set_host_native_16bit(native16);
+        }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();

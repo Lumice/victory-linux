@@ -29,6 +29,8 @@ pub(crate) enum Tag {
 enum TypeDef {
     Void,
     Int(u32),
+    /// A 16-bit IEEE-754 float (`half`).
+    Half,
     Float,
     /// A 64-bit float.
     Double,
@@ -63,6 +65,7 @@ struct Global {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Const {
     Int(i64),
+    Half(u16),
     Float(u32),
     Undef,
     Aggregate(Vec<u32>),
@@ -109,6 +112,7 @@ pub(crate) enum Cast {
     FpToSi = 4,
     UiToFp = 5,
     SiToFp = 6,
+    FpTrunc = 7,
     FpExt = 8,
     Bitcast = 11,
 }
@@ -231,6 +235,9 @@ pub(crate) struct Module {
     /// True when the console shader runs with RDNA2 `MODE.IEEE = 1`, which
     /// suppresses fast-math flags and float algebraic simplifications.
     pub(crate) strict_float: bool,
+    /// True when the module uses native 16-bit types (`half` or `i16`),
+    /// switching `target datalayout` to the native 16-bit alignment layout.
+    pub(crate) native_16bit: bool,
 }
 
 impl Module {
@@ -249,6 +256,9 @@ impl Module {
     }
     pub fn int(&mut self, bits: u32) -> Ty {
         self.ty(TypeDef::Int(bits))
+    }
+    pub fn half(&mut self) -> Ty {
+        self.ty(TypeDef::Half)
     }
     pub fn float(&mut self) -> Ty {
         self.ty(TypeDef::Float)
@@ -293,6 +303,10 @@ impl Module {
         let t = self.int(32);
         self.int_const(t, i64::from(v as i32))
     }
+    pub fn i16(&mut self, v: u16) -> V {
+        let t = self.int(16);
+        self.int_const(t, i64::from(v as i16))
+    }
     pub fn i8(&mut self, v: u8) -> V {
         let t = self.int(8);
         self.int_const(t, i64::from(v as i8))
@@ -300,6 +314,10 @@ impl Module {
     pub fn bool(&mut self, v: bool) -> V {
         let t = self.int(1);
         self.int_const(t, -i64::from(v))
+    }
+    pub fn f16(&mut self, bits: u16) -> V {
+        let t = self.half();
+        self.constant(t, Const::Half(bits))
     }
     pub fn f32(&mut self, bits: u32) -> V {
         let t = self.float();
@@ -354,7 +372,7 @@ impl Module {
     }
 
     /// IEEE-754 binary16 bits to binary32 bits (exact for all finite/inf/NaN).
-    fn f16_to_f32_bits(h: u16) -> u32 {
+    pub(crate) fn f16_to_f32_bits(h: u16) -> u32 {
         let sign = u32::from(h & 0x8000) << 16;
         let exp = u32::from((h >> 10) & 0x1F);
         let frac = u32::from(h & 0x03FF);
@@ -445,6 +463,85 @@ impl Module {
         match self.insts[i as usize].op {
             Op::Bin(Bin::Sub, z, x) if self.float_value(z) == Some(0x8000_0000) => Some(x),
             _ => None,
+        }
+    }
+
+    /// The raw bits of a `half` constant, looking through lowering-time bitcasts
+    /// and `abs`/`neg` modifiers.
+    pub fn half_value(&self, v: V) -> Option<u16> {
+        self.half_value_depth(v, 4)
+    }
+
+    fn half_value_depth(&self, v: V, depth: u8) -> Option<u16> {
+        match v {
+            V::Const(i) => match self.consts[i as usize] {
+                (ty, Const::Half(bits)) if self.types[ty.0 as usize] == TypeDef::Half => Some(bits),
+                _ => None,
+            },
+            V::Inst(i) if depth > 0 => {
+                let inst = &self.insts[i as usize];
+                if self.types[inst.ty.0 as usize] != TypeDef::Half {
+                    return None;
+                }
+                match &inst.op {
+                    Op::Cast(Cast::Bitcast, inner) => self.int_value(*inner).map(|x| x as u16),
+                    Op::Bin(Bin::Sub, z, inner)
+                        if self.half_value_depth(*z, depth - 1) == Some(0x8000) =>
+                    {
+                        self.half_value_depth(*inner, depth - 1)
+                            .map(|b| b ^ 0x8000)
+                    }
+                    Op::Call(f, args)
+                        if self.funcs[*f as usize].name == "dx.op.unary.f16"
+                            && args.len() == 2
+                            && self.int_value(args[0]) == Some(6) =>
+                    {
+                        self.half_value_depth(args[1], depth - 1)
+                            .map(|b| b & 0x7FFF)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// If `v` is `half` multiplication of some value `x` by constant `bits`,
+    /// returns `Some(x)`.
+    pub fn mul_by_const_f16(&self, v: V, bits: u16) -> Option<V> {
+        let V::Inst(i) = v else { return None };
+        if self.types[self.insts[i as usize].ty.0 as usize] != TypeDef::Half {
+            return None;
+        }
+        match self.insts[i as usize].op {
+            Op::Bin(Bin::Mul, a, b) if self.half_value(b) == Some(bits) => Some(a),
+            Op::Bin(Bin::Mul, a, b) if self.half_value(a) == Some(bits) => Some(b),
+            _ => None,
+        }
+    }
+
+    /// If `v` is `half` negation `fsub -0.0h, x`, returns `Some(x)`.
+    pub fn fneg_of_f16(&self, v: V) -> Option<V> {
+        let V::Inst(i) = v else { return None };
+        match self.insts[i as usize].op {
+            Op::Bin(Bin::Sub, z, x) if self.half_value(z) == Some(0x8000) => Some(x),
+            _ => None,
+        }
+    }
+
+    /// If `v` is `dx.op.unary.f16(6 /* FAbs */, x)`, returns `Some(x)`.
+    pub fn fabs_of_f16(&self, v: V) -> Option<V> {
+        let V::Inst(i) = v else { return None };
+        let Op::Call(f, ref args) = self.insts[i as usize].op else {
+            return None;
+        };
+        if self.funcs[f as usize].name == "dx.op.unary.f16"
+            && args.len() == 2
+            && self.int_value(args[0]) == Some(6)
+        {
+            Some(args[1])
+        } else {
+            None
         }
     }
 
@@ -728,6 +825,7 @@ impl Module {
         for t in &self.types {
             match t {
                 TypeDef::Void => w.record(2, &[]),
+                TypeDef::Half => w.record(10, &[]),
                 TypeDef::Float => w.record(3, &[]),
                 TypeDef::Double => w.record(4, &[]),
                 TypeDef::Int(b) => w.record(7, &[u64::from(*b)]),
@@ -754,12 +852,12 @@ impl Module {
         w.exit();
 
         w.record(2, &chars("dxil-ms-dx"));
-        w.record(
-            3,
-            &chars(
-                "e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64",
-            ),
-        );
+        let datalayout = if self.native_16bit {
+            "e-m:e-p:32:32-i1:32-i8:8-i16:16-i32:32-i64:64-f16:16-f32:32-f64:64-n8:16:32:64"
+        } else {
+            "e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64"
+        };
+        w.record(3, &chars(datalayout));
         let first_const = (self.globals.len() + self.funcs.len()) as u64;
         for g in &self.globals {
             // [type, address space << 2 | explicit type | constant, init id
@@ -820,6 +918,7 @@ impl Module {
             match c {
                 Const::Undef => w.record(3, &[]),
                 Const::Int(v) => w.record(4, &[signed(*v)]),
+                Const::Half(bits) => w.record(6, &[u64::from(*bits)]),
                 Const::Float(bits) => w.record(6, &[u64::from(*bits)]),
                 Const::Aggregate(ids) => {
                     let r: Vec<u64> = ids.iter().map(|&i| const_id(i)).collect();
@@ -993,8 +1092,11 @@ impl Module {
                 match &inst.op {
                     Op::Bin(op, a, b)
                         if fast_bits != 0
-                            && self.types[inst.ty.0 as usize] == TypeDef::Float
-                            && !(*op == Bin::Sub && self.float_value(*a) == Some(0x8000_0000)) =>
+                            && ((self.types[inst.ty.0 as usize] == TypeDef::Float
+                                && !(*op == Bin::Sub && self.float_value(*a) == Some(0x8000_0000)))
+                                || (self.types[inst.ty.0 as usize] == TypeDef::Half
+                                    && !(*op == Bin::Sub
+                                        && self.half_value(*a) == Some(0x8000)))) =>
                     {
                         w.record(2, &[rel(*a), rel(*b), *op as u64, fast_bits])
                     }

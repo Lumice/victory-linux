@@ -77,6 +77,8 @@ pub(crate) struct Usage {
     pub atomic64: bool,
     /// A 64-bit float, as a result or an operand.
     pub doubles: bool,
+    /// A native 16-bit type (`half` or `i16`), as a result or an operand.
+    pub native_16bit: bool,
 }
 
 /// What makes two instructions without an effect the same value.
@@ -456,6 +458,30 @@ impl Module {
                     }
                     return None;
                 }
+                if self.types[ty.0 as usize] == TypeDef::Half {
+                    let fast_bits = if self.strict_float {
+                        0
+                    } else {
+                        super::super::shader_fast_bits()
+                    };
+                    let nsz = fast_bits & (1 | 8) != 0;
+                    if nsz {
+                        let ha = self.half_value(a);
+                        let hb = self.half_value(b);
+                        let is_zero = |bits: Option<u16>| bits.is_some_and(|b| (b & 0x7FFF) == 0);
+                        let is_one = |bits: Option<u16>| bits == Some(0x3C00);
+                        match op {
+                            Bin::Add if is_zero(hb) => return Some(a),
+                            Bin::Add if is_zero(ha) => return Some(b),
+                            Bin::Sub if is_zero(hb) => return Some(a),
+                            Bin::Mul if is_one(hb) => return Some(a),
+                            Bin::Mul if is_one(ha) => return Some(b),
+                            Bin::SDiv if is_one(hb) => return Some(a),
+                            _ => {}
+                        }
+                    }
+                    return None;
+                }
                 let bits = self.int_bits(ty)?;
                 let (ka, kb) = (self.int_k(a).map(|k| k.1), self.int_k(b).map(|k| k.1));
                 let all = mask(bits);
@@ -504,12 +530,14 @@ impl Module {
                 let (V::Const(x), V::Const(y)) = (a, b) else {
                     return None;
                 };
-                let (Const::Float(x), Const::Float(y)) =
-                    (&self.consts[x as usize].1, &self.consts[y as usize].1)
-                else {
-                    return None;
+                let (x, y) = match (&self.consts[x as usize].1, &self.consts[y as usize].1) {
+                    (Const::Float(x), Const::Float(y)) => (f32::from_bits(*x), f32::from_bits(*y)),
+                    (Const::Half(x), Const::Half(y)) => (
+                        f32::from_bits(Self::f16_to_f32_bits(*x)),
+                        f32::from_bits(Self::f16_to_f32_bits(*y)),
+                    ),
+                    _ => return None,
                 };
-                let (x, y) = (f32::from_bits(*x), f32::from_bits(*y));
                 let unordered = x.is_nan() || y.is_nan();
                 // Bits 0-2 of a predicate: equal, greater, less; bit 3:
                 // or unordered.
@@ -612,12 +640,30 @@ impl Module {
                         }
                         let V::Const(c) = x else { return None };
                         let to_float = matches!(self.types[ty.0 as usize], TypeDef::Float);
+                        let to_half = matches!(self.types[ty.0 as usize], TypeDef::Half);
                         match self.consts[c as usize].1 {
                             Const::Int(bits) if to_float && self.int_bits(from) == Some(32) => {
                                 Some(self.f32(bits as u32))
                             }
                             Const::Float(bits) if self.int_bits(ty) == Some(32) => {
                                 Some(self.int_const(ty, i64::from(bits as i32)))
+                            }
+                            Const::Int(bits) if to_half && self.int_bits(from) == Some(16) => {
+                                Some(self.f16(bits as u16))
+                            }
+                            Const::Half(bits) if self.int_bits(ty) == Some(16) => {
+                                Some(self.int_const(ty, i64::from(bits as i16)))
+                            }
+                            _ => None,
+                        }
+                    }
+                    Cast::FpExt => {
+                        let V::Const(c) = x else { return None };
+                        match self.consts[c as usize].1 {
+                            Const::Half(bits)
+                                if matches!(self.types[ty.0 as usize], TypeDef::Float) =>
+                            {
+                                Some(self.f32(Self::f16_to_f32_bits(bits)))
                             }
                             _ => None,
                         }
@@ -1013,6 +1059,7 @@ impl Module {
         let reached = self.reached();
         let wide = |ty: Ty| self.types[ty.0 as usize] == TypeDef::Int(64);
         let double = |ty: Ty| self.types[ty.0 as usize] == TypeDef::Double;
+        let is_16 = |ty: Ty| matches!(self.types[ty.0 as usize], TypeDef::Half | TypeDef::Int(16));
         // The first field of a handle's annotation: its kind, with the UAV
         // bit; the second: the component type and count.
         let annotation = |h: V| -> Option<(i64, i64)> {
@@ -1042,9 +1089,12 @@ impl Module {
                 let inst = &self.insts[i as usize];
                 u.int64 |= wide(inst.ty);
                 u.doubles |= double(inst.ty);
+                u.native_16bit |= is_16(inst.ty);
                 for_each_operand(&inst.op, |v| {
-                    u.int64 |= wide(self.type_of(v));
-                    u.doubles |= double(self.type_of(v));
+                    let vt = self.type_of(v);
+                    u.int64 |= wide(vt);
+                    u.doubles |= double(vt);
+                    u.native_16bit |= is_16(vt);
                 });
                 let Op::Call(f, args) = &inst.op else {
                     continue;

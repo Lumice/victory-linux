@@ -72,6 +72,7 @@ struct Config {
     dxv_scope: DxvScope,
     jobs: usize,
     host_wave: u32,
+    native_16bit: bool,
     view_limit: u32,
     top_n: usize,
     compare: Option<(PathBuf, PathBuf)>,
@@ -94,6 +95,10 @@ fn parse_args() -> Result<Config, String> {
             .ok()
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or(32),
+        native_16bit: std::env::var("VICTORY_HOST_NATIVE_16BIT")
+            .ok()
+            .map(|v| v.trim() != "0")
+            .unwrap_or(true),
         view_limit: std::env::var("VICTORY_VIEW_LIMIT")
             .ok()
             .and_then(|v| v.trim().parse().ok())
@@ -138,6 +143,9 @@ fn parse_args() -> Result<Config, String> {
                 cfg.host_wave = next(&mut i, a)?
                     .parse::<u32>()
                     .map_err(|_| "invalid --host-wave")?;
+            }
+            "--native-16bit" => {
+                cfg.native_16bit = next(&mut i, a)?.trim() != "0";
             }
             "--view-limit" => {
                 cfg.view_limit = next(&mut i, a)?
@@ -500,13 +508,24 @@ fn validate_dxv(dxv: &Path, dxil: &[u8], hash: &str) -> String {
     match res {
         Ok(out) if out.status.success() => "ok".into(),
         Ok(out) => {
-            let err = String::from_utf8_lossy(&out.stderr);
-            let first = err
+            let combined = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&out.stderr),
+                String::from_utf8_lossy(&out.stdout)
+            );
+            let first = combined
                 .lines()
-                .find(|l| l.contains("error") || !l.trim().is_empty())
-                .unwrap_or("validation failed")
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join(" | ")
                 .replace('\t', " ");
-            format!("FAIL: {first}")
+            let msg = if first.is_empty() {
+                "validation failed".to_owned()
+            } else {
+                first
+            };
+            format!("FAIL: {msg}")
         }
         Err(e) => format!("exec_err: {e}"),
     }
@@ -899,6 +918,7 @@ fn main() {
         unsafe { std::env::set_var("VICTORY_SHADER_CENSUS", "1") };
     }
     emit::set_host_max_wave(cfg.host_wave);
+    emit::set_host_native_16bit(cfg.native_16bit);
     emit::set_view_heap_limit(cfg.view_limit);
 
     let started = Instant::now();

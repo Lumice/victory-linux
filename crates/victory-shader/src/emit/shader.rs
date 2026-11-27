@@ -83,11 +83,13 @@ pub const USER_DISPATCH_SPREAD: u32 = 0x104;
 pub(crate) mod flags {
     pub const DOUBLES: u64 = 1 << 2;
     pub const RAW_BUFFERS: u64 = 1 << 4;
+    pub const MIN_PRECISION: u64 = 1 << 5;
     pub const STENCIL_REF: u64 = 1 << 11;
     pub const TYPED_UAV_LOADS: u64 = 1 << 13;
     pub const ROVS: u64 = 1 << 18;
     pub const WAVE_OPS: u64 = 1 << 19;
     pub const BARYCENTRICS: u64 = 1 << 22;
+    pub const NATIVE_16BIT: u64 = 1 << 23;
     pub const INT64: u64 = 1 << 20;
     pub const ATOMIC_TYPED64: u64 = 1 << 27;
     pub const ATOMIC_HEAP64: u64 = 1 << 32;
@@ -474,7 +476,9 @@ impl Shader {
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
             self.m.optimise(passes);
-            let used = self.m.usage();
+        }
+        let used = self.m.usage();
+        if passes != 0 {
             for (flag, used) in [
                 (flags::WAVE_OPS, used.wave_ops),
                 (flags::INT64, used.int64),
@@ -489,6 +493,13 @@ impl Shader {
                     self.flags &= !flag;
                 }
             }
+        }
+        if used.native_16bit {
+            self.flags |= flags::MIN_PRECISION | flags::NATIVE_16BIT;
+            self.m.native_16bit = true;
+        } else {
+            self.flags &= !(flags::MIN_PRECISION | flags::NATIVE_16BIT);
+            self.m.native_16bit = false;
         }
         let mut resources = None;
         let mut bindings = Vec::new();
@@ -831,6 +842,9 @@ impl Shader {
         }
         if self.flags & flags::BARYCENTRICS != 0 {
             features |= 0x2_0000;
+        }
+        if self.flags & flags::NATIVE_16BIT != 0 {
+            features |= 0x4_0000;
         }
         if self.flags & flags::RESOURCE_HEAP != 0 {
             features |= 0x200_0000;

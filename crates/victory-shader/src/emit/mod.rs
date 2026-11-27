@@ -312,6 +312,66 @@ pub(crate) fn with_shader_bounded_loops<R>(on: bool, f: impl FnOnce() -> R) -> R
     r
 }
 
+/// Whether the host D3D12 device supports native 16-bit shader operations
+/// (`D3D12_FEATURE_DATA_D3D12_OPTIONS4::Native16BitShaderOpsSupported`).
+/// Off until the host sets it via [`set_host_native_16bit`].
+static HOST_NATIVE_16BIT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Records whether the host D3D12 device supports native 16-bit shader ops.
+/// Call once after device creation, before [`translation_fingerprint`].
+pub fn set_host_native_16bit(supported: bool) {
+    HOST_NATIVE_16BIT.store(supported, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the host D3D12 device supports native 16-bit shader operations.
+pub fn host_native_16bit() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HOST_NATIVE_16BIT.get() {
+        return on;
+    }
+    HOST_NATIVE_16BIT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Lower RDNA2 16-bit (`*_f16`, `*_u16`, `*_i16`, `*_b16`) and packed
+/// (`v_pk_*`) VALU operations directly to DXIL native `half` / `i16`
+/// instructions (`VICTORY_SHADER_NATIVE_16BIT=1`, off by default so legacy
+/// output is unchanged). Also requires [`host_native_16bit`] to be true.
+///
+/// Part of the translation: `build.rs` hashes `VICTORY_SHADER_NATIVE_16BIT`
+/// into [`translation_fingerprint`], and [`host_native_16bit`] is appended
+/// directly.
+pub fn shader_native_16bit() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_NATIVE_16BIT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_SHADER_NATIVE_16BIT").is_some_and(|v| v == "1")
+    })
+}
+
+pub(crate) fn use_native_16bit() -> bool {
+    host_native_16bit() && shader_native_16bit()
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_HOST_NATIVE_16BIT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_NATIVE_16BIT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_native_16bit<R>(host: bool, switch: bool, f: impl FnOnce() -> R) -> R {
+    let prev_host = TEST_HOST_NATIVE_16BIT.replace(Some(host));
+    let prev_sw = TEST_NATIVE_16BIT.replace(Some(switch));
+    let r = f();
+    TEST_HOST_NATIVE_16BIT.set(prev_host);
+    TEST_NATIVE_16BIT.set(prev_sw);
+    r
+}
+
 /// Everything a translation depends on besides the container: the
 /// translator's own source (hashed at build time), the value of every
 /// `VICTORY_*` switch it reads, the host facts the device hands it (widest
@@ -332,6 +392,7 @@ pub fn translation_fingerprint() -> Vec<u8> {
         out.push(0);
     }
     out.extend_from_slice(&lower::host_max_wave().to_le_bytes());
+    out.push(u8::from(host_native_16bit()));
     out.extend_from_slice(&shader::view_heap_limit().to_le_bytes());
     out.extend_from_slice(&loop_limit().to_le_bytes());
     out.push(group_sync());
