@@ -52,6 +52,10 @@
 //! `2e863f96`).
 //! `VICTORY_AMBIENT_CELLS=full` averages every texel of each 64x36 cell in
 //! `keep`; `VICTORY_AMBIENT_LAMPS=<luma>` sets the hard luminance clamp (20).
+//! `VICTORY_AMBIENT_ROOM_HOLD=<decay>` (e.g. `0.1`, off by default): tracks a
+//! temporally stable, room-keyed indoor RGB estimate with slow downward decay
+//! (`follow * decay`) and smooth hue-preserving floor lift so turning toward a
+//! dark wall never collapses the room to black or introduces floor banding.
 //!
 //! The air of a room is lit by the same probes: without rays they hold the
 //! sky's light indoors too, a brown veil at sunset. `VICTORY_AMBIENT_AIR`
@@ -344,11 +348,141 @@ fn outside() -> [f32; 2] {
     *SET.get_or_init(|| parse_outside(&std::env::var("VICTORY_AMBIENT_OUTSIDE").unwrap_or_default()))
 }
 
+/// `VICTORY_AMBIENT_ROOM_HOLD=<decay>`: enables the temporally stable
+/// room-keyed indoor RGB estimate (`0` = off; recommended `0.1`, giving 10x
+/// slower downward decay than upward adaptation inside rooms).
+fn parse_room_hold(set: &str) -> f32 {
+    set.trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map_or(0.0, |v| v.clamp(0.0, 1.0))
+}
+
+fn room_hold() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| parse_room_hold(&std::env::var("VICTORY_AMBIENT_ROOM_HOLD").unwrap_or_default()))
+}
+
 /// Whether any enabled ambient feature uses the scene's stencil plane
-/// (`VICTORY_AMBIENT_KEY` with `inside`/`room`, or `VICTORY_AMBIENT_OUTSIDE`).
+/// (`VICTORY_AMBIENT_KEY` with `inside`/`room`, `VICTORY_AMBIENT_OUTSIDE`, or
+/// `VICTORY_AMBIENT_ROOM_HOLD`).
 pub(crate) fn needs_stencil() -> bool {
     let kc = key_config();
-    (kc.key > 0.0 && (kc.words.inside || kc.words.room)) || outside()[0] > 0.0
+    (kc.key > 0.0 && (kc.words.inside || kc.words.room)) || outside()[0] > 0.0 || room_hold() > 0.0
+}
+
+/// Pure model of the temporally stable room RGB update in `inside_share`.
+fn update_room_rgb(
+    was: [f32; 3],
+    was_valid: bool,
+    now_rgb: [f32; 3],
+    share_now: f32,
+    follow: f32,
+    hold_decay: f32,
+) -> [f32; 3] {
+    if share_now <= 0.0 {
+        return was;
+    }
+    if !was_valid {
+        return now_rgb;
+    }
+    let was_l = luma(was);
+    let now_l = luma(now_rgb);
+    let cov = (share_now / 0.15).clamp(0.0, 1.0);
+    let rate = if now_l < was_l && hold_decay > 0.0 {
+        follow * hold_decay
+    } else {
+        follow
+    };
+    let alpha = (rate * cov).clamp(0.0, 1.0);
+    [
+        was[0] + (now_rgb[0] - was[0]) * alpha,
+        was[1] + (now_rgb[1] - was[1]) * alpha,
+        was[2] + (now_rgb[2] - was[2]) * alpha,
+    ]
+}
+
+/// Pure model of `room_floor_hue` in HLSL: gently pulls warm-white floor tint
+/// 30% toward the room's clamped normalized hue.
+fn room_floor_hue(room_ref: [f32; 3], hold_decay: f32) -> [f32; 3] {
+    let base = [1.0f32, 0.98, 0.94];
+    let rl = luma(room_ref);
+    if hold_decay <= 0.0 || rl <= 1e-4 {
+        return base;
+    }
+    let mut rh = [
+        (room_ref[0] / rl).clamp(0.5, 1.8),
+        (room_ref[1] / rl).clamp(0.5, 1.8),
+        (room_ref[2] / rl).clamp(0.5, 1.8),
+    ];
+    let rhl = luma(rh).max(1e-4);
+    for c in &mut rh {
+        *c /= rhl;
+    }
+    [
+        base[0] + (rh[0] - base[0]) * 0.3,
+        base[1] + (rh[1] - base[1]) * 0.3,
+        base[2] + (rh[2] - base[2]) * 0.3,
+    ]
+}
+
+/// Pure model of `lift_to_floor` in HLSL: smooth, hue-preserving floor lift
+/// that is C0-continuous at `luma(found) == luma(floor_light)` and equals
+/// `floor_light` when `found == 0`.
+fn lift_to_floor(found: [f32; 3], floor_light: [f32; 3]) -> [f32; 3] {
+    let lf = luma(found);
+    let ll = luma(floor_light);
+    if ll <= 0.0 || lf >= ll {
+        return found;
+    }
+    let t = (lf / ll.max(1e-6)).clamp(0.0, 1.0);
+    let scale = ll / lf.max(1e-6);
+    let lifted = [found[0] * scale, found[1] * scale, found[2] * scale];
+    let w = t * t;
+    [
+        floor_light[0] + (lifted[0] - floor_light[0]) * w,
+        floor_light[1] + (lifted[1] - floor_light[1]) * w,
+        floor_light[2] + (lifted[2] - floor_light[2]) * w,
+    ]
+}
+
+/// Pure model of `raise`'s room-keyed ambient estimate at one pixel.
+#[allow(clippy::too_many_arguments)]
+fn room_keyed_estimate(
+    dir_found: [f32; 3],
+    global_mean: [f32; 3],
+    room_rgb: [f32; 3],
+    is_inside: bool,
+    share: f32,
+    open: f32,
+    least: f32,
+    gain: f32,
+    hold_decay: f32,
+) -> [f32; 3] {
+    let room_ref = if hold_decay > 0.0 && is_inside { room_rgb } else { global_mean };
+    let mut ref_mix = 0.2f32;
+    if hold_decay > 0.0 && is_inside {
+        let rl = luma(room_ref);
+        if rl > 1e-5 {
+            let dark = (1.0 - luma(dir_found) / rl).clamp(0.0, 1.0);
+            ref_mix = 0.2 + (0.75 - 0.2) * dark;
+        }
+    }
+    let found = [
+        (dir_found[0] + (room_ref[0] - dir_found[0]) * ref_mix) * share * open,
+        (dir_found[1] + (room_ref[1] - dir_found[1]) * ref_mix) * share * open,
+        (dir_found[2] + (room_ref[2] - dir_found[2]) * ref_mix) * share * open,
+    ];
+    let hue = if is_inside { room_floor_hue(room_ref, hold_decay) } else { [1.0, 0.98, 0.94] };
+    let floor_light = [hue[0] * least * open * gain, hue[1] * least * open * gain, hue[2] * least * open * gain];
+    if hold_decay > 0.0 {
+        lift_to_floor(found, floor_light)
+    } else if luma(found) < luma(floor_light) {
+        floor_light
+    } else {
+        found
+    }
 }
 
 /// Whether a 10-dword `D3D12_SHADER_RESOURCE_VIEW_DESC` names a depth-stencil
@@ -443,18 +577,21 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=29, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), DescriptorTable(SRV(t1))"
+#define RS "RootConstants(num32BitConstants=30, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), DescriptorTable(SRV(t1))"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
 // After the cells' places: the slow log-average of their luminance, then
-// per-channel log-average RGB, then indoor-only log-average/share and mean.
+// per-channel log-average RGB, then indoor-only log-average/share, mean, and
+// temporally held indoor RGB, then the 64x36 per-cell indoor fraction mask.
 #define GEO (2 * CELLS + 1)
 #define GEO_RGB (2 * CELLS + 2)
 #define INSIDE (2 * CELLS + 3)
 #define INSIDE_MEAN (2 * CELLS + 4)
+#define ROOM_RGB (2 * CELLS + 5)
+#define ROOM_CELLS (2 * CELLS + 6)
 // Per-5x5-sample share of the title's own light for `once` (x: share, y: written).
-#define SHARES (2 * CELLS + 5)
+#define SHARES (3 * CELLS + 6)
 #define PX 160
 #define PY 90
 cbuffer Set : register(b0) {
@@ -465,7 +602,7 @@ cbuffer Set : register(b0) {
     float lamps; float full; float least; float key;
     float most_gain; float inside_only; float air_hold; float geo_key;
     float air_tint; float room; float outside_level; float outside_least;
-    float has_stencil;
+    float has_stencil; float room_hold;
 };
 Texture2D<float> depth : register(t0);
 // The scene's stencil plane (plane 1): bit 3 in `.y` marks "inside a room".
@@ -514,6 +651,28 @@ float gain_whole(float4 mean_now) {
 float gain_at(float4 mean_now, int2 p) {
     if (inside_only > 0.0 && has_stencil > 0.0 && !pixel_inside(p)) return 1.0;
     return gain_to_key(mean_now);
+}
+
+// Smooth, hue-preserving floor lift: C0-continuous at `luma(found) == luma(floor_light)`
+// and avoids amplifying near-zero chromatic noise when `found` is black.
+float3 lift_to_floor(float3 found, float3 floor_light) {
+    float lf = dot(found, LUMA);
+    float ll = dot(floor_light, LUMA);
+    if (ll <= 0.0 || lf >= ll) return found;
+    float t = saturate(lf / max(ll, 1e-6));
+    float3 lifted = found * (ll / max(lf, 1e-6));
+    return lerp(floor_light, lifted, t * t);
+}
+
+// Gently pull the room floor's neutral warm-white tint (30%) toward the room's
+// clamped hue so dark walls keep the room's colour cast without going garish.
+float3 room_floor_hue(float3 room_ref) {
+    float3 base = float3(1.0, 0.98, 0.94);
+    float rl = dot(room_ref, LUMA);
+    if (room_hold <= 0.0 || rl <= 1e-4) return base;
+    float3 rh = clamp(room_ref / rl, 0.5, 1.8);
+    rh /= max(dot(rh, LUMA), 1e-4);
+    return lerp(base, rh, 0.3);
 }
 
 // The point seen at a texel, in metres from the eye (x right, y up, z away).
@@ -591,19 +750,31 @@ void place(uint3 at : SV_DispatchThreadID) {
     float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(CX, CY)), size);
     cells[CELLS + 1 + at.y * CX + at.x] = float4(p, p.z * p.z);
 }
-// (`room` / `outside`) Cells inside a room by stencil bit 3 at their centre:
-// slow log-average & mean observed luminance, and slow indoor screen share.
+// (`room` / `outside` / `room_hold`) Cells inside a room by stencil bit 3
+// (2x2 sub-cell samples): slow log-average & mean observed luminance, slow
+// indoor screen share, temporally held indoor RGB, and per-cell indoor mask.
 [RootSignature(RS)]
 [numthreads(1, 1, 1)]
 void inside_share() {
     float n = 0, logs = 0, sum = 0;
+    float3 sum_rgb = 0;
+    float2 cell_size = float2(width, height) / float2(CX, CY);
     for (uint i = 0; i < CELLS; i++) {
-        int2 p = int2((float2(i % CX, i / CX) + 0.5) * float2(width, height) / float2(CX, CY));
-        if (!pixel_inside(p)) continue;
-        float l = max(cells[i].a, 0.0);
-        n += 1.0;
-        logs += log(l + 1e-3);
-        sum += l;
+        float2 base = float2(i % CX, i / CX);
+        float hits = 0.0;
+        if (pixel_inside(int2((base + float2(0.25, 0.25)) * cell_size))) hits += 1.0;
+        if (pixel_inside(int2((base + float2(0.75, 0.25)) * cell_size))) hits += 1.0;
+        if (pixel_inside(int2((base + float2(0.25, 0.75)) * cell_size))) hits += 1.0;
+        if (pixel_inside(int2((base + float2(0.75, 0.75)) * cell_size))) hits += 1.0;
+        float cell_in = hits * 0.25;
+        cells[ROOM_CELLS + i] = float4(cell_in, 1.0, 0.0, 0.0);
+        if (cell_in <= 0.0) continue;
+        float4 cell = cells[i];
+        float l = max(cell.a, 0.0);
+        n += cell_in;
+        logs += cell_in * log(l + 1e-3);
+        sum += cell_in * l;
+        sum_rgb += cell_in * cell.rgb;
     }
     float4 was = cells[INSIDE];
     float4 mean_was = cells[INSIDE_MEAN];
@@ -611,13 +782,26 @@ void inside_share() {
     float share = mean_was.y > 0.0 ? lerp(was.z, share_now, follow) : share_now;
     float geo_log = was.y;
     float mean_luma = mean_was.x;
+    float4 room_was = cells[ROOM_RGB];
+    float3 room_next = room_was.rgb;
     if (n > 0.0) {
         geo_log = was.a > 0.0 ? lerp(was.y, logs / n, follow) : logs / n;
         mean_luma = was.a > 0.0 ? lerp(mean_was.x, sum / n, follow) : sum / n;
+        float3 now_rgb = sum_rgb / n;
+        if (room_was.a <= 0.0) {
+            room_next = now_rgb;
+        } else {
+            float was_l = dot(room_was.rgb, LUMA);
+            float now_l = dot(now_rgb, LUMA);
+            float cov = saturate(share_now / 0.15);
+            float rate = (now_l < was_l && room_hold > 0.0) ? (follow * room_hold) : follow;
+            room_next = lerp(room_was.rgb, now_rgb, rate * cov);
+        }
     }
     float seen_one = was.a > 0.0 || n > 0.0 ? 1.0 : 0.0;
     cells[INSIDE] = float4(max(exp(geo_log) - 1e-3, 0.0), geo_log, share, seen_one);
     cells[INSIDE_MEAN] = float4(mean_luma, 1.0, 0.0, seen_one);
+    cells[ROOM_RGB] = float4(room_next, seen_one);
 }
 #endif
 
@@ -669,7 +853,11 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     uint at0 = (q.y * PX + q.x) * 3;
     float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
     float far = float(at.z) / float(d);
-    float cap = air * lerp(dot(cells[CELLS].rgb, LUMA), dot(seen_there, LUMA), far);
+    float3 near_ref = cells[CELLS].rgb;
+    if (room_hold > 0.0 && cells[ROOM_RGB].a > 0.0 && cells[INSIDE_MEAN].y > 0.0) {
+        near_ref = lerp(near_ref, cells[ROOM_RGB].rgb, saturate(cells[INSIDE].z));
+    }
+    float cap = air * lerp(dot(near_ref, LUMA), dot(seen_there, LUMA), far);
     // (`air` hold) With `once == 0`, `cells[CELLS]` includes the key's added
     // light, so divide it back out; with `once > 0`, `cells[CELLS]` already
     // holds title-only radiance and needs no extra division.
@@ -817,15 +1005,34 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float3 all = float3(sr.w, sg.w, sb.w) / sum;
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
-    found = lerp(found, cells[CELLS].rgb, 0.2) * share_of_estimate * open;
+    bool is_inside = has_stencil > 0.0 && pixel_inside(p);
+    float3 room_ref = (room_hold > 0.0 && is_inside && cells[ROOM_RGB].a > 0.0)
+        ? cells[ROOM_RGB].rgb
+        : cells[CELLS].rgb;
+    float ref_mix = 0.2;
+    if (room_hold > 0.0 && is_inside) {
+        float rl = dot(room_ref, LUMA);
+        if (rl > 1e-5) {
+            // When facing a dark indoor wall, local screen radiance collapses
+            // below the temporally held room estimate: lean on the room estimate.
+            float dark = saturate(1.0 - dot(found, LUMA) / rl);
+            ref_mix = lerp(0.2, 0.75, dark);
+        }
+    }
+    found = lerp(found, room_ref, ref_mix) * share_of_estimate * open;
     // Never under the least light asked for (`estimate:<share>:<least>` /
     // `VICTORY_AMBIENT_OUTSIDE`), lifted inside rooms by `VICTORY_AMBIENT_KEY`.
-    float3 floor_light = float3(1.0, 0.98, 0.94) * least_light * open * gain_at(cells[CELLS], p);
+    float3 floor_hue = is_inside ? room_floor_hue(room_ref) : float3(1.0, 0.98, 0.94);
+    float3 floor_light = floor_hue * least_light * open * gain_at(cells[CELLS], p);
     if (outdoors && around > 0.0 && cells[CELLS].a > 0.0) {
         float3 part = around * cells[CELLS].rgb * open;
         if (dot(part, LUMA) > dot(floor_light, LUMA)) floor_light = part;
     }
-    if (dot(found, LUMA) < dot(floor_light, LUMA)) found = floor_light;
+    if (room_hold > 0.0) {
+        found = lift_to_floor(found, floor_light);
+    } else if (dot(found, LUMA) < dot(floor_light, LUMA)) {
+        found = floor_light;
+    }
     if (clean > 0.0) {
         found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
     }
@@ -873,9 +1080,9 @@ void raise(uint3 at : SV_DispatchThreadID) {
 #[cfg(windows)]
 const CELLS: u64 = 64 * 36;
 #[cfg(windows)]
-const CELL_BYTES: u64 = (2 * CELLS + 5 + 25 * CELLS) * 16;
+const CELL_BYTES: u64 = (3 * CELLS + 6 + 25 * CELLS) * 16;
 #[cfg(windows)]
-const WORDS: usize = 29;
+const WORDS: usize = 30;
 #[cfg(windows)]
 const POINT_BYTES: u64 = 160 * 90 * 48;
 
@@ -1026,9 +1233,10 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         return false;
     }
     let kc = key_config();
+    let hold = room_hold();
     let [outside_level, outside_least] = if constant > 0.0 { outside() } else { [0.0, 0.0] };
     let outdoors = outside_level > 0.0 && views.stencil.is_some();
-    let measure_rooms = ((kc.key > 0.0 && kc.words.room) || outdoors) && views.stencil.is_some();
+    let measure_rooms = ((kc.key > 0.0 && kc.words.room) || outdoors || hold > 0.0) && views.stencil.is_some();
     static SAID: Mutex<u32> = Mutex::new(0);
     {
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
@@ -1079,6 +1287,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[26] = outside_level.to_bits();
     words[27] = outside_least.to_bits();
     words[28] = if views.stencil.is_some() { 1.0f32 } else { 0.0 }.to_bits();
+    words[29] = hold.to_bits();
     let l = &list.list;
     // End any open per-pipeline card-meter span before replacing the PSO so
     // ambient passes are timed only under `Kind::Ambient`, not charged to the
@@ -1294,6 +1503,88 @@ mod tests {
         // Observed room radiance settles near key=0.18 with gain strictly below most_gain=6.0.
         assert!(gain > 1.5 && gain < most_gain - 0.5, "gain={gain}, slow_obs={slow_obs}");
         assert!((slow_obs - key).abs() < 0.03, "slow_obs={slow_obs}, expected ~{key}");
+    }
+
+    #[test]
+    fn room_hold_prevents_blackout_when_facing_dark_wall() {
+        assert_eq!(parse_room_hold(""), 0.0);
+        assert_eq!(parse_room_hold("0"), 0.0);
+        assert_eq!(parse_room_hold("0.1"), 0.1);
+        assert_eq!(parse_room_hold("2.5"), 1.0);
+
+        // Warm up in a lit room (radiance ~0.25) for 80 frames.
+        let lit = [0.30f32, 0.24, 0.18];
+        let mut global_mean = lit;
+        let mut room_rgb = lit;
+        let mut room_obs_luma = luma(lit);
+        for _ in 0..80 {
+            global_mean = [
+                global_mean[0] + (lit[0] - global_mean[0]) * 0.04,
+                global_mean[1] + (lit[1] - global_mean[1]) * 0.04,
+                global_mean[2] + (lit[2] - global_mean[2]) * 0.04,
+            ];
+            room_rgb = update_room_rgb(room_rgb, true, lit, 0.95, 0.04, 0.1);
+            room_obs_luma += (luma(lit) - room_obs_luma) * 0.04;
+        }
+
+        // Now turn directly into a pitch-black wall (screen radiance = 0) for 500 frames.
+        let dark_wall = [0.0f32, 0.0, 0.0];
+        for frame in 1..=500 {
+            global_mean = [
+                global_mean[0] + (dark_wall[0] - global_mean[0]) * 0.04,
+                global_mean[1] + (dark_wall[1] - global_mean[1]) * 0.04,
+                global_mean[2] + (dark_wall[2] - global_mean[2]) * 0.04,
+            ];
+            room_rgb = update_room_rgb(room_rgb, true, dark_wall, 0.98, 0.04, 0.1);
+            let gain = key_gain(0.18, 6.0, room_obs_luma);
+            let old_est = room_keyed_estimate(dark_wall, global_mean, room_rgb, true, 0.8, 1.0, 0.0, 1.0, 0.0);
+            let new_est = room_keyed_estimate(dark_wall, global_mean, room_rgb, true, 0.8, 1.0, 0.08, gain, 0.1);
+            // Update observed luma from a dark wall (albedo 0.4) lit by our stand-in.
+            room_obs_luma += (0.4 * luma(new_est) - room_obs_luma) * 0.04;
+
+            if frame == 1 {
+                // Old estimate collapses immediately by 80% on frame 1; new holds strong.
+                assert!(luma(old_est) < 0.05, "frame 1 old={old_est:?}");
+                assert!(luma(new_est) > 0.14, "frame 1 new={new_est:?}");
+            }
+            if frame == 50 {
+                assert!(luma(old_est) < 0.01, "frame 50 old={old_est:?}");
+                assert!(luma(new_est) > 0.12, "frame 50 new={new_est:?}");
+            }
+            // Never collapses to black even after staring at a dark wall for 500 frames.
+            assert!(luma(new_est) >= 0.08, "frame {frame}: new_est collapsed to {new_est:?}");
+        }
+
+        // Outdoor pixels (is_inside = false) stay unaffected by room_hold & room gain.
+        let outdoor_night = [0.01f32, 0.012, 0.02];
+        let out_est = room_keyed_estimate(outdoor_night, outdoor_night, lit, false, 0.8, 1.0, 0.0, 1.0, 0.1);
+        assert!((luma(out_est) - 0.8 * luma(outdoor_night)).abs() < 1e-4);
+
+        // A tiny doorway sliver (share=0.01) barely moves an established room memory.
+        let moved = update_room_rgb(lit, true, dark_wall, 0.01, 0.04, 0.1);
+        assert!(luma(moved) > 0.999 * luma(lit));
+    }
+
+    #[test]
+    fn lift_to_floor_is_continuous_and_noise_free() {
+        let floor = [0.10f32, 0.098, 0.094];
+        // At pure black, equals floor_light exactly (no noise amplification).
+        assert_eq!(lift_to_floor([0.0, 0.0, 0.0], floor), floor);
+        // Above floor, returns found unchanged.
+        let bright = [0.3, 0.2, 0.4];
+        assert_eq!(lift_to_floor(bright, floor), bright);
+        // Continuous across the threshold (zero jump / banding).
+        let just_below = [0.06f32, 0.095, 0.14]; // luma ~0.0908 < 0.0977
+        let scale_edge = (luma(floor) * 0.999) / luma(just_below);
+        let near_edge = [just_below[0] * scale_edge, just_below[1] * scale_edge, just_below[2] * scale_edge];
+        let lifted = lift_to_floor(near_edge, floor);
+        for c in 0..3 {
+            assert!((lifted[c] - near_edge[c]).abs() < 5e-4, "discontinuity at ch {c}: {lifted:?} vs {near_edge:?}");
+        }
+        // Everywhere below floor, luminance is held at floor luminance.
+        let mid = [0.02, 0.04, 0.06];
+        let lifted_mid = lift_to_floor(mid, floor);
+        assert!((luma(lifted_mid) - luma(floor)).abs() < 1e-4);
     }
 
     #[test]
