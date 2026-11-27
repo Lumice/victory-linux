@@ -1572,6 +1572,25 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     drop(freed);
 }
 
+/// A reusable PC-memory (`Host::shared_buffer`, L0 write-back) buffer holding
+/// [`MASKED_PATCH`] words: exclusively owned by a [`CardPlan`] while its
+/// submission is in flight and returned to `CardWork::patch_buffers` in
+/// [`Host::card_done`], avoiding per-submission `CreateCommittedResource` churn.
+struct PatchBuffer {
+    buffer: ID3D12Resource,
+    data: usize,
+    capacity: u64,
+}
+
+// SAFETY: D3D12 resource (free-threaded) and its persistent mapping; only
+// written by `Host::card_before` while exclusively owned and only recycled in
+// `Host::card_done` after the submission's fence completes.
+unsafe impl Send for PatchBuffer {}
+
+/// Minimum capacity of a pooled [`PatchBuffer`] (1 MiB) and max idle buffers kept.
+const MIN_PATCH_BUFFER_BYTES: u64 = 1 << 20;
+const MAX_POOLED_PATCH_BUFFERS: usize = 8;
+
 /// What the host keeps for copies in the card's own memory
 /// ([`crate::shadow::cards`]): three lists of ours and the compare.
 struct CardWork {
@@ -1589,6 +1608,9 @@ struct CardWork {
     pso: ID3D12PipelineState,
     /// With `VICTORY_MASKED_PATCH`: [`MASKED_PATCH`]'s pipeline, with `root`.
     patch_pso: Option<ID3D12PipelineState>,
+    /// Pooled PC-memory buffers for [`MASKED_PATCH`] words, returned by
+    /// `Host::card_done` once the flight has completed.
+    patch_buffers: Vec<PatchBuffer>,
     /// One dword per piece compared, set where the piece differs: PC
     /// memory, mapped (buffer, mapping, bytes).
     differs: (ID3D12Resource, usize, u64),
@@ -2034,8 +2056,9 @@ struct CardPlan {
     /// submission has run.
     _synced: Vec<std::sync::Arc<crate::shadow::Shadow>>,
     /// The masked patch's words ([`MASKED_PATCH`]), read by the plan's
-    /// list: alive until the submission has run.
-    _patch: Option<ID3D12Resource>,
+    /// list: owned until the submission has run, then returned to
+    /// `CardWork::patch_buffers` in `Host::card_done`.
+    _patch: Option<PatchBuffer>,
     /// The lists of ours the plan recorded (whether the compare, the
     /// list), given back by `Host::card_done`.
     lists: Vec<(bool, Prelude)>,
@@ -3765,14 +3788,16 @@ fn late_line(frames: f64) {
             why[3]
         );
         if crate::shadow::masked_patch_mode() != 0 {
-            let p = [0, 1, 2, 3].map(|i| crate::shadow::PATCHED[i].swap(0, Ordering::Relaxed));
+            let p = [0, 1, 2, 3, 4, 5].map(|i| crate::shadow::PATCHED[i].swap(0, Ordering::Relaxed));
             tracing::info!(
                 "masked patches per frame (VICTORY_MASKED_PATCH): {:.1} pages past the merge's cap patched instead of a settle, \
-                 {:.0} dwords, {:.1} dispatches in {:.1} submissions",
+                 {:.0} dwords, {:.1} dispatches in {:.1} submissions, {:.1} coalesced spans, {:.1} hash passes from patches",
                 p[0] as f64 / frames,
                 p[1] as f64 / frames,
                 p[2] as f64 / frames,
-                p[3] as f64 / frames
+                p[3] as f64 / frames,
+                p[4] as f64 / frames,
+                p[5] as f64 / frames,
             );
         }
     }
@@ -4339,6 +4364,7 @@ impl Host {
             root,
             pso,
             patch_pso,
+            patch_buffers: Vec::new(),
             differs: (differs, data as usize, RESULTS),
             fetched: None,
             taken: 0,
@@ -4528,18 +4554,20 @@ impl Host {
                 dirty.push((shadow.clone(), Vec::new()));
             }
         }
-        // The patches' words in one buffer the card reads (PC memory), each
-        // copy's from its first word on.
-        let mut patch_buffer: Option<ID3D12Resource> = None;
+        // The patches' words in one pooled buffer the card reads (PC memory),
+        // each copy's from its first word on.
+        let mut patch_buffer: Option<PatchBuffer> = None;
         let mut patch_at: Vec<(Arc<crate::shadow::Shadow>, u32, u32)> = Vec::new();
         if !patches.is_empty() {
             let words: usize = patches.iter().map(|(_, w, _)| w.len()).sum();
-            match (work.patch_pso.is_some(), self.shared_buffer((words * 12).max(16) as u64)) {
-                (true, Some((buffer, data))) => {
-                    name(&buffer, || "masked patch words".into());
+            let need = (words as u64).saturating_mul(12).max(16);
+            match (work.patch_pso.is_some(), self.take_patch_buffer(work, need)) {
+                (true, Some(buf)) => {
+                    let data = buf.data as *mut u8;
                     let mut first = 0u32;
                     for (shadow, w, _) in &patches {
-                        // SAFETY: the mapping holds `words` words of 12 bytes.
+                        // SAFETY: `buf.capacity >= words * 12`, exclusively owned
+                        // until `Host::card_done` after this submission's fence.
                         unsafe {
                             std::ptr::copy_nonoverlapping(
                                 w.as_ptr().cast::<u8>(),
@@ -4551,7 +4579,7 @@ impl Host {
                         first += w.len() as u32;
                     }
                     crate::shadow::PATCHED[3].fetch_add(1, Ordering::Relaxed);
-                    patch_buffer = Some(buffer);
+                    patch_buffer = Some(buf);
                 }
                 _ => fail(format_args!(
                     "no memory or pipeline for the masked patch of host copies in the card's memory (VICTORY_MASKED_PATCH)"
@@ -4624,11 +4652,11 @@ impl Host {
                     // directly to its next state in this list (COPY_DEST when
                     // ranges also follow, NON_PIXEL_SHADER_RESOURCE when only
                     // rehashing follows, or COMMON when neither follows).
-                    if let (Some(words), Some(pso)) = (&patch_buffer, &work.patch_pso) {
+                    if let (Some(patch_buf), Some(pso)) = (&patch_buffer, &work.patch_pso) {
                         list.SetComputeRootSignature(&work.root);
                         list.SetPipelineState(pso);
                         list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
-                        list.SetComputeRootShaderResourceView(1, words.GetGPUVirtualAddress());
+                        list.SetComputeRootShaderResourceView(1, patch_buf.buffer.GetGPUVirtualAddress());
                         let moves: Vec<_> = patch_at
                             .iter()
                             .map(|(s, _, _)| transition(&s.buffer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
@@ -4670,10 +4698,11 @@ impl Host {
                         let Some((staging, before, size)) = shadow.card_sides() else {
                             continue;
                         };
-                        let patched = patches
+                        let patched: &[crate::shadow::CardSpan] = patches
                             .iter()
                             .find(|(s, _, _)| Arc::ptr_eq(s, shadow))
                             .map_or(&[][..], |(_, _, r)| &r[..]);
+                        let was_patched = patch_at.iter().any(|(s, _, _)| Arc::ptr_eq(s, shadow));
                         for &(a, b) in ranges {
                             match &landed {
                                 Some(landing) => list.CopyBufferRegion(&shadow.buffer, a as u64, landing, at, (b - a) as u64),
@@ -4692,7 +4721,7 @@ impl Host {
                             // Explicitly transitioned to COPY_DEST after a masked patch:
                             // return to COMMON before list close (explicit write states do
                             // not auto-decay on a direct command list).
-                            if !patched.is_empty() && !ranges.is_empty() {
+                            if was_patched && !ranges.is_empty() {
                                 list.ResourceBarrier(&[transition(
                                     &shadow.buffer,
                                     D3D12_RESOURCE_STATE_COPY_DEST,
@@ -4719,13 +4748,36 @@ impl Host {
                         list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
                         list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
                         list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
-                        let runs: Vec<crate::shadow::CardSpan> = if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
-                            vec![shadow.card_run(0, usize::MAX)]
-                        } else {
-                            ranges.iter().chain(patched).map(|&(a, b)| shadow.card_run(a, b)).collect()
-                        };
-                        // The same pieces in fewer passes (`rehash_runs`).
-                        let runs = if rehash_runs() { crate::shadow::joined_piece_runs(runs) } else { runs };
+                        let (runs, patch_passes): (Vec<crate::shadow::CardSpan>, u64) =
+                            if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
+                                (vec![shadow.card_run(0, usize::MAX)], 0)
+                            } else {
+                                let dirty_runs: Vec<crate::shadow::CardSpan> =
+                                    ranges.iter().map(|&(a, b)| shadow.card_run(a, b)).collect();
+                                if rehash_runs() {
+                                    let dirty_joined = crate::shadow::joined_piece_runs(dirty_runs);
+                                    if patched.is_empty() {
+                                        (dirty_joined, 0)
+                                    } else {
+                                        let dirty_count = dirty_joined.len();
+                                        let mut all = dirty_joined;
+                                        all.extend_from_slice(patched);
+                                        let all = crate::shadow::joined_piece_runs(all);
+                                        let added = all.len().saturating_sub(dirty_count) as u64;
+                                        (all, added)
+                                    }
+                                } else {
+                                    // `patched` is already coalesced into 64 KiB piece runs in
+                                    // `card_patches`, so masked patches rehash per piece run even
+                                    // when `VICTORY_CARD_REHASH_RUNS` is off.
+                                    let mut all = dirty_runs;
+                                    all.extend_from_slice(patched);
+                                    (all, patched.len() as u64)
+                                }
+                            };
+                        if patch_passes > 0 {
+                            crate::shadow::PATCHED[5].fetch_add(patch_passes, Ordering::Relaxed);
+                        }
                         CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
                         CARD_PASSES[1].fetch_add(runs.iter().map(|r| u64::from(r.pieces)).sum::<u64>(), Ordering::Relaxed);
                         for run in runs {
@@ -4890,24 +4942,69 @@ impl Host {
             .is_some_and(|work| u64::from(work.taken) * 8 > work.differs.2)
     }
 
+    /// Takes a pooled [`PatchBuffer`] of at least `need` bytes from `work`, or
+    /// allocates a power-of-two sized L0 `shared_buffer` if none fits (retiring
+    /// one undersized idle buffer so the pool does not accumulate stale small
+    /// buffers as peak patch size grows).
+    fn take_patch_buffer(&self, work: &mut CardWork, need: u64) -> Option<PatchBuffer> {
+        if let Some((idx, _)) = work
+            .patch_buffers
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.capacity >= need)
+            .min_by_key(|(_, b)| b.capacity)
+        {
+            return Some(work.patch_buffers.swap_remove(idx));
+        }
+        if let Some((idx, _)) = work.patch_buffers.iter().enumerate().min_by_key(|(_, b)| b.capacity) {
+            let _ = work.patch_buffers.swap_remove(idx);
+        }
+        let cap = need.max(MIN_PATCH_BUFFER_BYTES).checked_next_power_of_two().unwrap_or(need);
+        let (buffer, data) = self.shared_buffer(cap)?;
+        name(&buffer, || "masked patch words".into());
+        Some(PatchBuffer {
+            buffer,
+            data: data as usize,
+            capacity: cap,
+        })
+    }
+
     /// The plan's submission has run and its results were read
     /// ([`Host::card_back`]): its lists are free for the next plan. Called
     /// when nothing of ours is on the card, so the compare's results start
     /// from the beginning again.
     fn card_done(&self, plan: CardPlan) {
-        let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(work) = work.as_mut() else {
-            return;
-        };
-        for (check, list) in plan.lists {
-            if check { work.check.push(list) } else { work.sync.push(list) }
+        let CardPlan {
+            lists,
+            _patch,
+            _synced,
+            ..
+        } = plan;
+        let mut excess_patch = None;
+        {
+            let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(work) = work.as_mut() else {
+                return;
+            };
+            for (check, list) in lists {
+                if check { work.check.push(list) } else { work.sync.push(list) }
+            }
+            if let Some(patch_buf) = _patch {
+                if work.patch_buffers.len() < MAX_POOLED_PATCH_BUFFERS {
+                    work.patch_buffers.push(patch_buf);
+                } else {
+                    excess_patch = Some(patch_buf);
+                }
+            }
+            work.out = work.out.saturating_sub(1);
+            // With the relay other plans may be on the card, their results
+            // not read yet: the area starts again only when none is out.
+            if !relay() || work.out == 0 {
+                work.taken = 0;
+            }
         }
-        work.out = work.out.saturating_sub(1);
-        // With the relay other plans may be on the card, their results
-        // not read yet: the area starts again only when none is out.
-        if !relay() || work.out == 0 {
-            work.taken = 0;
-        }
+        drop(excess_patch);
+        drop(_synced);
     }
 
     /// The relay's own list, fence, event for [`Host::relay_card_back`].
