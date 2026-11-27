@@ -170,6 +170,357 @@ fn mirror(handle: u64) {
     }
 }
 
+/// Parses `VICTORY_SYNC_HEAPS_MT` (opt-in; off when unset or `"0"`).
+/// `"1"` enables the multithreaded raw-byte diff path using `VICTORY_VIEW_THREADS`
+/// (if set, clamped `1..=16`) or 6 threads (matching fxceless `44629de2`);
+/// an integer `>= 2` sets the thread count directly (clamped `2..=16`).
+#[cfg(windows)]
+fn parse_sync_heaps_mt(val: Option<&str>, view_threads: Option<&str>) -> Option<usize> {
+    let raw = val?.trim();
+    if raw.is_empty() || raw == "0" {
+        return None;
+    }
+    if raw == "1" {
+        let threads = view_threads
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(6);
+        return Some(threads.clamp(1, 16));
+    }
+    raw.parse::<usize>()
+        .ok()
+        .filter(|&n| n >= 2)
+        .map(|n| n.clamp(2, 16))
+}
+
+/// Thread count for `VICTORY_SYNC_HEAPS_MT`, or `None` when disabled (default).
+#[cfg(windows)]
+fn sync_heaps_mt_threads() -> Option<usize> {
+    static THREADS: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *THREADS.get_or_init(|| {
+        let threads = parse_sync_heaps_mt(
+            std::env::var("VICTORY_SYNC_HEAPS_MT").ok().as_deref(),
+            std::env::var("VICTORY_VIEW_THREADS").ok().as_deref(),
+        );
+        if let Some(threads) = threads {
+            tracing::info!(
+                threads,
+                "multithreaded cached descriptor heap sync enabled (VICTORY_SYNC_HEAPS_MT): {threads} threads, raw-byte record diff, skip empty slots"
+            );
+        }
+        threads
+    })
+}
+
+/// Pages [`sync_heaps_mt`] assigns to each worker task at a time (fxceless `44629de2`).
+#[cfg(windows)]
+const SYNC_PAGES: usize = 8;
+
+/// Records [`sync_heaps_mt`] mirrors per worker task at a time (fxceless `44629de2`).
+#[cfg(windows)]
+const SYNC_AT_A_TIME: usize = 256;
+
+/// Reusable worker pool for [`sync_heaps_mt`] (adapted from fxceless `land.rs`).
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+struct SyncWork(*const (dyn Fn(usize) + Sync + 'static));
+
+// SAFETY: the referenced closure is `Sync` and stays alive until `SyncPool::each`
+// drains `running` to 0 before returning.
+#[cfg(windows)]
+unsafe impl Send for SyncWork {}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct SyncPoolState {
+    work: Option<SyncWork>,
+    next: usize,
+    count: usize,
+    running: usize,
+    panicked: bool,
+}
+
+#[cfg(windows)]
+struct SyncPool {
+    threads: usize,
+    turn: std::sync::Mutex<()>,
+    state: std::sync::Mutex<SyncPoolState>,
+    more: std::sync::Condvar,
+    idle: std::sync::Condvar,
+}
+
+#[cfg(windows)]
+impl SyncPool {
+    fn new(name: &'static str, threads: usize) -> &'static Self {
+        let pool: &'static Self = Box::leak(Box::new(SyncPool {
+            threads,
+            turn: std::sync::Mutex::new(()),
+            state: std::sync::Mutex::new(SyncPoolState::default()),
+            more: std::sync::Condvar::new(),
+            idle: std::sync::Condvar::new(),
+        }));
+        for i in 1..threads {
+            let _ = std::thread::Builder::new()
+                .name(format!("{name}-{i}"))
+                .spawn(move || pool.help());
+        }
+        pool
+    }
+
+    fn take(state: &mut SyncPoolState) -> Option<(SyncWork, usize)> {
+        let work = state.work?;
+        if state.next >= state.count {
+            return None;
+        }
+        let i = state.next;
+        state.next += 1;
+        Some((work, i))
+    }
+
+    fn help(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let Some((work, i)) = Self::take(&mut state) else {
+                state = self.more.wait(state).unwrap_or_else(|e| e.into_inner());
+                continue;
+            };
+            state.running += 1;
+            drop(state);
+            // SAFETY: counted in `running`, so `each` has not returned and `work.0` is live.
+            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                (*work.0)(i)
+            }));
+            state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.running -= 1;
+            state.panicked |= ran.is_err();
+            if state.running == 0 {
+                self.idle.notify_all();
+            }
+        }
+    }
+
+    fn each(&self, count: usize, f: &(dyn Fn(usize) + Sync)) {
+        if count < 2 || self.threads < 2 {
+            (0..count).for_each(f);
+            return;
+        }
+        let _turn = self.turn.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: the `'static` lifetime is erased only until `each` drains `running` to 0 below.
+        let work = SyncWork(unsafe {
+            std::mem::transmute::<
+                *const (dyn Fn(usize) + Sync + '_),
+                *const (dyn Fn(usize) + Sync + 'static),
+            >(f)
+        });
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.work = Some(work);
+            state.next = 0;
+            state.count = count;
+            state.panicked = false;
+        }
+        if count > self.threads {
+            self.more.notify_all();
+        } else {
+            for _ in 1..count {
+                self.more.notify_one();
+            }
+        }
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            loop {
+                let next = {
+                    let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    Self::take(&mut state)
+                };
+                let Some((_, i)) = next else { break };
+                f(i);
+            }
+        }));
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.work = None;
+        while state.running > 0 {
+            state = self.idle.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        let panicked = state.panicked;
+        drop(state);
+        if let Err(panic) = ran {
+            std::panic::resume_unwind(panic);
+        }
+        assert!(!panicked, "a descriptor sync worker panicked");
+    }
+}
+
+/// Runs `f(0..count)` across the calling thread and `threads - 1` persistent
+/// `victory-sync` helpers (lazily spawned only when `VICTORY_SYNC_HEAPS_MT` is enabled).
+#[cfg(windows)]
+fn each_sync(threads: usize, count: usize, f: &(dyn Fn(usize) + Sync)) {
+    static POOL: std::sync::OnceLock<&'static SyncPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| SyncPool::new("victory-sync", threads))
+        .each(count, f);
+}
+
+/// Sorts, coalesces, and splits byte ranges into strictly disjoint `page_size`-aligned
+/// `(from, to)` slices (`parts[i].1 <= parts[i + 1].0`), guaranteeing disjoint slot
+/// ownership across parallel [`host::Copied::changes`] workers.
+#[cfg(windows)]
+fn sync_page_parts(mut taken: Vec<(usize, usize)>, page_size: usize) -> Vec<(usize, usize)> {
+    debug_assert!(page_size.is_power_of_two());
+    taken.retain(|&(from, to)| from < to);
+    taken.sort_unstable_by_key(|&(from, _)| from);
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(taken.len());
+    for (from, to) in taken {
+        match merged.last_mut() {
+            Some((_, last_end)) if from <= *last_end => {
+                *last_end = (*last_end).max(to);
+            }
+            _ => merged.push((from, to)),
+        }
+    }
+    let mask = !(page_size - 1);
+    let mut parts = Vec::new();
+    for (range_from, range_end) in merged {
+        let mut page = range_from & mask;
+        while page < range_end {
+            parts.push((page.max(range_from), (page + page_size).min(range_end)));
+            page += page_size;
+        }
+    }
+    parts
+}
+
+/// Per-chunk output gathered by a worker in [`sync_heaps_mt`].
+#[cfg(windows)]
+#[derive(Default)]
+struct SyncPart {
+    pages: u64,
+    looked: u64,
+    tabled: u64,
+    nothing: u64,
+    make: Vec<u32>,
+}
+
+/// Extra per-frame stats recorded when `VICTORY_SYNC_HEAPS_MT` is enabled:
+/// empty slots skipped, asking ns, read+compare ns, making ns.
+#[cfg(windows)]
+static SYNC_MT_STATS: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Multithreaded, raw-byte-cached path for [`sync_heaps`] (fxceless `44629de2`),
+/// active only when `VICTORY_SYNC_HEAPS_MT` is set.
+#[cfg(windows)]
+fn sync_heaps_mt(threads: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let started = std::time::Instant::now();
+    let (mut pages, mut looked, mut mirrored, mut tabled, mut nothing) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    let mut spent = [0u64; 3]; // asking, reading+comparing, making (ns)
+    let since = |at: std::time::Instant| at.elapsed().as_nanos() as u64;
+    let frame = crate::frame::current();
+    let _one = SYNCING.lock().unwrap_or_else(|e| e.into_inner());
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut make: Vec<u32> = Vec::new();
+    for &(start, end, at) in heaps.iter() {
+        // SAFETY: registered heaps are live (removed when dropped).
+        let heap = unsafe { &*(at as *const Heap) };
+        let (Some(Some(host)), Some(written), Some(step)) =
+            (heap.host.get(), &heap.written, increment(heap.desc.kind))
+        else {
+            continue;
+        };
+        let step = u64::from(step);
+        let mirrored_count = heap.desc.count.min(host.count());
+        let began = std::time::Instant::now();
+        let taken = written.take(start as usize, end as usize);
+        spent[0] += since(began);
+        let parts = sync_page_parts(taken, crate::watch::PAGE);
+        if parts.is_empty() {
+            continue;
+        }
+        let began = std::time::Instant::now();
+        let copied = host.copied_begin(step as usize);
+        let samplers = heap.samplers();
+        let found: Vec<std::sync::Mutex<SyncPart>> =
+            parts.chunks(SYNC_PAGES).map(|_| Default::default()).collect();
+        each_sync(threads, found.len(), &|n| {
+            let mut out = SyncPart::default();
+            let mut page_bytes: Vec<u8> = Vec::new();
+            let mut changed: Vec<u32> = Vec::new();
+            for &(from, to) in parts.chunks(SYNC_PAGES).nth(n).unwrap_or_default() {
+                page_bytes.resize(to - from, 0);
+                if !crate::host::read_into(from as *const u8, &mut page_bytes) {
+                    continue;
+                }
+                out.pages += 1;
+                let slots = changed_slots(from, to, start as usize, step, mirrored_count);
+                // A record straddling a range boundary is left to the range holding its first byte.
+                let first = ((from - start as usize) as u64).div_ceil(step).max(slots.start);
+                let Some(records) = page_bytes.get((start + first * step) as usize - from..) else {
+                    continue;
+                };
+                let count = (records.len() as u64 / step).min(slots.end.saturating_sub(first));
+                out.looked += count;
+                if count == 0 {
+                    continue;
+                }
+                changed.clear();
+                // SAFETY: `sync_page_parts` produces strictly disjoint non-overlapping byte
+                // slices, and each part only inspects records lying wholly inside `[from, to)`.
+                unsafe { copied.changes(first as u32, &records[..(count * step) as usize], &mut changed) };
+                for &index in &changed {
+                    let at = (u64::from(index) - first) as usize * step as usize;
+                    let tag = records
+                        .get(at..at + 4)
+                        .and_then(|b| b.try_into().ok())
+                        .map_or(0, u32::from_le_bytes);
+                    if !samplers && tag == VIEW_TAG && host.copied_tabled(index, frame) {
+                        out.tabled += 1;
+                        continue;
+                    }
+                    // No view in a slot that already shows none: mirror(..., false) would be a no-op.
+                    if tag != VIEW_TAG && host.shows_none(index) {
+                        out.nothing += 1;
+                        continue;
+                    }
+                    out.make.push(index);
+                }
+            }
+            *found[n].lock().unwrap_or_else(|e| e.into_inner()) = out;
+        });
+        drop(copied);
+        make.clear();
+        for part in found {
+            let mut part = part.into_inner().unwrap_or_else(|e| e.into_inner());
+            pages += part.pages;
+            looked += part.looked;
+            tabled += part.tabled;
+            nothing += part.nothing;
+            mirrored += part.make.len() as u64;
+            make.append(&mut part.make);
+        }
+        spent[1] += since(began);
+        let began = std::time::Instant::now();
+        each_sync(threads, make.len().div_ceil(SYNC_AT_A_TIME), &|n| {
+            for &index in make.chunks(SYNC_AT_A_TIME).nth(n).unwrap_or_default() {
+                host.mirror(index, start + u64::from(index) * step, false);
+            }
+        });
+        spent[2] += since(began);
+    }
+    drop(heaps);
+    let micros = started.elapsed().as_micros() as u64;
+    for (count, n) in SYNCED.iter().zip([pages, looked, mirrored, micros]) {
+        count.fetch_add(n, Relaxed);
+    }
+    if tabled > 0 {
+        host::COPIED_TABLED.fetch_add(tabled, Relaxed);
+    }
+    for (count, n) in SYNC_MT_STATS
+        .iter()
+        .zip([nothing, spent[0], spent[1], spent[2]])
+    {
+        count.fetch_add(n, Relaxed);
+    }
+}
+
 /// Mirrors records copied directly into placed shader-visible heaps. Calls
 /// to `Create*View` are already mirrored by [`mirror`]; raw CPU copies leave
 /// only write-watch pages to reveal which slots changed.
@@ -184,6 +535,10 @@ pub(crate) fn sync_heaps() {
     use std::sync::atomic::Ordering::Relaxed;
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_SYNC").is_none_or(|v| v != "0")) {
+        return;
+    }
+    if let Some(threads) = sync_heaps_mt_threads() {
+        sync_heaps_mt(threads);
         return;
     }
     let started = std::time::Instant::now();
@@ -277,6 +632,17 @@ pub(crate) fn sync_line(frames: f64) {
         host::COPIED_TABLED.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames,
         micros as f64 / 1000.0 / frames
     );
+    if let Some(threads) = sync_heaps_mt_threads() {
+        let [nothing, ask_ns, read_cmp_ns, make_ns] =
+            [0, 1, 2, 3].map(|i| SYNC_MT_STATS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
+        tracing::info!(
+            "descriptor heap sync MT split (VICTORY_SYNC_HEAPS_MT, {threads} threads): per frame {:.0} empty slots skipped; {:.2} ms asking, {:.2} ms reading+comparing, {:.2} ms making",
+            nothing as f64 / frames,
+            ask_ns as f64 / 1e6 / frames,
+            read_cmp_ns as f64 / 1e6 / frames,
+            make_ns as f64 / 1e6 / frames
+        );
+    }
 }
 
 /// Whether [`sync_heaps`] hands a changed page's records to the host heap
@@ -1195,6 +1561,63 @@ mod tests {
     fn create(desc: HeapDesc, placement: Placement, out: &mut This) -> HRESULT {
         let extended = Extended(desc, placement);
         create_heap(std::ptr::null(), &extended.0, &HEAP_IIDS[0], out)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn parse_sync_heaps_mt_modes() {
+        assert_eq!(parse_sync_heaps_mt(None, None), None);
+        assert_eq!(parse_sync_heaps_mt(Some(""), None), None);
+        assert_eq!(parse_sync_heaps_mt(Some("0"), None), None);
+        assert_eq!(parse_sync_heaps_mt(Some("abc"), None), None);
+        assert_eq!(parse_sync_heaps_mt(Some("1"), None), Some(6));
+        assert_eq!(parse_sync_heaps_mt(Some("1"), Some("4")), Some(4));
+        assert_eq!(parse_sync_heaps_mt(Some("1"), Some("99")), Some(16));
+        assert_eq!(parse_sync_heaps_mt(Some("4"), None), Some(4));
+        assert_eq!(parse_sync_heaps_mt(Some("32"), None), Some(16));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sync_page_parts_merges_overlaps_and_splits_disjoint_pages() {
+        let p = 64 << 10;
+        let parts = sync_page_parts(
+            vec![
+                (p * 3 + 128, p * 4 + 64),
+                (p, p * 2),
+                (p + 32, p * 2 + 512),
+                (p * 3, p * 3), // empty
+            ],
+            p,
+        );
+        assert_eq!(
+            parts,
+            vec![
+                (p, p * 2),
+                (p * 2, p * 2 + 512),
+                (p * 3 + 128, p * 4),
+                (p * 4, p * 4 + 64),
+            ]
+        );
+        for w in parts.windows(2) {
+            assert!(w[0].1 <= w[1].0, "parts must be strictly disjoint");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sync_pool_runs_every_item_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let pool = SyncPool::new("victory-sync-test", 4);
+        for count in [0usize, 1, 2, 7, 128] {
+            let hits: Vec<AtomicUsize> = (0..count).map(|_| AtomicUsize::new(0)).collect();
+            pool.each(count, &|i| {
+                hits[i].fetch_add(1, Ordering::Relaxed);
+            });
+            for (i, h) in hits.iter().enumerate() {
+                assert_eq!(h.load(Ordering::Relaxed), 1, "count={count} item={i}");
+            }
+        }
     }
 
     #[cfg(windows)]
