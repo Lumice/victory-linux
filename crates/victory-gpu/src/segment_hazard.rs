@@ -321,9 +321,20 @@ pub(crate) enum SegmentSync {
     /// transitions on the scratch buffer + compute clamp root/PSO switch +
     /// `host_pipeline = 0; host_roots[1] = 0`.
     Full,
-    /// Targeted: emit a global UAV barrier only when a UAV-writing dispatch or
-    /// draw executed on this host list since the last global UAV barrier.
+    /// Legacy targeted mode: emit a global UAV barrier only when a UAV-writing
+    /// dispatch or draw (by the original `cfb6bcc7` classifier) executed on
+    /// this host list since the last global UAV barrier.
     AfterWrites,
+    /// Precise targeted mode: emit a global UAV barrier when any classified
+    /// memory-writing dispatch, draw, or runtime pass (including `Mimg` stores
+    /// and atomics, GDS/append-consume, bindless/heap-indexed UAV access,
+    /// unknown writers, and ambient/clamp/compare/stretch runtime passes) ran
+    /// on this host list since the last global UAV barrier.
+    Writes,
+    /// Combines [`SegmentSync::Writes`] (targeted UAV barriers) with
+    /// [`SegmentSync::State`] (always resetting `host_pipeline` and
+    /// `host_roots[1]` on skipped inline clamps).
+    WritesState,
 }
 
 impl SegmentSync {
@@ -335,7 +346,24 @@ impl SegmentSync {
             SegmentSync::Both => "both",
             SegmentSync::Full => "full",
             SegmentSync::AfterWrites => "after_writes",
+            SegmentSync::Writes => "writes",
+            SegmentSync::WritesState => "writes+state",
         }
+    }
+
+    /// Whether this mode tracks per-list write dirtiness (`uav_dirty`).
+    pub(crate) fn tracks_writes(self) -> bool {
+        matches!(
+            self,
+            SegmentSync::AfterWrites | SegmentSync::Writes | SegmentSync::WritesState
+        )
+    }
+
+    /// Whether this mode uses the precise memory-write classifier (and runtime
+    /// pass dirtying for unwaited clamps, compare, and upscale stretch) rather
+    /// than the legacy `after_writes` classifier.
+    pub(crate) fn uses_precise_writes(self) -> bool {
+        matches!(self, SegmentSync::Writes | SegmentSync::WritesState)
     }
 }
 
@@ -362,9 +390,282 @@ pub(crate) fn parse_segment_sync(value: Option<&str>) -> Result<SegmentSync, &st
         Ok(SegmentSync::Full)
     } else if trimmed.eq_ignore_ascii_case("after_writes") {
         Ok(SegmentSync::AfterWrites)
+    } else if trimmed.eq_ignore_ascii_case("writes") {
+        Ok(SegmentSync::Writes)
+    } else if trimmed.eq_ignore_ascii_case("writes+state")
+        || trimmed.eq_ignore_ascii_case("state+writes")
+    {
+        Ok(SegmentSync::WritesState)
     } else {
         Err(trimmed)
     }
+}
+
+/// Primary category explaining why `uav_dirty` was set before a write-gated
+/// segment sync emitted a global UAV barrier.
+#[repr(usize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WriteReason {
+    /// Buffer store/atomic (`Mubuf`/`Mtbuf`/`Smem`/`Flat`/`Global`), GDS /
+    /// append-consume (`Ds`), or explicit root / 4-dword table UAV.
+    BufferStore = 0,
+    /// Texture/image store or atomic (`Mimg`), or explicit 8-dword table UAV.
+    ImageStore = 1,
+    /// Bindless or heap-indexed UAV access (`SLOT_MEMORY`, `root_indexed_views`,
+    /// or compute `SLOT_STRIDES` without a decoded explicit store).
+    Bindless = 2,
+    /// Our own runtime GPU pass on the title list (ambient stand-in, unwaited
+    /// inline indirect clamp, window-check compare, or upscale stretch).
+    RuntimePass = 3,
+    /// Conservative fallback: unbuilt/missing pipeline, absent XDAT native code,
+    /// decode failure, unknown opcode in a memory/DS/SOP1 encoding, indirect
+    /// jump (`s_setpc_b64`/`s_swappc_b64`), or `ResourceType::Other`.
+    Unknown = 4,
+}
+
+impl WriteReason {
+    pub(crate) const COUNT: usize = 5;
+}
+
+/// Bitmask of memory-write categories tracked per shader, pipeline, and host
+/// command list. Stored in an `AtomicU8` on `HostList`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WriteFlags(u8);
+
+impl WriteFlags {
+    pub(crate) const NONE: Self = Self(0);
+    pub(crate) const BUFFER_STORE: Self = Self(1 << (WriteReason::BufferStore as u8));
+    pub(crate) const IMAGE_STORE: Self = Self(1 << (WriteReason::ImageStore as u8));
+    pub(crate) const BINDLESS: Self = Self(1 << (WriteReason::Bindless as u8));
+    pub(crate) const RUNTIME_PASS: Self = Self(1 << (WriteReason::RuntimePass as u8));
+    pub(crate) const UNKNOWN: Self = Self(1 << (WriteReason::Unknown as u8));
+    const ALL_MASK: u8 = (1 << WriteReason::COUNT) - 1;
+
+    pub(crate) const fn bits(self) -> u8 {
+        self.0
+    }
+
+    pub(crate) const fn from_bits_truncate(bits: u8) -> Self {
+        Self(bits & Self::ALL_MASK)
+    }
+
+    pub(crate) const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub(crate) const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    /// Picks one deterministic primary reason for diagnostic attribution when
+    /// one or more write categories accumulated since the last global UAV
+    /// barrier: `BufferStore > ImageStore > Bindless > RuntimePass > Unknown`.
+    pub(crate) const fn primary_reason(self) -> Option<WriteReason> {
+        if self.contains(Self::BUFFER_STORE) {
+            Some(WriteReason::BufferStore)
+        } else if self.contains(Self::IMAGE_STORE) {
+            Some(WriteReason::ImageStore)
+        } else if self.contains(Self::BINDLESS) {
+            Some(WriteReason::Bindless)
+        } else if self.contains(Self::RUNTIME_PASS) {
+            Some(WriteReason::RuntimePass)
+        } else if self.contains(Self::UNKNOWN) {
+            Some(WriteReason::Unknown)
+        } else {
+            None
+        }
+    }
+}
+
+impl std::ops::BitOr for WriteFlags {
+    type Output = Self;
+    fn bitor(self, rhs: Self) -> Self {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl std::ops::BitOrAssign for WriteFlags {
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
+/// Classifies the GFX10 native machine code of one shader program into
+/// [`WriteFlags`].
+///
+/// Covers:
+/// - `Mubuf`, `Mtbuf`, `Smem`, `Flat`, `Global` stores and atomics (excluding
+///   thread-private `scratch` ops) -> `BUFFER_STORE`; unknown opcodes -> `UNKNOWN`.
+/// - `Mimg` stores (`image_store*`) and atomics (`image_atomic_*`) -> `IMAGE_STORE`;
+///   unknown opcodes -> `UNKNOWN`.
+/// - `Ds` GDS operations (`w0` bit 17 set), `ds_append`, `ds_consume`,
+///   `ds_ordered_count`, and `ds_gws*` -> `BUFFER_STORE`; unknown opcodes -> `UNKNOWN`.
+///   Plain workgroup-local LDS ops (`gds == 0`) are not global writes.
+/// - `Sop1` indirect jumps (`s_setpc_b64`, `s_swappc_b64`) or unknown opcodes -> `UNKNOWN`.
+/// - Decode errors -> `UNKNOWN`.
+pub(crate) fn classify_gfx10_writes(code: &[u8]) -> WriteFlags {
+    use victory_shader::gfx10::{Encoding, decode};
+    let Ok(insts) = decode(code) else {
+        return WriteFlags::UNKNOWN;
+    };
+    let mut flags = WriteFlags::NONE;
+    for i in &insts {
+        let name = i.name();
+        match i.encoding {
+            Encoding::Mubuf
+            | Encoding::Mtbuf
+            | Encoding::Smem
+            | Encoding::Flat
+            | Encoding::Global => match name {
+                None => flags |= WriteFlags::UNKNOWN,
+                Some(n)
+                    if (n.contains("store") || n.contains("atomic"))
+                        && !n.contains("scratch") =>
+                {
+                    flags |= WriteFlags::BUFFER_STORE;
+                }
+                Some(_) => {}
+            },
+            Encoding::Mimg => match name {
+                None => flags |= WriteFlags::UNKNOWN,
+                Some(n) if n.contains("store") || n.contains("atomic") => {
+                    flags |= WriteFlags::IMAGE_STORE;
+                }
+                Some(_) => {}
+            },
+            Encoding::Ds => match name {
+                None => flags |= WriteFlags::UNKNOWN,
+                Some(n) => {
+                    let gds = i.words.first().is_some_and(|&w0| (w0 >> 17) & 1 != 0);
+                    if gds
+                        || matches!(n, "ds_append" | "ds_consume" | "ds_ordered_count")
+                        || n.starts_with("ds_gws")
+                    {
+                        flags |= WriteFlags::BUFFER_STORE;
+                    }
+                }
+            },
+            Encoding::Sop1 => match name {
+                None | Some("s_setpc_b64" | "s_swappc_b64") => flags |= WriteFlags::UNKNOWN,
+                Some(_) => {}
+            },
+            Encoding::Sop2
+            | Encoding::Sopk
+            | Encoding::Sopc
+            | Encoding::Sopp
+            | Encoding::Vop2
+            | Encoding::Vop1
+            | Encoding::Vopc
+            | Encoding::Vop3
+            | Encoding::Vop3p
+            | Encoding::Vintrp
+            | Encoding::Exp
+            | Encoding::Scratch => {}
+        }
+    }
+    flags
+}
+
+/// Pure per-stage metadata fed into [`classify_stage_writes`] and
+/// [`classify_stage_writes_legacy`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct StageWriteMeta {
+    /// Whether this stage belongs to a compute pipeline.
+    pub(crate) compute: bool,
+    /// Legacy buffer-only `Translated::stores` boolean (used solely by
+    /// [`classify_stage_writes_legacy`] to preserve `after_writes` parity).
+    pub(crate) legacy_stores: bool,
+    /// Instruction-level write flags from [`classify_gfx10_writes`] (or
+    /// `WriteFlags::UNKNOWN` when native programs are absent).
+    pub(crate) code_writes: WriteFlags,
+    /// Stage binds a non-fault root UAV (`slot != SLOT_FAULTS`).
+    pub(crate) has_root_uav: bool,
+    /// Stage declares a 4-dword (buffer) `ResourceType::Uav` in `UsedResource`.
+    pub(crate) has_table_buffer_uav: bool,
+    /// Stage declares an 8-dword (image/texture) `ResourceType::Uav` in `UsedResource`.
+    pub(crate) has_table_image_uav: bool,
+    /// Stage declares an unrecognized `ResourceType::Other(_)` in `UsedResource`.
+    pub(crate) has_other_resource: bool,
+    /// Stage accesses dynamically root-constant-indexed descriptor tables.
+    pub(crate) has_root_indexed_views: bool,
+    /// Stage binds `SLOT_STRIDES` (bindless heap buffer stride table).
+    pub(crate) has_slot_strides: bool,
+    /// Stage binds `SLOT_MEMORY` (raw 40-bit title memory access + `SLOT_FAULTS`).
+    pub(crate) has_slot_memory: bool,
+    /// Stage layout or user data references `RootType::ResourceHeap` (SM 6.6
+    /// bindless resource heap, including bindless images without `SLOT_STRIDES`).
+    pub(crate) has_resource_heap: bool,
+}
+
+/// Legacy `VICTORY_SEGMENT_SYNC=after_writes` classifier matching `cfb6bcc7`'s
+/// `State::pipeline_writes_uav` boolean behavior exactly, while still attributing
+/// a [`WriteFlags`] category for diagnostic counters.
+pub(crate) fn classify_stage_writes_legacy(m: StageWriteMeta) -> WriteFlags {
+    let mut flags = WriteFlags::NONE;
+    if m.legacy_stores {
+        if m.code_writes.contains(WriteFlags::BUFFER_STORE) {
+            flags |= WriteFlags::BUFFER_STORE;
+        } else {
+            flags |= WriteFlags::UNKNOWN;
+        }
+    }
+    if m.has_root_uav || m.has_table_buffer_uav {
+        flags |= WriteFlags::BUFFER_STORE;
+    }
+    if m.has_table_image_uav {
+        flags |= WriteFlags::IMAGE_STORE;
+    }
+    if !flags.is_empty() {
+        return flags;
+    }
+    if m.compute && (m.has_root_indexed_views || m.has_slot_strides || m.has_slot_memory) {
+        flags |= WriteFlags::BINDLESS;
+    }
+    flags
+}
+
+/// Precise `VICTORY_SEGMENT_SYNC=writes` / `writes+state` per-stage classifier.
+///
+/// Marks a stage as a writer when any of the following holds:
+/// 1. GFX10 instructions include buffer/SMEM/flat/global stores or atomics,
+///    `Mimg` image stores or atomics, GDS/append-consume/GWS ops, unknown
+///    memory/DS/SOP1 opcodes, indirect jumps, decode errors, or absent native
+///    code (`m.code_writes`).
+/// 2. Explicit non-fault root UAV or `UsedResource` `ResourceType::Uav`
+///    (4-dword -> `BUFFER_STORE`, 8-dword -> `IMAGE_STORE`), or unrecognized
+///    `ResourceType::Other` -> `UNKNOWN`.
+/// 3. Raw title memory (`SLOT_MEMORY`) or dynamically root-indexed descriptor
+///    tables (`root_indexed_views`) on either compute or graphics -> `BINDLESS`.
+/// 4. Compute pipelines using `SLOT_STRIDES` -> `BINDLESS` (strict superset of
+///    `after_writes`).
+/// 5. Any compute or graphics stage with `SLOT_STRIDES` or `ResourceHeap` that
+///    emits a buffer/image store or atomic without static UAV declarations also
+///    tags `BINDLESS`. Graphics stages with `SLOT_STRIDES`/`ResourceHeap` whose
+///    decoded GFX10 code has zero store/atomic/GDS/unknown ops stay read-only.
+pub(crate) fn classify_stage_writes(m: StageWriteMeta) -> WriteFlags {
+    let mut flags = m.code_writes;
+    if m.has_root_uav || m.has_table_buffer_uav {
+        flags |= WriteFlags::BUFFER_STORE;
+    }
+    if m.has_table_image_uav {
+        flags |= WriteFlags::IMAGE_STORE;
+    }
+    if m.has_other_resource {
+        flags |= WriteFlags::UNKNOWN;
+    }
+    if m.has_slot_memory || m.has_root_indexed_views {
+        flags |= WriteFlags::BINDLESS;
+    }
+    if m.compute && m.has_slot_strides {
+        flags |= WriteFlags::BINDLESS;
+    }
+    let has_static_uav = m.has_root_uav || m.has_table_buffer_uav || m.has_table_image_uav;
+    let has_decoded_write = m.code_writes.contains(WriteFlags::BUFFER_STORE)
+        || m.code_writes.contains(WriteFlags::IMAGE_STORE);
+    if !has_static_uav && (m.has_slot_strides || m.has_resource_heap) && has_decoded_write {
+        flags |= WriteFlags::BINDLESS;
+    }
+    flags
 }
 
 /// Exact actions to take at one batched indirect record site under
@@ -411,31 +712,52 @@ pub(crate) fn decide_segment_sync(
             reset_state: true,
             full_clamp_emulation: true,
         },
-        SegmentSync::AfterWrites => SegmentSyncAction {
+        SegmentSync::AfterWrites | SegmentSync::Writes => SegmentSyncAction {
             uav_barrier: uav_dirty,
             ..Default::default()
+        },
+        SegmentSync::WritesState => SegmentSyncAction {
+            uav_barrier: uav_dirty,
+            reset_state: true,
+            full_clamp_emulation: false,
         },
     }
 }
 
-/// Total syncs inserted by `VICTORY_SEGMENT_SYNC` since process start.
+/// Total sync actions inserted by `VICTORY_SEGMENT_SYNC` since process start.
 static SEGMENT_SYNCS: AtomicU64 = AtomicU64::new(0);
+/// Write-gated UAV barriers inserted since process start, split by the primary
+/// [`WriteReason`] that set `uav_dirty`.
+static SEGMENT_SYNC_REASONS: [AtomicU64; WriteReason::COUNT] =
+    [const { AtomicU64::new(0) }; WriteReason::COUNT];
 /// `(total_syncs, presented_frames)` at the previous `"segments so far"` log
 /// line, for computing interval syncs/frame.
 static SEGMENT_SYNCS_SNAP: Mutex<(u64, u64)> = Mutex::new((0, 0));
 
-/// Counts one inserted segment sync.
-pub(crate) fn record_segment_sync() {
+/// Counts one inserted segment sync action, plus its triggering [`WriteReason`]
+/// when a write-gated global UAV barrier was emitted.
+pub(crate) fn record_segment_sync(reason: Option<WriteReason>) {
     SEGMENT_SYNCS.fetch_add(1, Ordering::Relaxed);
+    if let Some(r) = reason {
+        SEGMENT_SYNC_REASONS[r as usize].fetch_add(1, Ordering::Relaxed);
+    }
 }
 
-/// Formats inserted segment sync totals and interval per-frame rate for the
-/// `"segments so far"` log line.
+/// Snapshot of write-gated segment sync reason counters in [`WriteReason`]
+/// discriminant order.
+pub(crate) fn segment_sync_reason_counts() -> [u64; WriteReason::COUNT] {
+    std::array::from_fn(|i| SEGMENT_SYNC_REASONS[i].load(Ordering::Relaxed))
+}
+
+/// Formats inserted segment sync totals, interval per-frame rate, and (for
+/// write-gated modes) the per-reason dirty split for the `"segments so far"`
+/// log line.
 pub(crate) fn format_segment_sync(mode: SegmentSync, presented: u64) -> String {
     let total = SEGMENT_SYNCS.load(Ordering::Relaxed);
+    let reasons = segment_sync_reason_counts();
     let mut snap = SEGMENT_SYNCS_SNAP.lock().unwrap_or_else(|e| e.into_inner());
     let (prev_total, prev_presented) = *snap;
-    let out = format_segment_sync_rate(mode, total, prev_total, presented, prev_presented);
+    let out = format_segment_sync_rate(mode, total, prev_total, presented, prev_presented, &reasons);
     if presented > prev_presented {
         *snap = (total, presented);
     }
@@ -448,6 +770,7 @@ pub(crate) fn format_segment_sync_rate(
     prev_total: u64,
     presented: u64,
     prev_presented: u64,
+    reasons: &[u64; WriteReason::COUNT],
 ) -> String {
     let delta_syncs = total.saturating_sub(prev_total);
     let delta_frames = presented.saturating_sub(prev_presented);
@@ -458,12 +781,45 @@ pub(crate) fn format_segment_sync_rate(
     } else {
         0.0
     };
-    format!(
-        "segment sync ({}): {} total ({:.1}/frame)",
-        mode.as_str(),
-        total,
-        per_frame,
-    )
+    let buf = reasons[WriteReason::BufferStore as usize];
+    let img = reasons[WriteReason::ImageStore as usize];
+    let bind = reasons[WriteReason::Bindless as usize];
+    let rt = reasons[WriteReason::RuntimePass as usize];
+    let unk = reasons[WriteReason::Unknown as usize];
+    match mode {
+        SegmentSync::AfterWrites | SegmentSync::Writes => format!(
+            "segment sync ({}): {} total ({:.1}/frame; buffer_store={}, image_store={}, bindless={}, runtime_pass={}, unknown={})",
+            mode.as_str(),
+            total,
+            per_frame,
+            buf,
+            img,
+            bind,
+            rt,
+            unk,
+        ),
+        SegmentSync::WritesState => {
+            let uav_total = buf + img + bind + rt + unk;
+            format!(
+                "segment sync ({}): {} total ({:.1}/frame; uav={}: buffer_store={}, image_store={}, bindless={}, runtime_pass={}, unknown={})",
+                mode.as_str(),
+                total,
+                per_frame,
+                uav_total,
+                buf,
+                img,
+                bind,
+                rt,
+                unk,
+            )
+        }
+        _ => format!(
+            "segment sync ({}): {} total ({:.1}/frame)",
+            mode.as_str(),
+            total,
+            per_frame,
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -720,6 +1076,25 @@ mod tests {
             parse_segment_sync(Some("AFTER_WRITES")),
             Ok(SegmentSync::AfterWrites)
         );
+        assert_eq!(parse_segment_sync(Some("writes")), Ok(SegmentSync::Writes));
+        assert_eq!(parse_segment_sync(Some(" WRITES ")), Ok(SegmentSync::Writes));
+        assert_eq!(
+            parse_segment_sync(Some("writes+state")),
+            Ok(SegmentSync::WritesState)
+        );
+        assert_eq!(
+            parse_segment_sync(Some("STATE+WRITES")),
+            Ok(SegmentSync::WritesState)
+        );
+        assert_eq!(SegmentSync::Writes.as_str(), "writes");
+        assert_eq!(SegmentSync::WritesState.as_str(), "writes+state");
+        assert!(SegmentSync::AfterWrites.tracks_writes());
+        assert!(!SegmentSync::AfterWrites.uses_precise_writes());
+        assert!(SegmentSync::Writes.tracks_writes());
+        assert!(SegmentSync::Writes.uses_precise_writes());
+        assert!(SegmentSync::WritesState.tracks_writes());
+        assert!(SegmentSync::WritesState.uses_precise_writes());
+        assert!(!SegmentSync::Uav.tracks_writes());
         assert_eq!(parse_segment_sync(Some(" bogus ")), Err("bogus"));
     }
 
@@ -733,6 +1108,8 @@ mod tests {
             SegmentSync::Both,
             SegmentSync::Full,
             SegmentSync::AfterWrites,
+            SegmentSync::Writes,
+            SegmentSync::WritesState,
         ] {
             assert_eq!(
                 decide_segment_sync(mode, false, true),
@@ -777,16 +1154,36 @@ mod tests {
                 full_clamp_emulation: true,
             }
         );
-        // Targeted after_writes fires strictly when uav_dirty is true.
+        // Targeted after_writes and writes fire strictly when uav_dirty is true.
+        for mode in [SegmentSync::AfterWrites, SegmentSync::Writes] {
+            assert_eq!(
+                decide_segment_sync(mode, true, false),
+                SegmentSyncAction::default()
+            );
+            assert_eq!(
+                decide_segment_sync(mode, true, true),
+                SegmentSyncAction {
+                    uav_barrier: true,
+                    reset_state: false,
+                    full_clamp_emulation: false,
+                }
+            );
+        }
+        // writes+state always resets state on skipped inline clamps, and emits
+        // a global UAV barrier only when uav_dirty is true.
         assert_eq!(
-            decide_segment_sync(SegmentSync::AfterWrites, true, false),
-            SegmentSyncAction::default()
+            decide_segment_sync(SegmentSync::WritesState, true, false),
+            SegmentSyncAction {
+                uav_barrier: false,
+                reset_state: true,
+                full_clamp_emulation: false,
+            }
         );
         assert_eq!(
-            decide_segment_sync(SegmentSync::AfterWrites, true, true),
+            decide_segment_sync(SegmentSync::WritesState, true, true),
             SegmentSyncAction {
                 uav_barrier: true,
-                reset_state: false,
+                reset_state: true,
                 full_clamp_emulation: false,
             }
         );
@@ -794,40 +1191,256 @@ mod tests {
 
     #[test]
     fn segment_sync_rate_formatting_uses_interval_delta_with_fallbacks() {
+        let zero = [0u64; WriteReason::COUNT];
         // Before any frame is presented: 0.0/frame.
         assert_eq!(
-            format_segment_sync_rate(SegmentSync::Uav, 42, 0, 0, 0),
+            format_segment_sync_rate(SegmentSync::Uav, 42, 0, 0, 0, &zero),
             "segment sync (uav): 42 total (0.0/frame)"
         );
         // Same frame (delta_frames == 0): falls back to total / presented.
         assert_eq!(
-            format_segment_sync_rate(SegmentSync::State, 300, 100, 10, 10),
+            format_segment_sync_rate(SegmentSync::State, 300, 100, 10, 10, &zero),
             "segment sync (state): 300 total (30.0/frame)"
         );
-        // Normal interval across frames: delta_syncs / delta_frames.
+        // Write-gated modes include the 5-reason split.
+        let split = [1000, 2500, 3000, 1500, 2500];
         assert_eq!(
-            format_segment_sync_rate(SegmentSync::AfterWrites, 10_500, 5_500, 120, 100),
-            "segment sync (after_writes): 10500 total (250.0/frame)"
+            format_segment_sync_rate(SegmentSync::AfterWrites, 10_500, 5_500, 120, 100, &split),
+            "segment sync (after_writes): 10500 total (250.0/frame; buffer_store=1000, image_store=2500, bindless=3000, runtime_pass=1500, unknown=2500)"
+        );
+        assert_eq!(
+            format_segment_sync_rate(SegmentSync::Writes, 10_500, 5_500, 120, 100, &split),
+            "segment sync (writes): 10500 total (250.0/frame; buffer_store=1000, image_store=2500, bindless=3000, runtime_pass=1500, unknown=2500)"
+        );
+        // Combined writes+state distinguishes total actions from UAV barriers.
+        let ws_split = [10, 20, 30, 40, 5];
+        assert_eq!(
+            format_segment_sync_rate(SegmentSync::WritesState, 500, 100, 12, 10, &ws_split),
+            "segment sync (writes+state): 500 total (200.0/frame; uav=105: buffer_store=10, image_store=20, bindless=30, runtime_pass=40, unknown=5)"
         );
 
-        // Stateful global counter + snapshot advance on frame progression.
-        record_segment_sync();
-        record_segment_sync();
+        // Stateful global counters + snapshot advance on frame progression.
+        let before_reasons = segment_sync_reason_counts();
+        record_segment_sync(Some(WriteReason::ImageStore));
+        record_segment_sync(Some(WriteReason::RuntimePass));
+        let after_reasons = segment_sync_reason_counts();
+        assert_eq!(
+            after_reasons[WriteReason::ImageStore as usize],
+            before_reasons[WriteReason::ImageStore as usize] + 1
+        );
+        assert_eq!(
+            after_reasons[WriteReason::RuntimePass as usize],
+            before_reasons[WriteReason::RuntimePass as usize] + 1
+        );
         let line0 = format_segment_sync(SegmentSync::Uav, 0);
         assert!(line0.starts_with("segment sync (uav): "));
         assert!(line0.ends_with("(0.0/frame)"));
         let line1 = format_segment_sync(SegmentSync::Uav, 2);
         assert!(line1.contains("segment sync (uav): "));
         assert!(line1.ends_with("(1.0/frame)"));
-        record_segment_sync();
-        record_segment_sync();
-        record_segment_sync();
-        record_segment_sync();
+        record_segment_sync(None);
+        record_segment_sync(None);
+        record_segment_sync(None);
+        record_segment_sync(None);
         // Same frame (2): does not advance snapshot, falls back to total/2 = 3.0/frame.
         let line2 = format_segment_sync(SegmentSync::Uav, 2);
         assert!(line2.ends_with("(3.0/frame)"));
         // Next frame (4): delta is 4 syncs over 2 frames = 2.0/frame.
         let line3 = format_segment_sync(SegmentSync::Uav, 4);
         assert!(line3.ends_with("(2.0/frame)"));
+    }
+
+    fn gfx10_bytes(words: &[u32]) -> Vec<u8> {
+        words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn classify_gfx10_writes_covers_buffers_images_gds_scratch_and_unknowns() {
+        const S_ENDPGM: u32 = 0xBF81_0000;
+
+        // Read-only buffer/image/global/LDS/scratch/export program: no writes.
+        let read_only = gfx10_bytes(&[
+            0xE030_0000, 0, // MUBUF buffer_load_dword (op 0x0c)
+            0xE800_0000, 0, // MTBUF tbuffer_load_format_x (op 0x00)
+            0xF000_0000, 0, // MIMG image_load (op 0x00)
+            0xF080_0000, 0, // MIMG image_sample (op 0x20)
+            0xF420_0000, 0, // SMEM s_buffer_load_dword (op 0x08)
+            0xF454_0000, 0, // SMEM s_scratch_store_dword (op 0x15, scratch ignored)
+            0xDC30_8000, 0, // GLOBAL global_load_dword (seg=2, op 0x0c)
+            0xDC70_4000, 0, // SCRATCH scratch_store_dword (seg=1, op 0x1c, scratch ignored)
+            0xD834_0000, 0, // DS ds_write_b32 with gds=0 (workgroup-local LDS)
+            0xF800_080F, 0, // EXP mrt0
+            S_ENDPGM,
+        ]);
+        assert_eq!(classify_gfx10_writes(&read_only), WriteFlags::NONE);
+
+        // Buffer / typed-buffer / SMEM / flat / global stores & atomics -> BUFFER_STORE.
+        for words in [
+            [0xE070_0000u32, 0], // MUBUF buffer_store_dword (op 0x1c)
+            [0xE0C8_0000, 0],    // MUBUF buffer_atomic_add (op 0x32)
+            [0xE804_0000, 0],    // MTBUF tbuffer_store_format_x (op 0x04)
+            [0xF460_0000, 0],    // SMEM s_buffer_store_dword (op 0x18)
+            [0xF608_0000, 0],    // SMEM s_atomic_add (op 0x82)
+            [0xDC70_8000, 0],    // GLOBAL global_store_dword (seg=2, op 0x1c)
+            [0xDCC8_0000, 0],    // FLAT flat_atomic_add (seg=0, op 0x32)
+        ] {
+            let code = gfx10_bytes(&[words[0], words[1], S_ENDPGM]);
+            assert_eq!(
+                classify_gfx10_writes(&code),
+                WriteFlags::BUFFER_STORE,
+                "expected BUFFER_STORE for {words:#010x?}"
+            );
+        }
+
+        // MIMG image stores and atomics -> IMAGE_STORE.
+        for words in [
+            [0xF020_0000u32, 0], // MIMG image_store (op 0x08)
+            [0xF024_0000, 0],    // MIMG image_store_mip (op 0x09)
+            [0xF044_0000, 0],    // MIMG image_atomic_add (op 0x11)
+            [0xF040_0000, 0],    // MIMG image_atomic_cmpswap (op 0x10)
+        ] {
+            let code = gfx10_bytes(&[words[0], words[1], S_ENDPGM]);
+            assert_eq!(
+                classify_gfx10_writes(&code),
+                WriteFlags::IMAGE_STORE,
+                "expected IMAGE_STORE for {words:#010x?}"
+            );
+        }
+
+        // DS GDS / append / consume / ordered_count / GWS -> BUFFER_STORE.
+        for words in [
+            [0xD836_0000u32, 0], // DS ds_write_b32 with gds=1 (bit 17)
+            [0xD8F8_0000, 0],    // DS ds_append (op 0x3e)
+            [0xD8F4_0000, 0],    // DS ds_consume (op 0x3d)
+            [0xD8FC_0000, 0],    // DS ds_ordered_count (op 0x3f)
+            [0xD874_0000, 0],    // DS ds_gws_barrier (op 0x1d)
+        ] {
+            let code = gfx10_bytes(&[words[0], words[1], S_ENDPGM]);
+            assert_eq!(
+                classify_gfx10_writes(&code),
+                WriteFlags::BUFFER_STORE,
+                "expected BUFFER_STORE for DS/GDS op {words:#010x?}"
+            );
+        }
+
+        // Unknown opcodes, indirect jumps, and decode errors -> UNKNOWN.
+        let unknown_mimg = gfx10_bytes(&[0xF030_0000, 0, S_ENDPGM]); // MIMG op 0x0c (unlisted)
+        assert_eq!(classify_gfx10_writes(&unknown_mimg), WriteFlags::UNKNOWN);
+        let setpc = gfx10_bytes(&[0xBE80_2018, S_ENDPGM]); // SOP1 s_setpc_b64
+        assert_eq!(classify_gfx10_writes(&setpc), WriteFlags::UNKNOWN);
+        let swappc = gfx10_bytes(&[0xBE80_2118, S_ENDPGM]); // SOP1 s_swappc_b64
+        assert_eq!(classify_gfx10_writes(&swappc), WriteFlags::UNKNOWN);
+        assert_eq!(classify_gfx10_writes(&[0u8; 3]), WriteFlags::UNKNOWN);
+    }
+
+    #[test]
+    fn stage_classification_separates_legacy_after_writes_from_precise_writes() {
+        // 1. Read-only bindless mesh shader (SLOT_STRIDES + ResourceHeap, clean decode):
+        // must remain barrier-free under both legacy and precise classifiers.
+        let ro_mesh = StageWriteMeta {
+            compute: false,
+            has_slot_strides: true,
+            has_resource_heap: true,
+            ..Default::default()
+        };
+        assert_eq!(classify_stage_writes_legacy(ro_mesh), WriteFlags::NONE);
+        assert_eq!(classify_stage_writes(ro_mesh), WriteFlags::NONE);
+
+        // 2. Graphics shader writing a bindless texture UAV via Mimg image_store
+        // (no static table UAV, no buffer store): missed by legacy, caught by precise.
+        let gfx_bindless_img = StageWriteMeta {
+            compute: false,
+            legacy_stores: false,
+            code_writes: WriteFlags::IMAGE_STORE,
+            has_resource_heap: true,
+            ..Default::default()
+        };
+        assert_eq!(classify_stage_writes_legacy(gfx_bindless_img), WriteFlags::NONE);
+        let precise_img = classify_stage_writes(gfx_bindless_img);
+        assert_eq!(precise_img, WriteFlags::IMAGE_STORE | WriteFlags::BINDLESS);
+        assert_eq!(precise_img.primary_reason(), Some(WriteReason::ImageStore));
+
+        // 3. Compute shader writing a bindless texture UAV via Mimg without SLOT_STRIDES:
+        // missed by legacy, caught by precise.
+        let cs_bindless_img = StageWriteMeta {
+            compute: true,
+            legacy_stores: false,
+            code_writes: WriteFlags::IMAGE_STORE,
+            has_resource_heap: true,
+            ..Default::default()
+        };
+        assert_eq!(classify_stage_writes_legacy(cs_bindless_img), WriteFlags::NONE);
+        assert_eq!(
+            classify_stage_writes(cs_bindless_img),
+            WriteFlags::IMAGE_STORE | WriteFlags::BINDLESS
+        );
+
+        // 4. Graphics shader with SLOT_MEMORY or root_indexed_views: missed by legacy,
+        // counted as bindless writer by precise.
+        let gfx_mem = StageWriteMeta {
+            compute: false,
+            has_slot_memory: true,
+            ..Default::default()
+        };
+        assert_eq!(classify_stage_writes_legacy(gfx_mem), WriteFlags::NONE);
+        assert_eq!(classify_stage_writes(gfx_mem), WriteFlags::BINDLESS);
+
+        let gfx_riv = StageWriteMeta {
+            compute: false,
+            has_root_indexed_views: true,
+            ..Default::default()
+        };
+        assert_eq!(classify_stage_writes_legacy(gfx_riv), WriteFlags::NONE);
+        assert_eq!(classify_stage_writes(gfx_riv), WriteFlags::BINDLESS);
+
+        // 5. Compute shader with SLOT_STRIDES (even without decoded stores):
+        // caught as BINDLESS by both legacy and precise.
+        let cs_strides = StageWriteMeta {
+            compute: true,
+            has_slot_strides: true,
+            ..Default::default()
+        };
+        assert_eq!(classify_stage_writes_legacy(cs_strides), WriteFlags::BINDLESS);
+        assert_eq!(classify_stage_writes(cs_strides), WriteFlags::BINDLESS);
+
+        // 6. Unrecognized ResourceType::Other -> UNKNOWN under precise.
+        let other_res = StageWriteMeta {
+            compute: false,
+            has_other_resource: true,
+            ..Default::default()
+        };
+        assert_eq!(classify_stage_writes(other_res), WriteFlags::UNKNOWN);
+
+        // 7. Unknown code write on a ResourceHeap shader keeps UNKNOWN (not Bindless).
+        let unk_heap = StageWriteMeta {
+            compute: false,
+            code_writes: WriteFlags::UNKNOWN,
+            has_resource_heap: true,
+            ..Default::default()
+        };
+        assert_eq!(classify_stage_writes(unk_heap), WriteFlags::UNKNOWN);
+        assert_eq!(
+            classify_stage_writes(unk_heap).primary_reason(),
+            Some(WriteReason::Unknown)
+        );
+
+        // 8. Priority order: BufferStore > ImageStore > Bindless > RuntimePass > Unknown.
+        assert_eq!(
+            (WriteFlags::UNKNOWN | WriteFlags::RUNTIME_PASS).primary_reason(),
+            Some(WriteReason::RuntimePass)
+        );
+        assert_eq!(
+            (WriteFlags::RUNTIME_PASS | WriteFlags::BINDLESS).primary_reason(),
+            Some(WriteReason::Bindless)
+        );
+        assert_eq!(
+            (WriteFlags::BINDLESS | WriteFlags::IMAGE_STORE).primary_reason(),
+            Some(WriteReason::ImageStore)
+        );
+        assert_eq!(
+            (WriteFlags::IMAGE_STORE | WriteFlags::BUFFER_STORE).primary_reason(),
+            Some(WriteReason::BufferStore)
+        );
+        assert_eq!(WriteFlags::NONE.primary_reason(), None);
     }
 }

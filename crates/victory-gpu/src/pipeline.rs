@@ -137,6 +137,19 @@ pub(crate) struct Translated {
     /// Whether the shader's code can store to buffer memory ([`stores`]);
     /// true when its code is not known.
     pub(crate) stores: bool,
+    /// Instruction-level memory write flags from GFX10 machine code
+    /// (`segment_hazard::classify_gfx10_writes`), or `WriteFlags::UNKNOWN`
+    /// when native programs are absent.
+    pub(crate) code_writes: crate::segment_hazard::WriteFlags,
+    /// Whether any native program in the container or its translated user data
+    /// references `RootType::ResourceHeap` (SM 6.6 bindless resource heap).
+    pub(crate) has_resource_heap: bool,
+    /// Whether any native program declares an unrecognized `ResourceType::Other`.
+    pub(crate) has_other_resource: bool,
+    /// Whether any native program declares a 4-dword (buffer) or 8-dword
+    /// (image/texture) `ResourceType::Uav` in `UsedResource`.
+    pub(crate) has_table_buffer_uav: bool,
+    pub(crate) has_table_image_uav: bool,
 }
 
 #[cfg(windows)]
@@ -195,6 +208,39 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
     };
     let host = crate::shader_cache::host_shader(container)?;
     let stores = programs.is_empty() || programs.iter().any(stores);
+    let code_writes = if programs.is_empty() {
+        crate::segment_hazard::WriteFlags::UNKNOWN
+    } else {
+        programs
+            .iter()
+            .fold(crate::segment_hazard::WriteFlags::NONE, |acc, p| {
+                acc | crate::segment_hazard::classify_gfx10_writes(&p.code)
+            })
+    };
+    let has_resource_heap = programs.iter().any(|p| {
+        p.layout
+            .iter()
+            .any(|rp| rp.root == victory_shader::RootType::ResourceHeap)
+    }) || host
+        .user_data
+        .iter()
+        .any(|u| u.root == victory_shader::RootType::ResourceHeap);
+    let mut has_other_resource = false;
+    let mut has_table_buffer_uav = false;
+    let mut has_table_image_uav = false;
+    for u in programs.iter().flat_map(|p| &p.used) {
+        match u.kind {
+            victory_shader::ResourceType::Uav => {
+                if u.dwords == 8 {
+                    has_table_image_uav = true;
+                } else {
+                    has_table_buffer_uav = true;
+                }
+            }
+            victory_shader::ResourceType::Other(_) => has_other_resource = true,
+            _ => {}
+        }
+    }
     let used = programs
         .into_iter()
         .find(|p| {
@@ -205,7 +251,16 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    Ok(Translated { host, used, stores })
+    Ok(Translated {
+        host,
+        used,
+        stores,
+        code_writes,
+        has_resource_heap,
+        has_other_resource,
+        has_table_buffer_uav,
+        has_table_image_uav,
+    })
 }
 
 /// The compute pipelines of the console's ray-tracing structure builder

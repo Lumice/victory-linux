@@ -558,6 +558,68 @@ pub(crate) struct HostPipeline {
     /// listing (empty for compute).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     pub(crate) state: String,
+    /// Legacy `after_writes` UAV-writer flags (matches `cfb6bcc7`).
+    pub(crate) legacy_writes: crate::segment_hazard::WriteFlags,
+    /// Precise memory-writer flags (`VICTORY_SEGMENT_SYNC=writes|writes+state`).
+    pub(crate) writes: crate::segment_hazard::WriteFlags,
+}
+
+impl HostPipeline {
+    /// Returns the memory-write flags applicable to the active
+    /// `VICTORY_SEGMENT_SYNC` mode.
+    pub(crate) fn write_flags(
+        &self,
+        mode: crate::segment_hazard::SegmentSync,
+    ) -> crate::segment_hazard::WriteFlags {
+        if mode.uses_precise_writes() {
+            self.writes
+        } else {
+            self.legacy_writes
+        }
+    }
+}
+
+/// Computes `(legacy_writes, precise_writes)` once for a pipeline's bound stages.
+fn classify_pipeline_writes(
+    stages: &[Stage],
+    compute: bool,
+) -> (
+    crate::segment_hazard::WriteFlags,
+    crate::segment_hazard::WriteFlags,
+) {
+    use crate::segment_hazard::{
+        StageWriteMeta, WriteFlags, classify_stage_writes, classify_stage_writes_legacy,
+    };
+    let mut legacy = WriteFlags::NONE;
+    let mut precise = WriteFlags::NONE;
+    for stage in stages {
+        let t = stage.translated();
+        let meta = StageWriteMeta {
+            compute,
+            legacy_stores: t.stores,
+            code_writes: t.code_writes,
+            has_root_uav: stage
+                .root_uavs
+                .iter()
+                .any(|&(slot, _)| slot != victory_shader::emit::SLOT_FAULTS),
+            has_table_buffer_uav: t.has_table_buffer_uav,
+            has_table_image_uav: t.has_table_image_uav,
+            has_other_resource: t.has_other_resource,
+            has_root_indexed_views: !t.host.root_indexed_views.is_empty(),
+            has_slot_strides: t
+                .host
+                .root_srvs
+                .contains(&victory_shader::emit::SLOT_STRIDES),
+            has_slot_memory: t
+                .host
+                .root_srvs
+                .contains(&victory_shader::emit::SLOT_MEMORY),
+            has_resource_heap: t.has_resource_heap,
+        };
+        legacy |= classify_stage_writes_legacy(meta);
+        precise |= classify_stage_writes(meta);
+    }
+    (legacy, precise)
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
@@ -738,6 +800,7 @@ impl HostPipeline {
             }
             bound.push(stage);
         }
+        let (legacy_writes, writes) = classify_pipeline_writes(&bound, compute.is_some());
         let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
             Ok(root) => root,
             Err(e) => {
@@ -790,6 +853,8 @@ impl HostPipeline {
                 inputs: Vec::new(),
                 rects: false,
                 state: String::new(),
+                legacy_writes,
+                writes,
             });
         }
         let Some(g) = g else {
@@ -858,6 +923,8 @@ impl HostPipeline {
                 inputs: Vec::new(),
                 rects: false,
                 state: String::new(),
+                legacy_writes,
+                writes,
             });
         }
 
@@ -1004,6 +1071,8 @@ impl HostPipeline {
                     b.RenderTargetWriteMask
                 )
             },
+            legacy_writes,
+            writes,
         })
     }
 }

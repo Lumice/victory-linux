@@ -2503,28 +2503,25 @@ impl State {
         crate::pipeline::host_pipeline(self.pipeline as This).is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores))
     }
 
-    /// Whether `p` may write any UAV (buffer or texture) on the GPU, for
-    /// targeted `VICTORY_SEGMENT_SYNC=after_writes` barrier tracking.
-    /// Compute pipelines also treat bindless/dynamic-index/raw-memory slots as
-    /// potential writers; graphics pipelines check explicit buffer stores and
-    /// table/root UAVs so read-only bindless mesh draws stay barrier-free.
-    fn pipeline_writes_uav(p: &HostPipeline) -> bool {
-        p.stages.iter().any(|stage| {
-            let t = stage.translated();
-            let explicit = t.stores
-                || stage
-                    .root_uavs
-                    .iter()
-                    .any(|&(slot, _)| slot != victory_shader::emit::SLOT_FAULTS)
-                || t.used.iter().any(|u| u.kind == ResourceType::Uav);
-            if explicit {
-                return true;
-            }
-            p.compute
-                && (!t.host.root_indexed_views.is_empty()
-                    || t.host.root_srvs.contains(&victory_shader::emit::SLOT_STRIDES)
-                    || t.host.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY))
-        })
+    /// Records per-list write flags after an executed draw or dispatch when
+    /// write-gated `VICTORY_SEGMENT_SYNC` (`after_writes`, `writes`,
+    /// `writes+state`) is active.
+    fn note_executed_write(
+        list: &HostList,
+        p: Option<&HostPipeline>,
+        runtime_pass: bool,
+    ) {
+        let mode = crate::indirect::segment_sync();
+        if !mode.tracks_writes() {
+            return;
+        }
+        let mut flags = p.map_or(crate::segment_hazard::WriteFlags::UNKNOWN, |p| {
+            p.write_flags(mode)
+        });
+        if runtime_pass {
+            flags |= crate::segment_hazard::WriteFlags::RUNTIME_PASS;
+        }
+        list.note_uav_write(flags);
     }
 
     /// Inspects the UAVs, root UAVs, and root-indexed views bound for compute
@@ -2751,9 +2748,7 @@ impl State {
             self.host_pipeline = 0;
             self.host_roots[1] = 0;
         }
-        if ambient_ran || Self::pipeline_writes_uav(p) {
-            list.note_uav_write();
-        }
+        Self::note_executed_write(list, Some(p), ambient_ran);
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -3106,11 +3101,11 @@ impl State {
                     // SAFETY: an open list with everything set.
                     unsafe { l6.DispatchMesh(x, 1, 1) };
                     self.mesh_scissor(list, false);
-                    if crate::pipeline::host_pipeline(self.pipeline as This)
-                        .is_none_or(Self::pipeline_writes_uav)
-                    {
-                        list.note_uav_write();
-                    }
+                    Self::note_executed_write(
+                        list,
+                        crate::pipeline::host_pipeline(self.pipeline as This),
+                        false,
+                    );
                     DRAWN.fetch_add(1, Ordering::Relaxed);
                     true
                 }
@@ -3530,11 +3525,11 @@ impl State {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
-            if crate::pipeline::host_pipeline(self.pipeline as This)
-                .is_none_or(Self::pipeline_writes_uav)
-            {
-                list.note_uav_write();
-            }
+            Self::note_executed_write(
+                list,
+                crate::pipeline::host_pipeline(self.pipeline as This),
+                false,
+            );
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
@@ -3638,11 +3633,11 @@ impl State {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
-            if crate::pipeline::host_pipeline(self.pipeline as This)
-                .is_none_or(Self::pipeline_writes_uav)
-            {
-                list.note_uav_write();
-            }
+            Self::note_executed_write(
+                list,
+                crate::pipeline::host_pipeline(self.pipeline as This),
+                false,
+            );
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
@@ -3891,6 +3886,11 @@ impl State {
                     self.host_pipeline = 0;
                     self.host_roots[1] = 0;
                     list.clear_uav_dirty();
+                    if crate::indirect::segment_sync().uses_precise_writes() {
+                        // `check_hit`'s `compare` pass writes `results` and
+                        // `fresh_budget` UAVs after the forced-wait clamp.
+                        list.note_uav_write(crate::segment_hazard::WriteFlags::RUNTIME_PASS);
+                    }
                 }
                 #[cfg(feature = "diagnostics")]
                 WINDOW_WHY[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3918,10 +3918,12 @@ impl State {
                     crate::indirect::GatherSource::Segment { recorded: false }
                 ) || (kind == DISPATCH
                     && matches!(source, crate::indirect::GatherSource::Prelude));
+                let mode = crate::indirect::segment_sync();
+                let dirty_flags = list.uav_dirty_flags();
                 let sync_action = crate::segment_hazard::decide_segment_sync(
-                    crate::indirect::segment_sync(),
+                    mode,
                     skipped_inline,
-                    list.uav_dirty(),
+                    !dirty_flags.is_empty(),
                 );
                 if sync_action.any() {
                     if sync_action.full_clamp_emulation {
@@ -3935,7 +3937,14 @@ impl State {
                         self.host_pipeline = 0;
                         self.host_roots[1] = 0;
                     }
-                    crate::segment_hazard::record_segment_sync();
+                    let dirty_reason = (mode.tracks_writes() && sync_action.uav_barrier).then(
+                        || {
+                            dirty_flags
+                                .primary_reason()
+                                .unwrap_or(crate::segment_hazard::WriteReason::Unknown)
+                        },
+                    );
+                    crate::segment_hazard::record_segment_sync(dirty_reason);
                 }
                 // The record's bytes are up to date when the list is
                 // submitted, as for a record clamped in the list.
@@ -3962,6 +3971,9 @@ impl State {
                     self.host_pipeline = 0;
                     self.host_roots[1] = 0;
                     list.clear_uav_dirty();
+                    if crate::indirect::segment_sync().uses_precise_writes() {
+                        list.note_uav_write(crate::segment_hazard::WriteFlags::RUNTIME_PASS);
+                    }
                 }
                 (scratch, at)
             }
@@ -4123,14 +4135,10 @@ impl State {
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;
             }
-            if ambient_ran || Self::pipeline_writes_uav(p) {
-                list.note_uav_write();
-            }
+            Self::note_executed_write(list, Some(p), ambient_ran);
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);
-            if Self::pipeline_writes_uav(p) {
-                list.note_uav_write();
-            }
+            Self::note_executed_write(list, Some(p), false);
         }
         true
     }

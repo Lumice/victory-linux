@@ -677,6 +677,11 @@ fn record_clamp_inner(
         Some(list) => {
             if waits {
                 list.clear_uav_dirty();
+            } else if records > 0 && segment_sync().uses_precise_writes() {
+                // Under `VICTORY_CLAMP_WAITS=0`, our inline clamp wrote
+                // `dst_args` and `budget` via UAV without a trailing global
+                // UAV barrier.
+                list.note_uav_write(crate::segment_hazard::WriteFlags::RUNTIME_PASS);
             }
             list.end_meter_deferred(timed);
         }

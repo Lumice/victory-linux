@@ -841,6 +841,9 @@ pub fn upscale_stretch(
         done = crate::over::record_stretch(&host.device, &list.list, to, from, render);
         if done {
             crate::texture::host_written(output);
+            if crate::indirect::segment_sync().uses_precise_writes() {
+                list.note_uav_write(crate::segment_hazard::WriteFlags::RUNTIME_PASS);
+            }
         }
         state.replay(list);
     });
