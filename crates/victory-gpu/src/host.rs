@@ -7183,7 +7183,7 @@ impl Host {
             for list in runs {
                 for step in &list.deferred().copies {
                     if let Step::Refresh(shadow, address, len) = step
-                        && !shadow.unwatched()
+                        && !shadow.skip_ask_ahead(*address, *address + *len)
                     {
                         let span = spans
                             .entry(std::sync::Arc::as_ptr(shadow) as usize)
@@ -10579,7 +10579,7 @@ impl Batch {
             let ranges: Vec<(usize, usize)> = self
                 .refreshes
                 .iter()
-                .filter(|r| !r.0.unwatched())
+                .filter(|r| !r.0.skip_ask_ahead(r.1, r.2))
                 .map(|r| (r.1, r.2))
                 .collect();
             crate::watch::ask_ahead(&ranges);
@@ -11364,7 +11364,8 @@ impl Meter {
                      title had mapped ({} MB); {guarded} guarded 64 KiB blocks of host copies lay under them ({}); {plain} reads to \
                      plain addresses finished ({}); {kept} ranges under texture views kept for the texture pass ({gaps} gaps joined at capacity); \
                      {slots} slots of placed textures held their bytes, {uploaded} of them uploaded before the write ({}); \
-                     re-entrant guard faults handled lock-free: {} ({} already writable, {} overflows, {} drained), non-mapped blocks skipped: {} \
+                     re-entrant guard faults handled lock-free: {} ({} already writable, {} overflows, {} drained), non-mapped blocks skipped: {}, \
+                     watch deferred until mapped: {} \
                      (VICTORY_PAGE_WRITES: unset or guards opens the guarded blocks, 0 counts only, 1, slots, all)",
                     bytes >> 20,
                     if mode & 1 != 0 { "opened, taken again" } else { "left as they were" },
@@ -11374,7 +11375,8 @@ impl Meter {
                     reentry.already_writable,
                     reentry.overflows,
                     reentry.drained,
-                    reentry.skipped_non_mapped
+                    reentry.skipped_non_mapped,
+                    reentry.watch_deferred
                 );
             }
             #[cfg(feature = "diagnostics")]

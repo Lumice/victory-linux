@@ -16,7 +16,7 @@
 //! indexed heaps keep what their first use copied.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -49,8 +49,9 @@ pub(crate) struct Shadow {
     /// Per page of title memory from `start`'s on: the write-watch asking
     /// after which it was last copied (0: never).
     copied: Mutex<Vec<u64>>,
-    /// Whether the memory is write-watched: unknown, yes, no.
-    watched: AtomicU8,
+    /// Watch state for this copy: unknown, active, deferred (unmapped/reserved-only),
+    /// or permanently not watchable (`MEM_PRIVATE` without write-watch, `MEM_IMAGE`, in-place).
+    watched: crate::guard_reentry::ShadowWatch,
     /// Ranges shaders of a submission not yet copied back may be writing:
     /// title memory there is older than the copy.
     pending: Mutex<Vec<(usize, usize)>>,
@@ -1230,8 +1231,6 @@ fn give_back(v: Vec<u8>) {
         seen == 1 || total <= KEPT
     });
 }
-
-const NOT_WATCHED: u8 = 2;
 
 // Fixed-size equality compiles to two SIMD comparisons on Windows x64.
 // Only the first or last unequal chunk needs a byte-wise search.
@@ -2711,7 +2710,20 @@ impl Shadow {
     /// Whether the memory behind the copy turned out not to be write-watched:
     /// every refresh then copies its whole range.
     pub(crate) fn unwatched(&self) -> bool {
-        self.watched.load(Ordering::Relaxed) == NOT_WATCHED
+        self.watched.is_not_watched()
+    }
+
+    /// Whether ask-ahead (`watch::ask_once` / `watch::ask_ahead`) should skip
+    /// `[from, to)`: either permanently not watchable, or deferred as unmapped
+    /// with no overlapping commit/remap notification yet.
+    pub(crate) fn skip_ask_ahead(&self, from: usize, to: usize) -> bool {
+        self.watched.skip_ask_ahead(
+            from,
+            to,
+            crate::queue::presented(),
+            crate::watch::deferred_recheck_frames(),
+            &crate::guard_reentry::MAPPING_EVENTS,
+        )
     }
 
     /// The copy's own number (see the field).
@@ -2735,7 +2747,7 @@ impl Shadow {
         // title wrote there.
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         LIVE[1].fetch_sub(len, Ordering::Relaxed);
-        *shadow.watched.get_mut() = NOT_WATCHED;
+        shadow.watched = crate::guard_reentry::ShadowWatch::new_not_watched();
         shadow.window = window;
         shadow.place = Some((placed.heap, placed.bias));
         shadow
@@ -2759,7 +2771,7 @@ impl Shadow {
             start,
             len,
             copied: Mutex::new(vec![0; pages as usize]),
-            watched: AtomicU8::new(0),
+            watched: crate::guard_reentry::ShadowWatch::new(),
             pending: Mutex::default(),
             flights: Mutex::default(),
             before: Mutex::default(),
@@ -3380,14 +3392,21 @@ impl Shadow {
         if busy.is_empty() {
             return false;
         }
-        if self.watched.load(Ordering::Relaxed) == NOT_WATCHED {
+        if self.watched.is_not_watched() {
             return true;
         }
         let base = start / PAGE;
+        let frame = crate::queue::presented();
+        let recheck = crate::watch::deferred_recheck_frames();
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        busy.into_iter().any(|(a, e)| match crate::watch::asked(a, e) {
-            Some((_, written)) => !stale_pages_in(base, &copied, a, e, &written).is_empty(),
-            None => true,
+        busy.into_iter().any(|(a, e)| {
+            if self.watched.is_still_deferred(a, e, frame, recheck, &crate::guard_reentry::MAPPING_EVENTS) {
+                return false;
+            }
+            match crate::watch::asked(a, e) {
+                Some((_, written)) => !stale_pages_in(base, &copied, a, e, &written).is_empty(),
+                None => true,
+            }
         })
     }
 
@@ -3430,23 +3449,68 @@ impl Shadow {
         if busy.is_empty() {
             return false;
         }
-        if self.watched.load(Ordering::Relaxed) == NOT_WATCHED {
+        if self.watched.is_not_watched() {
             MERGE_WHY[0].fetch_add(1, Ordering::Relaxed);
             return true;
         }
         let base = start / PAGE;
+        let frame = crate::queue::presented();
+        let recheck = crate::watch::deferred_recheck_frames();
         let mut title = vec![0u8; PAGE];
         for (a, e) in busy {
+            if self.watched.is_still_deferred(a, e, frame, recheck, &crate::guard_reentry::MAPPING_EVENTS) {
+                continue;
+            }
             // As the refresh itself asks (`update_free`): the journal if
             // the submission's asking covered the range, else the kernel,
             // else the guards. The journal alone said nothing for copies
             // of view memory, which is guarded and not write-watched, and
             // those were all of run 99's cases: the flights were settled
             // 4-5 times a frame for "0 pages looked at".
+            let seq_before = crate::watch::mapping_seq();
             let mut written = WRITTEN.take();
-            let Some(now) = crate::watch::writes_into(a, e, true, &mut written) else {
-                WRITTEN.set(written);
-                return true;
+            let now = match crate::watch::writes_into(a, e, true, &mut written) {
+                crate::watch::WriteWatchResult::Watched(now) => {
+                    self.watched.record_probe(
+                        crate::guard_reentry::ProbeOutcome::Watched,
+                        seq_before,
+                        a,
+                        e,
+                        frame,
+                        &crate::guard_reentry::MAPPING_EVENTS,
+                    );
+                    now
+                }
+                crate::watch::WriteWatchResult::Deferred => {
+                    WRITTEN.set(written);
+                    if self.watched.record_probe(
+                        crate::guard_reentry::ProbeOutcome::DeferredUnmapped,
+                        seq_before,
+                        a,
+                        e,
+                        frame,
+                        &crate::guard_reentry::MAPPING_EVENTS,
+                    ) == crate::guard_reentry::DeferAction::NewlyDeferred
+                    {
+                        crate::guard_reentry::record_watch_deferred(1);
+                    }
+                    // Unmapped (`MEM_FREE` / reserved-only): title CPU has no
+                    // mapped bytes here to merge; re-evaluate once mapped.
+                    continue;
+                }
+                crate::watch::WriteWatchResult::NotWatchable => {
+                    WRITTEN.set(written);
+                    self.watched.record_probe(
+                        crate::guard_reentry::ProbeOutcome::NotWatchable,
+                        seq_before,
+                        a,
+                        e,
+                        frame,
+                        &crate::guard_reentry::MAPPING_EVENTS,
+                    );
+                    MERGE_WHY[1].fetch_add(1, Ordering::Relaxed);
+                    return true;
+                }
             };
             let stale: Vec<usize> = {
                 let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
@@ -3572,23 +3636,83 @@ impl Shadow {
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
     /// shader writes.
     fn update_free(&self, from: usize, to: usize) -> usize {
-        if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
-            let mut written = WRITTEN.take();
-            let now = crate::watch::writes_into(from, to, true, &mut written);
-            let copied = now.map(|now| self.copy_stale(from, to, now, &written));
-            WRITTEN.set(written);
-            if let Some(copied) = copied {
-                self.watched.store(1, Ordering::Relaxed);
-                self.refresh_check(from, to);
-                #[cfg(feature = "diagnostics")]
-                {
-                    use crate::copystat::{C, add};
-                    add(C::Checked, (to - from) as u64);
-                    add(C::Unchanged, (to - from).saturating_sub(copied) as u64);
-                }
-                return copied;
+        if !self.watched.is_not_watched() {
+            let frame = crate::queue::presented();
+            let recheck = crate::watch::deferred_recheck_frames();
+            if self.watched.is_still_deferred(from, to, frame, recheck, &crate::guard_reentry::MAPPING_EVENTS) {
+                return 0;
             }
-            self.watched.store(NOT_WATCHED, Ordering::Relaxed);
+            let seq_before = crate::watch::mapping_seq();
+            let mut written = WRITTEN.take();
+            let outcome = crate::watch::writes_into(from, to, true, &mut written);
+            match outcome {
+                crate::watch::WriteWatchResult::Watched(now) => {
+                    let copied = self.copy_stale(from, to, now, &written);
+                    WRITTEN.set(written);
+                    self.watched.record_probe(
+                        crate::guard_reentry::ProbeOutcome::Watched,
+                        seq_before,
+                        from,
+                        to,
+                        frame,
+                        &crate::guard_reentry::MAPPING_EVENTS,
+                    );
+                    self.refresh_check(from, to);
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        use crate::copystat::{C, add};
+                        add(C::Checked, (to - from) as u64);
+                        add(C::Unchanged, (to - from).saturating_sub(copied) as u64);
+                    }
+                    return copied;
+                }
+                crate::watch::WriteWatchResult::Deferred => {
+                    WRITTEN.set(written);
+                    let action = self.watched.record_probe(
+                        crate::guard_reentry::ProbeOutcome::DeferredUnmapped,
+                        seq_before,
+                        from,
+                        to,
+                        frame,
+                        &crate::guard_reentry::MAPPING_EVENTS,
+                    );
+                    if action == crate::guard_reentry::DeferAction::NewlyDeferred {
+                        crate::guard_reentry::record_watch_deferred(1);
+                    }
+                    // Reset `copied` on these unmapped pages so once the range
+                    // is committed/mapped and becomes watchable, `copy_stale`
+                    // reads them fresh.
+                    let base = self.start as usize / PAGE;
+                    let mut had_copied = false;
+                    {
+                        let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+                        for page in from / PAGE..to.div_ceil(PAGE) {
+                            if let Some(at) = copied.get_mut(page - base) {
+                                if *at != 0 {
+                                    had_copied = true;
+                                    *at = 0;
+                                }
+                            }
+                        }
+                    }
+                    if action == crate::guard_reentry::DeferAction::NewlyDeferred || had_copied {
+                        self.copy(from, to);
+                        return to - from;
+                    }
+                    return 0;
+                }
+                crate::watch::WriteWatchResult::NotWatchable => {
+                    WRITTEN.set(written);
+                    self.watched.record_probe(
+                        crate::guard_reentry::ProbeOutcome::NotWatchable,
+                        seq_before,
+                        from,
+                        to,
+                        frame,
+                        &crate::guard_reentry::MAPPING_EVENTS,
+                    );
+                }
+            }
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::WholeBytes, (to - from) as u64);

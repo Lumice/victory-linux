@@ -513,6 +513,30 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
     Some((asked, out))
 }
 
+/// Result of querying write-watch / view-guard state for a range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WriteWatchResult {
+    /// Range is watchable (kernel write-watch or view guards); carries this
+    /// asking's sequence number (`now`).
+    Watched(u64),
+    /// Range is currently unmapped (`MEM_FREE` or non-mapped `MEM_RESERVE`),
+    /// so watchability is deferred until mapped or committed.
+    Deferred,
+    /// Range is not watchable (committed `MEM_PRIVATE` without write-watch,
+    /// `MEM_IMAGE`, non-RW committed, null/empty, or unguarded ask failed).
+    NotWatchable,
+}
+
+impl WriteWatchResult {
+    #[inline]
+    pub(crate) fn watched(self) -> Option<u64> {
+        match self {
+            Self::Watched(now) => Some(now),
+            Self::Deferred | Self::NotWatchable => None,
+        }
+    }
+}
+
 /// The pages of `[start, end)` (whole pages) as last written, for pages
 /// written since tracking began: `(page number, asking)` in page order, and
 /// this asking's number, which is higher than any in the list but those the
@@ -520,11 +544,11 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
 /// with `guarded`, view memory, which is then guarded).
 pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>)> {
     let mut written = Vec::new();
-    writes_into(start, end, guarded, &mut written).map(|now| (now, written))
+    writes_into(start, end, guarded, &mut written).watched().map(|now| (now, written))
 }
 
 /// [`writes`] with the list put into `written` (emptied first) and the
-/// asking's number returned: for the submitting thread's refreshes, which
+/// asking's status returned: for the submitting thread's refreshes, which
 /// ask some 20,000 times a frame and keep the room between askings (a new
 /// list each time, grown entry by entry, was a tenth of that thread's
 /// samples in run int-b).
@@ -533,8 +557,26 @@ pub(crate) fn writes_into(
     end: usize,
     guarded: bool,
     written: &mut Vec<(usize, u64)>,
-) -> Option<u64> {
+) -> WriteWatchResult {
     writes_into_with(start, end, guarded, known_views_on(), written)
+}
+
+/// Current commit/remap notification sequence for deferred-watch coordination.
+#[inline]
+pub(crate) fn mapping_seq() -> u64 {
+    crate::guard_reentry::MAPPING_EVENTS.seq()
+}
+
+/// Periodic fallback frame interval for re-probing deferred unmapped watches
+/// (handles commits that bypass `title_pages_changed`, or when
+/// `VICTORY_GUARD_HOLES_FRAME != 2`).
+pub(crate) fn deferred_recheck_frames() -> u64 {
+    let every = holes_recheck() as u64;
+    if every == 0 && !title_pages_told() {
+        16
+    } else {
+        every
+    }
 }
 
 thread_local! {
@@ -544,13 +586,20 @@ thread_local! {
     static GUARD_OUT: std::cell::Cell<Vec<usize>> = const { std::cell::Cell::new(Vec::new()) };
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GuardOutcome {
+    Guarded,
+    DeferredUnmapped,
+    NotWatchable,
+}
+
 fn writes_into_with(
     start: usize,
     end: usize,
     guarded: bool,
     known_views: bool,
     written: &mut Vec<(usize, u64)>,
-) -> Option<u64> {
+) -> WriteWatchResult {
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
     written.clear();
@@ -562,7 +611,7 @@ fn writes_into_with(
     if !guarded && known_views && known_view_range(first * PAGE, last.saturating_mul(PAGE)) {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::WatchKnownView, 1);
-        return None;
+        return WriteWatchResult::NotWatchable;
     }
     // Pre-reserve all buffers and drain `CHANGED` BEFORE taking `JOURNAL`/`GUARDS`
     // so neither lock path needs to grow or free `Vec`s on `ProcessHeap`.
@@ -590,7 +639,7 @@ fn writes_into_with(
         // Asked ahead with the submission's other ranges: the journal has it.
         if j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
             written.extend(j.written.range(first..last).map(|(&p, &w)| (p, w)));
-            Some(j.ahead_asked)
+            WriteWatchResult::Watched(j.ahead_asked)
         } else {
             #[cfg(feature = "diagnostics")]
             let started = std::time::Instant::now();
@@ -633,14 +682,14 @@ fn writes_into_with(
             if failed && !view && guarded {
                 failed_ask = Some((first * PAGE, last * PAGE));
             }
-            let ok = if failed {
+            let outcome = if failed {
                 count = 0;
                 if !guarded {
-                    false
+                    GuardOutcome::NotWatchable
                 } else {
                     #[cfg(feature = "diagnostics")]
                     let guarding = std::time::Instant::now();
-                    let is_guarded = guard_into(
+                    let guard_outcome = guard_into(
                         first * PAGE,
                         last * PAGE,
                         view,
@@ -655,31 +704,33 @@ fn writes_into_with(
                         crate::copystat::C::GuardUs,
                         guarding.elapsed().as_micros() as u64,
                     );
-                    is_guarded
+                    guard_outcome
                 }
             } else {
-                true
+                GuardOutcome::Guarded
             };
-            if ok {
-                #[cfg(feature = "diagnostics")]
-                {
-                    use crate::copystat::{C, add};
-                    add(C::Watches, 1);
-                    add(C::WatchUs, started.elapsed().as_micros() as u64);
-                    slow(started.elapsed().as_micros() as u64);
+            match outcome {
+                GuardOutcome::Guarded => {
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        use crate::copystat::{C, add};
+                        add(C::Watches, 1);
+                        add(C::WatchUs, started.elapsed().as_micros() as u64);
+                        slow(started.elapsed().as_micros() as u64);
+                    }
+                    j.asked += 1;
+                    let now = j.asked;
+                    for k in 0..count {
+                        j.written.insert(j.found[k] / PAGE, now);
+                    }
+                    for &page in &guard_out {
+                        j.written.insert(page, now);
+                    }
+                    written.extend(j.written.range(first..last).map(|(&p, &w)| (p, w)));
+                    WriteWatchResult::Watched(now)
                 }
-                j.asked += 1;
-                let now = j.asked;
-                for k in 0..count {
-                    j.written.insert(j.found[k] / PAGE, now);
-                }
-                for &page in &guard_out {
-                    j.written.insert(page, now);
-                }
-                written.extend(j.written.range(first..last).map(|(&p, &w)| (p, w)));
-                Some(now)
-            } else {
-                None
+                GuardOutcome::DeferredUnmapped => WriteWatchResult::Deferred,
+                GuardOutcome::NotWatchable => WriteWatchResult::NotWatchable,
             }
         }
     };
@@ -724,7 +775,7 @@ fn failed_asking(start: usize, end: usize) {
     };
     tracing::info!(
         "a failed write-watch asking (one in 2048): {start:#x}+{:#x}; Windows says (answered {n}): base {:#x} region {:#x} state {:#x} type {:#x} protect {:#x} allocation protect {:#x}; \
-         the guards of its first block: protected {protected} clean {clean} absent {absent} viewed {viewed} aliased {aliased}; is a view: {}",
+         the guards of its first block: protected {protected} clean {clean} absent {absent} viewed {viewed} aliased {aliased}; view class: {:?}",
         end - start,
         info.BaseAddress as usize,
         info.RegionSize,
@@ -732,7 +783,7 @@ fn failed_asking(start: usize, end: usize) {
         info.Type,
         info.Protect,
         info.AllocationProtect,
-        is_view(start, end)
+        classify_view(start, end)
     );
 }
 
@@ -1102,7 +1153,7 @@ fn guard(start: usize, end: usize, known: bool) -> Option<Vec<usize>> {
     let mut untold_blocks = [0usize; 8];
     let mut untold_n = 0usize;
     let mut guard_ran = false;
-    let ok = guard_into(
+    let outcome = guard_into(
         start,
         end,
         known,
@@ -1120,7 +1171,7 @@ fn guard(start: usize, end: usize, known: bool) -> Option<Vec<usize>> {
     for &block in &untold_blocks[..untold_n] {
         untold(block);
     }
-    ok.then_some(written)
+    (outcome == GuardOutcome::Guarded).then_some(written)
 }
 
 /// Core implementation of [`guard`] writing into caller's pre-reserved `written`
@@ -1136,7 +1187,7 @@ fn guard_into(
     untold_blocks: &mut [usize; 8],
     untold_n: &mut usize,
     applied_changed: &mut bool,
-) -> bool {
+) -> GuardOutcome {
     written.clear();
     #[cfg(feature = "diagnostics")]
     {
@@ -1144,8 +1195,16 @@ fn guard_into(
         add(C::GuardAsks, 1);
         add(C::GuardKnown, u64::from(known));
     }
-    if !known && !is_view(start, end) {
-        return false;
+    if !known {
+        match classify_view(start, end) {
+            crate::guard_reentry::RangeWatchClass::View => {}
+            crate::guard_reentry::RangeWatchClass::DeferredUnmapped => {
+                return GuardOutcome::DeferredUnmapped;
+            }
+            crate::guard_reentry::RangeWatchClass::NotWatchable => {
+                return GuardOutcome::NotWatchable;
+            }
+        }
     }
     install();
     let mut g = guards();
@@ -1162,7 +1221,7 @@ fn guard_into(
         // Nothing written, mapped or new since the range was last taken.
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::GuardClean, 1);
-        return true;
+        return GuardOutcome::Guarded;
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::GuardBlocks, (last - first) as u64);
@@ -1221,34 +1280,30 @@ fn guard_into(
             protect(&mut g, from, block);
         }
     }
-    true
+    GuardOutcome::Guarded
 }
 
-/// Whether `[start, end)` is view memory. The title's views lie in
-/// placeholders, mapped and unmapped block by block as it streams, so a
-/// range can begin in a block that is not mapped right now: the first
-/// pages of the range that are there decide. A range of placeholders
-/// (`MEM_RESERVE`) with nothing mapped yet counts as a view (its blocks are
-/// noted absent, and looked at again when the runtime maps them), whereas the
-/// null guard block (`start < BLOCK`) and pure `MEM_FREE` ranges do not.
+/// Classifies `[start, end)` after `GetWriteWatch` fails:
+/// - `View`: contains a `MEM_MAPPED` view (guardable RW, already guarded RO,
+///   or `SEC_RESERVE` section view), even after leading holes.
+/// - `DeferredUnmapped`: every queried region is `MEM_FREE` or non-mapped
+///   `MEM_RESERVE` (not mapped/committed yet); callers defer watchability
+///   instead of permanently latching `NOT_WATCHED`.
+/// - `NotWatchable`: null guard block (`start < BLOCK`), empty range, query
+///   failure, committed `MEM_PRIVATE` / `MEM_IMAGE`, or non-RW committed memory
+///   (`PAGE_GUARD`, `PAGE_NOACCESS`, execute, etc.) — never guarded.
 ///
-/// Looking at the first address only took such a range for "not a view":
-/// its copy was marked not watched for good and copied whole at every
-/// refresh, around its unmapped pages (run 54: 300 such ranges, 570 MB
-/// copied a frame for them, 255 copies a frame reading around holes).
-/// `VICTORY_GUARD_HOLES=0` looks at the first address only, as before.
-fn is_view(start: usize, end: usize) -> bool {
+/// `VICTORY_GUARD_HOLES=0` inspects only the first region instead of walking
+/// past leading holes.
+fn classify_view(start: usize, end: usize) -> crate::guard_reentry::RangeWatchClass {
+    use crate::guard_reentry::{RegionKind, classify_range_regions};
     use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEM_MAPPED, MEM_RESERVE, MEMORY_BASIC_INFORMATION, VirtualQuery,
+        MEM_COMMIT, MEM_FREE, MEM_MAPPED, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_GUARD,
+        PAGE_READONLY, PAGE_READWRITE, VirtualQuery,
     };
-    if start < BLOCK || start >= end {
-        return false;
-    }
     static HOLES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let holes = *HOLES.get_or_init(|| std::env::var_os("VICTORY_GUARD_HOLES").is_none_or(|v| v != "0"));
-    let mut at = start;
-    let mut saw_reserve = false;
-    loop {
+    classify_range_regions(start, end, BLOCK, holes, |at| {
         // SAFETY: plain data filled in by the query.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: a valid out pointer of the right size.
@@ -1256,26 +1311,29 @@ fn is_view(start: usize, end: usize) -> bool {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::GuardQueries, 1);
         if n == 0 || info.RegionSize == 0 {
-            return false;
+            return None;
         }
-        if info.Type == MEM_MAPPED {
-            return true;
-        }
-        // Committed memory that is no view (the title's heaps, ours), or
-        // the answer as it was before.
-        if info.State == MEM_COMMIT || !holes {
-            return false;
-        }
-        if info.State == MEM_RESERVE {
-            saw_reserve = true;
-        }
-        // A hole (a placeholder, or free): on to what follows it.
         let next = (info.BaseAddress as usize).saturating_add(info.RegionSize);
-        if next <= at || next >= end {
-            return saw_reserve;
-        }
-        at = next;
-    }
+        let kind = if info.Type == MEM_MAPPED {
+            if info.State == MEM_COMMIT
+                && ((info.Protect & PAGE_GUARD) != 0
+                    || !matches!(info.Protect & 0xff, PAGE_READWRITE | PAGE_READONLY))
+            {
+                RegionKind::NotWatchable
+            } else {
+                RegionKind::MappedView
+            }
+        } else if info.State == MEM_COMMIT {
+            // Committed non-`MEM_MAPPED` memory (`MEM_PRIVATE` heaps/stacks,
+            // `MEM_IMAGE`) is never guarded.
+            RegionKind::NotWatchable
+        } else if matches!(info.State, MEM_FREE | MEM_RESERVE) {
+            RegionKind::UnmappedOrReserved
+        } else {
+            RegionKind::NotWatchable
+        };
+        Some((kind, next))
+    })
 }
 
 /// Makes blocks `[from, to)` read-only and notes them guarded and clean;
@@ -1579,13 +1637,17 @@ pub fn title_pages_told() -> bool {
 /// The title's memory `[at, at + len)` was committed, decommitted or
 /// released by an ordinary call (no mapping changed): with
 /// [`holes_level`] 2, the blocks noted absent there are looked at again.
-/// Nothing to do otherwise.
+/// Always notifies deferred shadow watches for `[at, at + len)` so buffers
+/// probed while `MEM_FREE` / reserved-only re-evaluate once committed.
 pub fn title_pages_changed(at: usize, len: usize) {
-    if !title_pages_told() || len == 0 {
+    if len == 0 {
         return;
     }
-    CHANGED.lock().unwrap_or_else(|e| e.into_inner()).push((at, len));
-    CHANGED_ANY.store(true, std::sync::atomic::Ordering::Release);
+    if title_pages_told() {
+        CHANGED.lock().unwrap_or_else(|e| e.into_inner()).push((at, len));
+        CHANGED_ANY.store(true, std::sync::atomic::Ordering::Release);
+    }
+    crate::guard_reentry::MAPPING_EVENTS.notify(at, len);
 }
 
 /// Drains ranges told by [`title_pages_changed`] BEFORE taking `GUARDS` (and
@@ -2179,36 +2241,41 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     crate::inplace::views_gone(at, len);
     // And nothing stays in place over it.
     crate::inplace::title_memory_freeing(at, len);
-    let mut g = guards();
-    let g = &mut *g;
-    g.holes.clear();
-    let range = at / BLOCK..at.saturating_add(len).div_ceil(BLOCK);
-    clear_absent_range(&mut g.absent, &mut g.clean, range.clone());
-    while let Some(&block) = g.protected.range(range.clone()).next() {
-        g.protected.remove(&block);
-        g.clean.remove(block);
+    {
+        let mut g = guards();
+        let g = &mut *g;
+        g.holes.clear();
+        let range = at / BLOCK..at.saturating_add(len).div_ceil(BLOCK);
+        clear_absent_range(&mut g.absent, &mut g.clean, range.clone());
+        while let Some(&block) = g.protected.range(range.clone()).next() {
+            g.protected.remove(&block);
+            g.clean.remove(block);
+        }
+        while let Some(&block) = g.aliased.range(range.clone()).next() {
+            g.aliased.remove(&block);
+        }
+        if view_known() {
+            // The runtime calls this for two things only (`xmem`: `map` and
+            // `unmap`): a range it has just mapped a section's pages into,
+            // and a view it is about to make a placeholder again. Either way
+            // what stands there is view memory or a hole in it, which is what
+            // `classify_view` would answer for a range that begins there; and the
+            // write watch's asking can only fail there. The title remaps some
+            // 83 times a frame, and each time the blocks were forgotten, so
+            // that the next asking about each range went to the kernel twice
+            // (run 235: 266 to 565 failed askings a frame with the blocks
+            // remembered from their guards alone, no fewer than without).
+            g.viewed.extend(range);
+        } else {
+            // What the range shows is new: no longer known to be a view.
+            while let Some(&block) = g.viewed.range(range.clone()).next() {
+                g.viewed.remove(&block);
+            }
+        }
     }
-    while let Some(&block) = g.aliased.range(range.clone()).next() {
-        g.aliased.remove(&block);
-    }
-    if view_known() {
-        // The runtime calls this for two things only (`xmem`: `map` and
-        // `unmap`): a range it has just mapped a section's pages into,
-        // and a view it is about to make a placeholder again. Either way
-        // what stands there is view memory or a hole in it, which is what
-        // `is_view` would answer for a range that begins there; and the
-        // write watch's asking can only fail there. The title remaps some
-        // 83 times a frame, and each time the blocks were forgotten, so
-        // that the next asking about each range went to the kernel twice
-        // (run 235: 266 to 565 failed askings a frame with the blocks
-        // remembered from their guards alone, no fewer than without).
-        g.viewed.extend(range);
-        return;
-    }
-    // What the range shows is new: no longer known to be a view.
-    while let Some(&block) = g.viewed.range(range.clone()).next() {
-        g.viewed.remove(&block);
-    }
+    // Notify deferred shadow watches after guard state is updated so a woken
+    // re-probe sees the cleared absent/protected sets.
+    crate::guard_reentry::MAPPING_EVENTS.notify(at, len);
 }
 
 /// Handles a write access violation at `at` when the faulting thread already
@@ -2679,12 +2746,18 @@ mod tests {
         };
         let pages = |block: usize| (p + block * BLOCK) / PAGE..(p + (block + 1) * BLOCK) / PAGE;
         let all: Vec<usize> = (0..3).flat_map(pages).collect();
-        // Nothing mapped at all: a view with every block absent.
-        assert!(is_view(p, p + 3 * BLOCK));
+        // Nothing mapped at all: deferred until mapped (not permanently NOT_WATCHED).
+        assert_eq!(
+            classify_view(p, p + 3 * BLOCK),
+            crate::guard_reentry::RangeWatchClass::DeferredUnmapped
+        );
         let middle = map(1);
         title_memory_remapped(p + BLOCK, BLOCK);
         // The range begins in the placeholder, its middle block is a view.
-        assert!(is_view(p, p + 3 * BLOCK));
+        assert_eq!(
+            classify_view(p, p + 3 * BLOCK),
+            crate::guard_reentry::RangeWatchClass::View
+        );
         assert_eq!(guard(p, p + 3 * BLOCK), Some(all));
         assert_eq!(guard(p, p + 3 * BLOCK), Some(Vec::new()), "nothing written since");
         // SAFETY: inside the mapped middle block.
@@ -2694,10 +2767,13 @@ mod tests {
         title_memory_remapped(p, BLOCK);
         assert_eq!(guard(p, p + 3 * BLOCK), Some(pages(0).collect()));
         assert_eq!(guard(p, p + 3 * BLOCK), Some(Vec::new()));
-        // Memory of ours that is no view stays none.
+        // Memory of ours that is no view stays NotWatchable.
         let mut local = [0u8; 16];
         let at = local.as_mut_ptr() as usize;
-        assert!(!is_view(at, at + local.len()));
+        assert_eq!(
+            classify_view(at, at + local.len()),
+            crate::guard_reentry::RangeWatchClass::NotWatchable
+        );
         // SAFETY: our views and placeholder.
         unsafe {
             UnmapViewOfFile2(GetCurrentProcess(), first, MEM_PRESERVE_PLACEHOLDER);
@@ -3018,7 +3094,7 @@ mod tests {
         assert_ne!(watched, 0);
         let mut out = Vec::new();
         assert!(!known_view_range(watched, watched + BLOCK));
-        assert!(writes_into_with(watched, watched + BLOCK, false, true, &mut out).is_some());
+        assert!(writes_into_with(watched, watched + BLOCK, false, true, &mut out).watched().is_some());
         let wb = watched / BLOCK;
         {
             let mut g = guards();
@@ -3026,8 +3102,8 @@ mod tests {
         }
         assert!(known_view(watched));
         assert!(known_view_range(watched, watched + BLOCK));
-        assert!(writes_into_with(watched, watched + BLOCK, false, false, &mut out).is_some());
-        assert!(writes_into_with(watched, watched + BLOCK, false, true, &mut out).is_none());
+        assert!(writes_into_with(watched, watched + BLOCK, false, false, &mut out).watched().is_some());
+        assert!(writes_into_with(watched, watched + BLOCK, false, true, &mut out).watched().is_none());
         {
             let mut g = guards();
             g.absent.remove(wb);
@@ -3057,8 +3133,8 @@ mod tests {
         crate::inplace::title_memory_view(base, BLOCK, section as usize, 0);
         assert!(!known_view(base));
         assert!(known_view_range(base, base + BLOCK));
-        assert!(writes_into_with(base, base + BLOCK, false, true, &mut out).is_none());
-        assert!(writes_into_with(base, base + BLOCK, true, true, &mut out).is_some());
+        assert!(writes_into_with(base, base + BLOCK, false, true, &mut out).watched().is_none());
+        assert!(writes_into_with(base, base + BLOCK, true, true, &mut out).watched().is_some());
         title_memory_remapped(base, BLOCK);
         // SAFETY: clean up the test section view.
         unsafe {
@@ -3067,18 +3143,36 @@ mod tests {
         }
     }
 
-    /// Null ranges, pure `MEM_FREE` ranges, and `MEM_PRIVATE` heap blocks are
-    /// never write-protected by `protect_here` even when forced directly.
+    /// Null ranges, pure `MEM_PRIVATE` heap blocks, and reserved-only ranges
+    /// are never write-protected by `protect_here`: committed `MEM_PRIVATE`
+    /// classifies as `NotWatchable`, while reserved-only / `MEM_FREE` classifies
+    /// as `DeferredUnmapped` (retry later once mapped/committed).
     #[test]
     fn non_mapped_memory_is_never_guarded() {
-        assert!(!is_view(0, 4 << 20));
-        // Fresh private committed block (like ProcessHeap / Rust allocations).
-        // SAFETY: private allocation freed below.
+        use crate::guard_reentry::RangeWatchClass;
+        assert_eq!(classify_view(0, 4 << 20), RangeWatchClass::NotWatchable);
+        // Reserved-only (uncommitted) allocation defers until committed/mapped.
+        // SAFETY: private reservation committed and freed below.
         let priv_mem = unsafe {
-            VirtualAlloc(std::ptr::null(), BLOCK, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+            VirtualAlloc(std::ptr::null(), BLOCK, MEM_RESERVE, PAGE_READWRITE)
         } as usize;
         assert_ne!(priv_mem, 0);
-        assert!(!is_view(priv_mem, priv_mem + BLOCK));
+        assert_eq!(classify_view(priv_mem, priv_mem + BLOCK), RangeWatchClass::DeferredUnmapped);
+        let mut out = Vec::new();
+        assert_eq!(
+            writes_into_with(priv_mem, priv_mem + BLOCK, true, false, &mut out),
+            WriteWatchResult::Deferred
+        );
+        // Once committed as plain MEM_PRIVATE (without MEM_WRITE_WATCH), it is
+        // permanently NotWatchable and never write-protected.
+        // SAFETY: commits the reservation we just made.
+        let committed = unsafe { VirtualAlloc(priv_mem as *const _, BLOCK, MEM_COMMIT, PAGE_READWRITE) };
+        assert_eq!(committed as usize, priv_mem);
+        assert_eq!(classify_view(priv_mem, priv_mem + BLOCK), RangeWatchClass::NotWatchable);
+        assert_eq!(
+            writes_into_with(priv_mem, priv_mem + BLOCK, true, false, &mut out),
+            WriteWatchResult::NotWatchable
+        );
         let before = crate::guard_reentry::stats().skipped_non_mapped;
         {
             let mut g = guards();
@@ -3090,6 +3184,8 @@ mod tests {
         assert!(crate::guard_reentry::stats().skipped_non_mapped > before);
         // SAFETY: our private allocation.
         unsafe { VirtualFree(priv_mem as *mut _, 0, MEM_RELEASE) };
+        // Released (MEM_FREE) range defers rather than latching NotWatchable.
+        assert_eq!(classify_view(priv_mem, priv_mem + BLOCK), RangeWatchClass::DeferredUnmapped);
     }
 
     /// A write fault taken while the current thread already holds `GUARDS`
