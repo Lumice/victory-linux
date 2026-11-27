@@ -81,6 +81,18 @@ pub(crate) struct Staging {
     /// buffers and goes back to it ([`staging_buffer`]); 0: a buffer of its
     /// own, released when this is dropped.
     pooled: u64,
+    /// Recorded for a synchronous decoration bake (`BAKING`): submission-time
+    /// refresh must wait for title memory and ignore partial throttles.
+    exact: std::sync::atomic::AtomicBool,
+    /// Weak pointer to the destination `HostTexture` so full non-zero uploads
+    /// record their uploaded BLAKE3 hash for `VICTORY_BAKE_SOURCES=1`.
+    host_copy: std::sync::Weak<crate::resource::HostTexture>,
+}
+
+thread_local! {
+    /// True while `State::early_textures` / `bring_bake_sources` records
+    /// synchronous source uploads for a decoration bake (`VICTORY_BAKE_SOURCES=1`).
+    pub(crate) static BAKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// A staging buffer nothing holds: the buffer and where it is mapped.
@@ -140,6 +152,9 @@ fn staging_buffer(host: &crate::host::Host, total: u64) -> Option<(ID3D12Resourc
 #[derive(Default)]
 struct Last {
     hash: Option<blake3::Hash>,
+    /// BLAKE3 hash of the last fully-committed, non-zero detile (`None` when
+    /// never detiled or when the last detile was partial/all-zero).
+    full_hash: Option<blake3::Hash>,
     asked: u64,
     /// The frame a partly mapped texture was last read in.
     partial: Option<u64>,
@@ -764,7 +779,14 @@ pub(crate) fn upload(list: &HostList, resource: This, texture: &ID3D12Resource) 
         return;
     };
     use std::sync::atomic::Ordering::Relaxed;
+    let baking = BAKING.get();
     staging.used.store(crate::host::moment(), Relaxed);
+    if baking {
+        staging.exact.store(true, Relaxed);
+        let mut last = staging.last.lock().unwrap_or_else(|e| e.into_inner());
+        last.asked = 0;
+        last.partial = None;
+    }
     // Levels on demand: a view of the texture now starts at another
     // level, or another texture now starts inside its span, with no byte
     // of its memory changed. The levels are judged anew: detiled again at
@@ -812,8 +834,9 @@ pub(crate) fn upload(list: &HostList, resource: This, texture: &ID3D12Resource) 
     // The host texture has the staging buffer's contents: only the check
     // at submission is left, and what it finds changed the next list that
     // samples the texture uploads (a frame late where every list of the
-    // frame was recorded before that check).
-    if staging.guard_view && staging.uploaded.load(Relaxed) && !staging.dirty.load(Relaxed) {
+    // frame was recorded before that check). Never skip while recording a
+    // synchronous decoration bake (`BAKING`).
+    if !baking && staging.guard_view && staging.uploaded.load(Relaxed) && !staging.dirty.load(Relaxed) {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexSkipped, 1);
         list.defer_texture(staging);
@@ -839,11 +862,15 @@ pub(crate) fn upload(list: &HostList, resource: This, texture: &ID3D12Resource) 
     let on_demand = if staging.on_demand { crate::resource::host_tiled(resource) } else { None };
     let Some(on_demand) = on_demand else {
         // Once per submission however many of its lists sample the texture.
+        let sync = staging.clone();
         list.defer_texture(staging);
+        list.defer_host(move || sync.sync_uploaded_hash());
         return;
     };
+    let sync = staging.clone();
     list.defer_texture(staging.clone());
     list.defer_host(move || {
+        sync.sync_uploaded_hash();
         let waiting = on_demand.uploaded(staging.detiled.load(Relaxed), staging.memory as u64);
         staging.waiting.store(if waiting { crate::host::moment().max(1) } else { 0 }, Relaxed);
         // A texture picked by index has no staging buffer after this
@@ -1184,22 +1211,39 @@ impl Staging {
         read
     }
 
+    fn sync_uploaded_hash(&self) {
+        if let Some(copy) = self.host_copy.upgrade() {
+            let hash = self.last.lock().unwrap_or_else(|e| e.into_inner()).full_hash;
+            *copy.uploaded_hash.lock().unwrap_or_else(|e| e.into_inner()) = hash;
+        }
+    }
+
     fn refresh_timed(&self) -> usize {
         let size = self.layout.size as usize;
         let start = self.memory as usize;
+        let exact = self.exact.swap(false, std::sync::atomic::Ordering::Relaxed) || BAKING.get();
         let mut last = waited(0, || self.last.lock().unwrap_or_else(|e| e.into_inner()));
         let last = &mut *last;
         if let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, false)) {
-            if last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked) {
+            if !exact && last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked) {
                 return 0;
             }
             last.asked = now;
             // Read through the copy, which stands unmapped pages: memory of
             // big pools is too slow to ask page by page.
-            with_read(size, |read| {
+            let full = with_read(size, |read| {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
                 self.detile(read);
+                if crate::bake_sources::bake_sources_on()
+                    && read.iter().any(|&b| b != 0)
+                    && committed(self.memory, size)
+                {
+                    Some(blake3::hash(read))
+                } else {
+                    None
+                }
             });
+            last.full_hash = full;
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexWatched, size as u64);
             return size;
@@ -1215,7 +1259,8 @@ impl Staging {
         // texture's address, so the textures take turns.
         // `VICTORY_TEXTURE_GUARD=0` hashes at every check, as before.
         static GUARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if self.guard_view
+        if !exact
+            && self.guard_view
             && *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
             && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, true))
         {
@@ -1235,7 +1280,7 @@ impl Staging {
         // stays mapped (see `crate::watch::title_memory_reading`; without
         // it a page went between the asking and the read in runs 71 and
         // 74).
-        let _mapped = if no_wait() {
+        let _mapped = if !exact && no_wait() {
             // Not waited for: while the runtime remaps title memory the
             // texture is read through the kernel instead, whole or not at
             // all (`no_wait`).
@@ -1261,16 +1306,19 @@ impl Staging {
             } else {
                 true
             };
-            if !crate::texture_retry::partial_refresh_due(
-                frame,
-                last.partial,
-                last.hash.is_none(),
-                page0,
-                retry_frames,
-            ) {
+            if !exact
+                && !crate::texture_retry::partial_refresh_due(
+                    frame,
+                    last.partial,
+                    last.hash.is_none(),
+                    page0,
+                    retry_frames,
+                )
+            {
                 return 0;
             }
-            if retry_frames > 0
+            if !exact
+                && retry_frames > 0
                 && last
                     .partial
                     .is_some_and(|at| frame < at + crate::texture_retry::LEGACY_PARTIAL_RETRY_FRAMES)
@@ -1279,6 +1327,7 @@ impl Staging {
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             last.partial = Some(frame);
+            last.full_hash = None;
             let keep_unfilled = retry_frames > 0 || crate::texture_retry::no_wait_mapped();
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
@@ -1313,6 +1362,8 @@ impl Staging {
                 let hash = blake3::hash(tiled);
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
+                let non_zero = tiled.iter().any(|&b| b != 0);
+                last.full_hash = non_zero.then_some(hash);
                 if last.hash == Some(hash) {
                     return size;
                 }
@@ -1329,6 +1380,8 @@ impl Staging {
         let hash = blake3::hash(tiled);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
+        let non_zero = tiled.iter().any(|&b| b != 0);
+        last.full_hash = non_zero.then_some(hash);
         if last.hash == Some(hash) {
             return size;
         }
@@ -1362,7 +1415,9 @@ impl Staging {
             if !crate::host::read_into(self.memory, read) {
                 return false;
             }
-            last.hash = Some(blake3::hash(read));
+            let hash = blake3::hash(read);
+            last.hash = Some(hash);
+            last.full_hash = read.iter().any(|&b| b != 0).then_some(hash);
             self.detile(read);
             last.asked = now;
             last.ahead = Some(crate::frame::current());
@@ -1512,6 +1567,37 @@ pub(crate) fn staged_state(resource: This) -> Option<(bool, bool)> {
     let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     let staging = map.as_ref()?.get(&(resource as usize))?;
     Some((staging.uploaded.load(Relaxed), staging.dirty.load(Relaxed)))
+}
+
+/// Whether `resource`'s existing host copy already holds the exact,
+/// fully-committed, non-zero bytes currently in title memory
+/// (`VICTORY_BAKE_SOURCES=1`). Returns `false` if the host copy was never
+/// uploaded, was uploaded only partially or all-zero, if any page of its
+/// retained title memory is currently unmapped, or if its bytes changed.
+pub(crate) fn unchanged(resource: This) -> bool {
+    let Some(copy) = crate::resource::made_copy(resource) else {
+        return false;
+    };
+    let Some(held) = *copy.uploaded_hash.lock().unwrap_or_else(|e| e.into_inner()) else {
+        return false;
+    };
+    let Some((memory, desc)) = crate::resource::texture_memory(resource) else {
+        return false;
+    };
+    let Some(layout) = crate::resource::texture_layout(&desc) else {
+        return false;
+    };
+    let (layout, _) = staging_layout(
+        layout.planes[0].layout.clone(),
+        crate::resource::drop_levels(&desc),
+    );
+    let size = layout.size as usize;
+    if size == 0 {
+        return false;
+    }
+    with_read(size, |read| {
+        crate::host::read_into(memory, read) && blake3::hash(read) == held
+    })
 }
 
 pub(crate) fn is_staged(resource: This) -> bool {
@@ -1717,6 +1803,9 @@ fn staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<Staging>> {
     // Asked before the table is locked: the sweep lets go of a staging
     // buffer with its texture's host side locked, in that order.
     let on_demand = crate::resource::host_tiled(resource).is_some();
+    let host_copy = crate::resource::made_copy(resource)
+        .map(|c| Arc::downgrade(&c))
+        .unwrap_or_default();
     let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     let map = map.get_or_insert_with(HashMap::new);
     if let Some(s) = map.get(&(resource as usize)) {
@@ -1820,6 +1909,8 @@ fn staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<Staging>> {
         judged: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
         waiting: std::sync::atomic::AtomicU64::new(0),
         pooled,
+        exact: std::sync::atomic::AtomicBool::new(BAKING.get()),
+        host_copy,
     });
     map.insert(resource as usize, s.clone());
     Some(s)
@@ -1838,6 +1929,7 @@ fn refresh_unlocked_with(
     let read = with_read(size, |read| {
         if crate::host::read_into(memory, read) {
             let hash = blake3::hash(read);
+            last.full_hash = read.iter().any(|&b| b != 0).then_some(hash);
             if last.hash != Some(hash) {
                 last.hash = Some(hash);
                 detile(read);
@@ -1851,6 +1943,7 @@ fn refresh_unlocked_with(
             crate::host::copy_mapped(read.as_mut_ptr(), memory, size, false);
             if read.iter().any(|&b| b != 0) {
                 last.hash = Some(blake3::hash(read));
+                last.full_hash = None;
                 last.partial = Some(crate::frame::current());
                 detile(read);
                 crate::texture_retry::NO_WAIT_FALLBACK[0].fetch_add(1, Relaxed);

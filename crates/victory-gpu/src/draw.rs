@@ -582,6 +582,23 @@ type Marked = crate::heap_pass::Picked<std::sync::Arc<crate::shadow::Shadow>>;
 static MARKED: std::sync::Mutex<Option<std::collections::HashMap<usize, Marked>>> =
     std::sync::Mutex::new(None);
 pub(crate) static HEAP_BUFFER_MICROS: AtomicU64 = AtomicU64::new(0);
+/// Deferred publication batch collected during a synchronous decoration bake
+/// upload pass (`VICTORY_BAKE_SOURCES=1`): published into live slots only
+/// after the dedicated bake upload list has executed on the GPU.
+pub(crate) struct BakeSync {
+    publish: Vec<(u32, u64, u64)>,
+    keep: Vec<std::sync::Arc<crate::resource::HostTexture>>,
+}
+
+/// Free-threaded wrapper around the reusable synchronous bake upload
+/// [`HostList`] guarded by [`BAKE_UPLOAD`].
+struct BakeList(HostList);
+// SAFETY: D3D12 command allocators and lists are free-threaded when externally
+// synchronized behind `BAKE_UPLOAD`.
+unsafe impl Send for BakeList {}
+
+static BAKE_UPLOAD: std::sync::Mutex<Option<BakeList>> = std::sync::Mutex::new(None);
+
 /// Where the pass over textures picked by index records its uploads: into
 /// a list of the title's, or into lists of the thread that runs it ahead.
 pub(crate) enum Into<'a> {
@@ -590,6 +607,10 @@ pub(crate) enum Into<'a> {
     /// the bake draw in this same list even if `VICTORY_SHOW_NEW_LATER=1` is
     /// tested without `VICTORY_BAKE_SOURCES=1`.
     BakeList(&'a HostList),
+    /// Synchronous decoration bake upload list (`VICTORY_BAKE_SOURCES=1`):
+    /// records uploads into `bake_list` and collects descriptors in `BakeSync`
+    /// to publish only after `bake_list` finishes on the GPU.
+    BakeSync(&'a HostList, &'a mut BakeSync),
     Ahead(&'a mut crate::heap_worker::Batch),
 }
 
@@ -2039,6 +2060,189 @@ impl State {
         }
     }
 
+    /// Whether `p` + currently bound targets is a decoration/ped bake draw
+    /// (`VICTORY_BAKE_SOURCES=1` expands detection beyond `BAKE_PIXEL_SHADERS`
+    /// to cover all 7 bake pixel shaders, ped compositor geometry stages, and
+    /// multi-RT square offscreen bakes).
+    fn is_bake_draw(&self, p: &HostPipeline) -> bool {
+        if !crate::bake_sources::bake_sources_on() {
+            return p
+                .stages
+                .iter()
+                .any(|s| BAKE_PIXEL_SHADERS.contains(&s.shader.hash.as_str()));
+        }
+        if p.stages
+            .iter()
+            .any(|s| crate::bake_sources::is_bake_stage_hash(s.shader.hash.as_str()))
+        {
+            return true;
+        }
+        let first_dims = self
+            .targets
+            .first()
+            .and_then(|&t| crate::resource::texture_kind(t as This))
+            .map(|(w, h, _)| (w, h));
+        crate::bake_sources::is_multi_rt_square_bake(self.depth != 0, self.targets.len(), first_dims)
+    }
+
+    /// Scans this bake draw's constants (root and table CBVs) and pixel-stage
+    /// SRV structured buffers for candidate texture descriptor slot indices
+    /// (`victory-nvidia b3d49db3`).
+    fn bake_sources(&self, p: &HostPipeline, heap: &crate::descriptor::Heap) -> Vec<u32> {
+        const MOST_BYTES: u64 = 64 << 10;
+        let read = |address: u64, len: u64, words: &mut Vec<u32>| {
+            let mut bytes = vec![0u8; (len.min(MOST_BYTES) as usize) & !3];
+            if !bytes.is_empty() && crate::host::read_into(address as *const u8, &mut bytes) {
+                words.extend(
+                    bytes
+                        .chunks_exact(4)
+                        .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])),
+                );
+            }
+        };
+        let roots = self.roots_ref(false);
+        let entry = |slot: u8, dwords: u32| -> Option<View> {
+            let Some(Root::Table(table)) = roots.get(usize::from(slot)) else {
+                return None;
+            };
+            crate::descriptor::view(table + u64::from(dwords) * 4)
+        };
+        let mut words = Vec::new();
+        let last = p.stages.len().saturating_sub(1);
+        for (i, stage) in p.stages.iter().enumerate() {
+            let t = stage.translated();
+            let mut range = None;
+            for u in t
+                .used
+                .iter()
+                .filter(|u| u.root == RootType::Table && u.kind == ResourceType::Cbv)
+            {
+                let Some(View::Constant(address, size)) = entry(u.slot, u.table_offset_dwords) else {
+                    continue;
+                };
+                let from = words.len();
+                read(address, u64::from(size), &mut words);
+                range = crate::bake_sources::bake_record_range(&words[from..]).or(range);
+            }
+            for u in t.used.iter().filter(|u| u.root == RootType::Constants) {
+                if let Some(Root::Constants(constants)) = roots.get(usize::from(u.slot)) {
+                    words.extend_from_slice(constants);
+                }
+            }
+            if i != last {
+                continue;
+            }
+            for u in t
+                .used
+                .iter()
+                .filter(|u| u.root == RootType::Table && u.kind == ResourceType::Srv)
+            {
+                let Some((address, len)) = entry(u.slot, u.table_offset_dwords)
+                    .as_ref()
+                    .and_then(crate::descriptor::host::buffer_range)
+                else {
+                    continue;
+                };
+                let stride = u64::from(u.stride);
+                match range {
+                    Some((first, end)) if stride > 0 && u64::from(end) * stride <= len => {
+                        let at = u64::from(first) * stride;
+                        read(address + at, u64::from(end - first) * stride, &mut words);
+                    }
+                    _ => read(address, len, &mut words),
+                }
+            }
+        }
+        crate::bake_sources::bake_candidates(words, |w| {
+            heap.handle(w)
+                .and_then(crate::descriptor::view)
+                .as_ref()
+                .is_some_and(crate::descriptor::host::is_texture_view)
+        })
+    }
+
+    /// Ensures every mapped texture slot named by this decoration bake's
+    /// constants/records holds current title bytes on the GPU and is queued
+    /// for synchronous publication before the bake draw executes
+    /// (`VICTORY_BAKE_SOURCES=1`, adapted from `victory-nvidia b3d49db3`).
+    fn bring_bake_sources(
+        &self,
+        list: &HostList,
+        p: &HostPipeline,
+        heap: &crate::descriptor::Heap,
+        host: &crate::descriptor::host::HostHeap,
+        sync: &mut BakeSync,
+    ) -> [u64; crate::bake_sources::BAKE_SOURCE_COUNTS] {
+        let mut n = [0u64; crate::bake_sources::BAKE_SOURCE_COUNTS];
+        n[0] = 1;
+        for index in self.bake_sources(p, heap) {
+            let Some(handle) = heap.handle(index) else {
+                continue;
+            };
+            let Some((view, key)) = host.prepare_bake_slot(index, handle) else {
+                continue;
+            };
+            n[1] += 1;
+            if sync
+                .publish
+                .iter()
+                .any(|&(i, h, k)| i == index && h == handle && k == key)
+            {
+                n[2] += 1;
+                continue;
+            }
+            let placed = crate::descriptor::host::placed_texture(&view);
+            let resource = match placed.as_ref().or(Some(&view)) {
+                Some(&View::Shader(resource, _)) => resource as This,
+                _ => continue,
+            };
+            if let View::Placed(false, desc_words, desc) = &view {
+                let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                let len = crate::resource::placed_bytes(desc_words).unwrap_or(1);
+                if crate::texture::mapped_bytes(address as *const u8, len as usize) == 0 {
+                    n[6] += 1;
+                    continue;
+                }
+            }
+            let shown = host.texture_slot_made_from(index, handle);
+            let had_copy = crate::resource::made_copy(resource).is_some();
+            let Some(texture) = crate::resource::host_resource(resource) else {
+                n[8] += 1;
+                continue;
+            };
+            if !crate::texture::title_written(texture) || crate::texture::host_wrote(resource as usize) {
+                if shown {
+                    n[2] += 1;
+                } else {
+                    n[5] += 1;
+                    sync.publish.push((index, handle, key));
+                }
+                continue;
+            }
+            if shown && crate::texture::unchanged(resource) {
+                n[2] += 1;
+                continue;
+            }
+            n[if !shown {
+                3
+            } else if !had_copy {
+                4
+            } else {
+                7
+            }] += 1;
+            let was_staged = crate::texture::is_staged(resource);
+            readable(list, ResourceType::Srv, &view);
+            if !was_staged {
+                crate::texture::unstage(resource);
+            }
+            if let Some(copy) = crate::resource::host_copy(resource) {
+                sync.keep.push(copy);
+            }
+            sync.publish.push((index, handle, key));
+        }
+        n
+    }
+
     /// Runs the pass that uploads textures picked by index
     /// ([`State::heap_textures`]) where nothing has asked for it yet
     /// ([`early_budgets`]): once a frame for a few milliseconds, at the
@@ -2051,8 +2255,7 @@ impl State {
         if compute || (early_ms == 0 && bake_ms == 0) {
             return;
         }
-        let bake = bake_ms > 0
-            && p.stages.iter().any(|s| BAKE_PIXEL_SHADERS.contains(&s.shader.hash.as_str()));
+        let bake = bake_ms > 0 && self.is_bake_draw(p);
         static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
         // The milliseconds this frame's bake draws have taken so far: a
         // frame has several, and together they get `bake_ms`.
@@ -2063,9 +2266,14 @@ impl State {
             BAKED_MS.store(0, Ordering::Relaxed);
         }
         let left = bake_ms.saturating_sub(BAKED_MS.load(Ordering::Relaxed));
+        let bake_sources = bake && crate::bake_sources::bake_sources_on();
         let budget = if bake && left > 0 {
             // What a bake may read must be there now: up to 2 GiB.
             (left, 2 << 30)
+        } else if bake_sources {
+            // Even past the generic pass budget, verify this bake draw's own
+            // sources so it never bakes black or stand-in pixels permanently.
+            (0, 0)
         } else if first && early_ms > 0 {
             (early_ms, 64 << 20)
         } else {
@@ -2083,6 +2291,70 @@ impl State {
         let Some(host) = heap.host() else {
             return;
         };
+        if bake_sources {
+            let _pass = crate::heap_worker::on().then(crate::heap_worker::urgent);
+            let began = std::time::Instant::now();
+            let mut bake_slot = BAKE_UPLOAD.lock().unwrap_or_else(|e| e.into_inner());
+            let gpu = crate::host::host();
+            if bake_slot.is_none()
+                && let Some(gpu) = gpu
+            {
+                match gpu.new_list() {
+                    Ok(upload_list) => *bake_slot = Some(BakeList(upload_list)),
+                    Err(e) => tracing::warn!(error = %e, "no host list for synchronous bake uploads"),
+                }
+            }
+            if let (Some(gpu), Some(BakeList(bake_list))) = (gpu, bake_slot.as_ref()) {
+                let mut sync = BakeSync {
+                    publish: Vec::new(),
+                    keep: Vec::new(),
+                };
+                // Verify and upload this bake draw's own sources first with
+                // `BAKING=true` (exact read, bypassing `no_wait()` and
+                // partial throttling) so they never inherit a stale pre-DS or
+                // zeroed upload even if the generic queue budget is tight.
+                crate::texture::BAKING.set(true);
+                let counts = self.bring_bake_sources(bake_list, p, heap, host, &mut sync);
+                crate::texture::BAKING.set(false);
+                crate::bake_sources::note_bake_sources(frame, counts);
+                let rem = left.saturating_sub(began.elapsed().as_millis() as u64);
+                if rem > 0 {
+                    let n = EARLY_TEXTURE_PASSES[1].fetch_add(1, Ordering::Relaxed) + 1;
+                    if n.is_power_of_two() {
+                        let [slots, due, ..] =
+                            HEAP_TEXTURES_QUEUE.each_ref().map(|c| c.load(Ordering::Relaxed));
+                        tracing::info!(
+                            frame,
+                            bakes = n,
+                            queued_at_the_last_pass = slots,
+                            due_at_the_last_pass = due,
+                            uploaded_so_far = HEAP_TEXTURES.load(Ordering::Relaxed),
+                            "a draw of the title's decoration bake: textures picked by index are uploaded synchronously first (VICTORY_BAKE_SOURCES=1)"
+                        );
+                    }
+                    PASS_BUDGET.set(Some((rem, 2 << 30)));
+                    Self::heap_textures(Into::BakeSync(bake_list, &mut sync), heap, host);
+                    PASS_BUDGET.set(None);
+                }
+                if bake_list.has_recorded_work() {
+                    bake_list.close();
+                    gpu.execute_sync_internal(bake_list);
+                    bake_list.reset();
+                } else if !sync.publish.is_empty() {
+                    crate::host::settle_for_fence();
+                }
+                for (index, handle, key) in sync.publish {
+                    let _ = host.publish_uploaded_slot(index, handle, key);
+                }
+                if crate::descriptor_fence::show_new_later() {
+                    let done = crate::host::fence_completed();
+                    crate::descriptor::host::drain_deferred_slots(done);
+                }
+                drop(sync.keep);
+                BAKED_MS.fetch_add(began.elapsed().as_millis() as u64, Ordering::Relaxed);
+                return;
+            }
+        }
         let bake = bake && left > 0;
         // What can wait for a later list is the worker's.
         if !bake && crate::heap_worker::kick(heap) {
@@ -2484,8 +2756,9 @@ impl State {
                     );
                 }
             }
-            // On the worker (or on a regular list with `VICTORY_SHOW_NEW_LATER=1`),
-            // the slot shows the view only after its upload submission completes.
+            // On the worker (or on a regular list with `VICTORY_SHOW_NEW_LATER=1`,
+            // or a synchronous bake upload list), the slot shows the view only
+            // after its upload submission completes.
             let defer_list_publish =
                 matches!(&into, Into::List(_)) && crate::descriptor_fence::show_new_later();
             let view = match &into {
@@ -2495,7 +2768,9 @@ impl State {
                 Into::BakeList(_) => {
                     heap.handle(index).and_then(|handle| host.mirror_now(index, handle))
                 }
-                Into::List(_) | Into::Ahead(_) => record.as_ref().map(|(view, _)| view.clone()),
+                Into::List(_) | Into::BakeSync(..) | Into::Ahead(_) => {
+                    record.as_ref().map(|(view, _)| view.clone())
+                }
             };
             let placed = view.as_ref().and_then(crate::descriptor::host::placed_texture);
             let resource = match placed.as_ref().or(view.as_ref()) {
@@ -2524,6 +2799,15 @@ impl State {
                         }
                     }
                     Into::BakeList(list) => readable(list, sampled.kind, view),
+                    Into::BakeSync(list, sync) => {
+                        readable(list, sampled.kind, view);
+                        if let Some(copy) = crate::resource::host_copy(resource) {
+                            sync.keep.push(copy);
+                        }
+                        if let (Some(handle), Some((_, key))) = (heap.handle(index), &record) {
+                            sync.publish.push((index, handle, *key));
+                        }
+                    }
                     Into::Ahead(batch) => {
                         let Some(list) = batch.list() else {
                             return;

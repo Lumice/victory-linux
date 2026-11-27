@@ -1533,6 +1533,57 @@ impl HostHeap {
         }
     }
 
+    /// Reads the current `(View, key)` of title slot `index` for synchronous
+    /// decoration-bake source verification (`VICTORY_BAKE_SOURCES=1`) without
+    /// mutating the live descriptor heap.
+    pub(crate) fn prepare_bake_slot(&self, index: u32, handle: u64) -> Option<(View, u64)> {
+        if index >= self.count {
+            return None;
+        }
+        let mut raw = [0u8; 12];
+        if !crate::host::read_into(handle as *const u8, &mut raw) {
+            return None;
+        }
+        let tag = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+        let i = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+        let generation = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
+        let key = u64::from(generation) << 32 | u64::from(i);
+        if tag != VIEW_TAG || key == 0 {
+            return None;
+        }
+        let view = view_at(i, generation)?;
+        Some((view, key))
+    }
+
+    /// Exposes the real host descriptor for slot `index` after its synchronous
+    /// bake upload (and prior GPU settlement) has finished on the GPU,
+    /// cancelling any stale pending deferred operation for `(self.id, index)`.
+    pub(crate) fn publish_uploaded_slot(&self, index: u32, handle: u64, key: u64) -> bool {
+        if index >= self.count || key == 0 {
+            return false;
+        }
+        let mut raw = [0u8; 12];
+        if !crate::host::read_into(handle as *const u8, &mut raw) {
+            return false;
+        }
+        let tag = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+        let i = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+        let generation = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
+        if tag != VIEW_TAG || u64::from(generation) << 32 | u64::from(i) != key {
+            return false;
+        }
+        if crate::descriptor_fence::show_new_later() {
+            let mut q = DEFERRED_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = q.cancel_slot(self.id, index);
+        }
+        PUBLISHING.set(true);
+        let shown = self
+            .mirror_inner(index, handle, true, true, Some([tag, i, generation]))
+            .is_some();
+        PUBLISHING.set(false);
+        shown
+    }
+
     /// Applies a fence-deferred publication after verifying the title slot
     /// still holds `key` (reading through the kernel so concurrent heap drop
     /// cannot fault).

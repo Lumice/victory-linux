@@ -7006,6 +7006,14 @@ impl Host {
         let _ = self.submit(runs, false);
     }
 
+    /// Runs an internal upload-only command list synchronously without
+    /// flushing held title queues (`queue::before_sync`), settling all
+    /// in-flight host GPU submissions and waiting for `list` to complete
+    /// (`VICTORY_BAKE_SOURCES=1`).
+    pub(crate) fn execute_sync_internal(&self, list: &HostList) {
+        let _ = self.submit(&[list], false);
+    }
+
     /// A queue's submission with [`late`]: the host lists `lists`, taken
     /// from the title's, go to the card in `order` and are not waited for.
     /// They join the line of flights and are settled, with the others in
@@ -10363,6 +10371,14 @@ impl HostList {
     /// submission fence has completed (`VICTORY_SHOW_NEW_LATER=1`).
     pub(crate) fn defer_publish(&self, publish: crate::descriptor::host::ListPublish) {
         self.deferred().publishes.push(publish);
+    }
+
+    /// Whether any resource transitions, deferred uploads/copies, or alias
+    /// copies have been recorded into this internal command list.
+    pub(crate) fn has_recorded_work(&self) -> bool {
+        !self.states.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+            || !self.deferred().copies.is_empty()
+            || !self.aliases.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
     /// A copy source owned exclusively by this list until reset or dropped after
