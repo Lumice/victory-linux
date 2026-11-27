@@ -896,9 +896,11 @@ fn buffer_copy(this: This, list: &crate::host::HostList, to: *mut u8, from: *con
         // prelude gathering (so disjoint indirect records keep prelude
         // gathering while overlapping ones fall back to inline clamp after
         // `flush_copy_barriers`) and closed any open mid-list segment passes.
-        // Invalidate cached dynamic descriptor tables on this list so a later
-        // draw reusing the same table re-copies any GPU-chained CBV updated here.
-        with_state(this, |_, state| state.invalidate_fresh_tables());
+        // Invalidate cached dynamic descriptor tables on this list that may
+        // reference a CBV overlapping the updated range.
+        with_state(this, |_, state| {
+            state.invalidate_fresh_tables_for_copy(to as usize, len);
+        });
         return;
     }
     list.segments_close_reason(crate::segment_hazard::CloseReason::CopyOrWrite);
@@ -1550,7 +1552,9 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
     {
         let len = len as usize;
         if list.gpu_copy(dst as usize, src as usize, len) {
-            with_state(this, |_, state| state.invalidate_fresh_tables());
+            with_state(this, |_, state| {
+                state.invalidate_fresh_tables_for_copy(dst as usize, len);
+            });
             return;
         }
         list.segments_close_reason(crate::segment_hazard::CloseReason::CopyOrWrite);

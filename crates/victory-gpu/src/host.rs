@@ -825,6 +825,14 @@ pub(crate) struct HostList {
     /// Exact `(shadow_id, dst, dst_end)` ranges written by `HostList::gpu_copy`
     /// in this recording so later unaligned CBVs in the same list chain on GPU.
     gpu_copy_dsts: Mutex<Vec<(u64, usize, usize)>>,
+    /// Per-list reuse cache of aligned `cbv_scratch` copies
+    /// (`VICTORY_GPU_COPIES_CBV_CACHE=1|list`), cleared on reset and
+    /// invalidated on overlapping writes.
+    cbv_cache: Mutex<HostPerListCbvCache>,
+    /// Rare fallback: cross-list aligned mirror slots retired mid-list by a
+    /// shader UAV write, synced from `shadow.buffer` before list close so any
+    /// parallel-recorded list already pointing at them sees post-UAV bytes.
+    uav_mirror_syncs: Mutex<Vec<(std::sync::Arc<crate::shadow::Shadow>, crate::gpu_copy::MirrorSlot)>>,
     /// Fast-path flag: true while `copy_barriers` holds an open GPU copy batch.
     copy_batch_open: std::sync::atomic::AtomicBool,
     /// Batched scoped buffer-barrier state for consecutive GPU buffer copies.
@@ -1621,6 +1629,157 @@ fn give_gpu_chunks(chunks: Vec<(GpuChunk, u64)>) {
     }
 }
 
+/// Per-list aligned CBV cache pairing the pure `PerListCbvCache` with the
+/// owning `ID3D12Resource` handles for optional `VICTORY_GPU_COPIES_CHECK` readbacks.
+#[derive(Default)]
+struct HostPerListCbvCache {
+    cache: crate::gpu_copy::PerListCbvCache,
+    buffers: Vec<ID3D12Resource>,
+}
+
+// SAFETY: `ID3D12Resource` is free-threaded and guarded by `HostList::cbv_cache`.
+unsafe impl Send for HostPerListCbvCache {}
+
+impl HostPerListCbvCache {
+    fn clear(&mut self) {
+        self.cache.clear();
+        self.buffers.clear();
+    }
+}
+
+/// Persistent cross-list 256-byte-aligned CBV mirror pool (`4 MiB` VRAM cap,
+/// lazily allocated on first promoted copy under `VICTORY_GPU_COPIES_CBV_CACHE=1`).
+struct HostAlignedMirrorPool {
+    buffer: Option<(ID3D12Resource, u64)>,
+    table: crate::gpu_copy::AlignedMirrorTable,
+}
+
+// SAFETY: `ID3D12Resource` is free-threaded and guarded by `MIRROR_POOL`.
+unsafe impl Send for HostAlignedMirrorPool {}
+
+static MIRROR_POOL_ACTIVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MIRROR_POOL: Mutex<Option<HostAlignedMirrorPool>> = Mutex::new(None);
+/// Dirty cross-list mirror slots detected during `Host::submit` (CPU `Shadow::update`
+/// or `merge_under_writes`) that must be synced from `shadow.buffer` before the
+/// submission's lists run.
+static MIRROR_PENDING_SYNCS: Mutex<Vec<(std::sync::Arc<crate::shadow::Shadow>, crate::gpu_copy::MirrorSlot)>> =
+    Mutex::new(Vec::new());
+/// Pooled `(allocator, list)` preludes for pre-submission CPU-dirty mirror syncs.
+static MIRROR_SYNC_LISTS: Mutex<Vec<Prelude>> = Mutex::new(Vec::new());
+
+fn mirror_pool_has_active() -> bool {
+    MIRROR_POOL_ACTIVE.load(Ordering::Relaxed) > 0
+}
+
+fn aligned_mirror_on_gpu_copy(
+    host: &Host,
+    shadow_id: u64,
+    dst: usize,
+    len: usize,
+) -> Option<(ID3D12Resource, Vec<crate::gpu_copy::MirrorCopyUpdate>)> {
+    if !crate::gpu_copy::cbv_cache_mode().uses_cross_list_mirror() {
+        return None;
+    }
+    let mut guard = MIRROR_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let pool = guard.get_or_insert_with(|| HostAlignedMirrorPool {
+        buffer: None,
+        table: crate::gpu_copy::AlignedMirrorTable::default(),
+    });
+    let updates = pool.table.on_gpu_copy(shadow_id, dst, len);
+    MIRROR_POOL_ACTIVE.store(pool.table.active_slots() as u64, Ordering::Relaxed);
+    if updates.is_empty() {
+        return None;
+    }
+    if pool.buffer.is_none() {
+        let buf = host.uav_buffer(crate::gpu_copy::MIRROR_POOL_BYTES)?;
+        name(&buf, || "gpu cbv aligned mirror pool".to_owned());
+        // SAFETY: live D3D12 buffer.
+        let gpu = unsafe { buf.GetGPUVirtualAddress() };
+        pool.buffer = Some((buf, gpu));
+    }
+    let (buf, _) = pool.buffer.as_ref()?;
+    Some((buf.clone(), updates))
+}
+
+fn aligned_mirror_lookup(shadow_id: u64, from: usize, to: usize) -> Option<(ID3D12Resource, u64, u64)> {
+    if !mirror_pool_has_active() {
+        return None;
+    }
+    let guard = MIRROR_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let pool = guard.as_ref()?;
+    let pool_off = pool.table.lookup(shadow_id, from, to)?;
+    let (buf, base_gpu) = pool.buffer.as_ref()?;
+    Some((buf.clone(), pool_off, base_gpu + pool_off))
+}
+
+fn aligned_mirror_buffer() -> Option<ID3D12Resource> {
+    let guard = MIRROR_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    guard.as_ref()?.buffer.as_ref().map(|(b, _)| b.clone())
+}
+
+/// Records a shader UAV write (NOT `gpu_copy`) against the cross-list aligned
+/// mirror pool (`VICTORY_GPU_COPIES_CBV_CACHE=1`). Retires any overlapping
+/// mirror slot and schedules a list-end sync for already-recorded parallel lists.
+pub(crate) fn note_shader_uav_write(
+    list: &HostList,
+    shadow: &std::sync::Arc<crate::shadow::Shadow>,
+    from: usize,
+    len: usize,
+) {
+    if !crate::gpu_copy::cbv_cache_mode().uses_cross_list_mirror() || len == 0 {
+        return;
+    }
+    let to = from.saturating_add(len);
+    let retired = {
+        let mut guard = MIRROR_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let pool = guard.get_or_insert_with(|| HostAlignedMirrorPool {
+            buffer: None,
+            table: crate::gpu_copy::AlignedMirrorTable::default(),
+        });
+        let r = pool.table.note_uav_write(shadow.id(), from, to);
+        MIRROR_POOL_ACTIVE.store(pool.table.active_slots() as u64, Ordering::Relaxed);
+        r
+    };
+    if !retired.is_empty() {
+        crate::gpu_copy::CBV_CACHE_STATS[6].fetch_add(retired.len() as u64, Ordering::Relaxed);
+        let mut syncs = list.uav_mirror_syncs.lock().unwrap_or_else(|e| e.into_inner());
+        for slot in retired {
+            syncs.push((shadow.clone(), slot));
+        }
+    }
+}
+
+/// Notes that CPU bytes (`Shadow::update` or `merge_under_writes`) updated
+/// `[from, to)` of `shadow`, queuing any overlapping active cross-list mirror
+/// slots for a pre-submission GPU sync from `shadow.buffer` into the mirror pool.
+fn note_mirror_cpu_dirty(shadow: &std::sync::Arc<crate::shadow::Shadow>, from: usize, to: usize) {
+    if !mirror_pool_has_active() || from >= to {
+        return;
+    }
+    let slots = {
+        let guard = MIRROR_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.as_ref() {
+            Some(pool) => pool.table.slots_overlapping(shadow.id(), from, to),
+            None => Vec::new(),
+        }
+    };
+    if slots.is_empty() {
+        return;
+    }
+    let mut pending = MIRROR_PENDING_SYNCS.lock().unwrap_or_else(|e| e.into_inner());
+    for slot in slots {
+        if !pending.iter().any(|(_, s)| s.pool_off == slot.pool_off) {
+            pending.push((shadow.clone(), slot));
+        }
+    }
+}
+
+fn return_mirror_sync(prelude: Option<Prelude>) {
+    if let Some(p) = prelude {
+        MIRROR_SYNC_LISTS.lock().unwrap_or_else(|e| e.into_inner()).push(p);
+    }
+}
+
 /// A persistently-mapped readback buffer chunk for `VICTORY_GPU_COPIES_CHECK=N`,
 /// pooled across command-list resets to avoid per-copy `CreateCommittedResource`
 /// and `Map`/`Unmap` overhead.
@@ -2163,8 +2322,11 @@ struct CbvCopyCheck {
     address: usize,
     len: usize,
     source: crate::gpu_copy::FillSource,
+    shadow_wc_uncompared: bool,
+    from_mirror: bool,
     verify_dst_ptr: usize,
     verify_src_ptr: usize,
+    expected: Mutex<Option<GpuCopyExpected>>,
     done: std::sync::atomic::AtomicBool,
 }
 
@@ -2483,6 +2645,9 @@ enum Step {
     Texture(std::sync::Arc<crate::texture::Staging>),
     /// Reads a CPU-written linear movie plane into a per-list upload buffer.
     Plane((usize, usize), Box<dyn Fn() + Send>),
+    /// Snapshots CPU reference bytes at submission time for a checked `gpu_cbv_copy`
+    /// (`VICTORY_GPU_COPIES_CHECK=N`; never pushed when `CHECK=0`).
+    CbvCheckSnapshot(usize),
 }
 
 /// What a list does on the CPU when it is submitted: copies between host
@@ -3010,6 +3175,8 @@ struct Sent {
     /// Unmirrored GPU-copy destinations `(dst_shadow, from, to)` that live on
     /// the GPU until this flight lands.
     gpu_copied: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+    /// Optional pre-submission CPU-dirty mirror sync prelude (`VICTORY_GPU_COPIES_CBV_CACHE=1`).
+    mirror_sync: Option<Prelude>,
     /// Its bottom-of-pipe writes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
 }
@@ -3027,6 +3194,7 @@ struct Flight {
     back: Vec<Declared>,
     texture_back_ranges: Vec<(usize, usize)>,
     gpu_copied: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+    mirror_sync: Option<Prelude>,
 }
 
 /// One thing in the line of what waits for the card, in order.
@@ -3503,7 +3671,7 @@ fn blocked_by(
                     }
                 }
                 Step::Run(_) => return Some(WHY_RUN),
-                Step::GpuWrite(..) | Step::Host(_) => {}
+                Step::GpuWrite(..) | Step::Host(_) | Step::CbvCheckSnapshot(_) => {}
             }
         }
     }
@@ -4017,7 +4185,17 @@ fn stale_under_flights(runs: &[&HostList]) -> bool {
         let mut runs_left = *RUNS.get_or_init(|| {
             std::env::var("VICTORY_MERGE_RUNS").ok().and_then(|v| v.trim().parse::<usize>().ok()).map_or(512, |n| n.clamp(1, 1 << 16))
         });
-        return spans.iter().any(|(shadow, from, to)| shadow.merge_under_writes(*from, *to - *from, &mut runs_left));
+        for (shadow, from, to) in &spans {
+            let mut merged_any = false;
+            let need = shadow.merge_under_writes(*from, *to - *from, &mut runs_left, &mut merged_any);
+            if merged_any {
+                note_mirror_cpu_dirty(shadow, *from, *to);
+            }
+            if need {
+                return true;
+            }
+        }
+        return false;
     }
     spans.iter().any(|(shadow, from, to)| shadow.stale_under_writes(*from, *to - *from))
 }
@@ -4790,21 +4968,95 @@ fn verify_gpu_copies(list: &HostList) {
             )
         };
         let checked = crate::gpu_copy::CBV_CHECK_STATS[0].fetch_add(1, Ordering::Relaxed) + 1;
-        if let Some((first_offset, got, expected, diff_bytes)) = crate::gpu_copy::diff_bytes(gpu_dst, gpu_src) {
-            let n = crate::gpu_copy::CBV_CHECK_STATS[2].fetch_add(1, Ordering::Relaxed) + 1;
+        let expected = check.expected.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(expected) = expected {
+            let verdict = crate::gpu_copy::classify_check(
+                gpu_dst,
+                Some(gpu_src),
+                &expected.cpu_src,
+                false,
+                expected.src_gpu_written || check.shadow_wc_uncompared,
+            );
+            match verdict {
+                crate::gpu_copy::CheckVerdict::ExactMatch => {
+                    crate::gpu_copy::CBV_CHECK_STATS[1].fetch_add(1, Ordering::Relaxed);
+                }
+                crate::gpu_copy::CheckVerdict::GpuFresher { .. } => {
+                    crate::gpu_copy::CBV_CHECK_STATS[2].fetch_add(1, Ordering::Relaxed);
+                }
+                crate::gpu_copy::CheckVerdict::GpuCopyMismatch {
+                    first_offset,
+                    got,
+                    expected: exp,
+                    diff_bytes,
+                }
+                | crate::gpu_copy::CheckVerdict::UploadMismatch {
+                    first_offset,
+                    got,
+                    expected: exp,
+                    diff_bytes,
+                } => {
+                    let n = crate::gpu_copy::CBV_CHECK_STATS[3].fetch_add(1, Ordering::Relaxed) + 1;
+                    if n <= 32 || n.is_power_of_two() {
+                        tracing::warn!(
+                            checked,
+                            mismatches = n,
+                            frame = crate::frame::current(),
+                            source = check.source.as_str(),
+                            from_mirror = check.from_mirror,
+                            address = format_args!("{:#x}", check.address),
+                            len = check.len,
+                            first_offset = format_args!("{first_offset:#x}"),
+                            got = format_args!("{got:#04x}"),
+                            expected = format_args!("{exp:#04x}"),
+                            diff_bytes,
+                            "VICTORY_GPU_COPIES_CHECK MISMATCH (cbv-gpu dst != shadow src)"
+                        );
+                    }
+                }
+                crate::gpu_copy::CheckVerdict::CpuStaleMismatch {
+                    first_offset,
+                    got,
+                    expected: exp,
+                    diff_bytes,
+                } => {
+                    let n = crate::gpu_copy::CBV_CHECK_STATS[4].fetch_add(1, Ordering::Relaxed) + 1;
+                    if n <= 32 || n.is_power_of_two() {
+                        tracing::warn!(
+                            checked,
+                            mismatches = n,
+                            frame = crate::frame::current(),
+                            source = check.source.as_str(),
+                            from_mirror = check.from_mirror,
+                            address = format_args!("{:#x}", check.address),
+                            len = check.len,
+                            first_offset = format_args!("{first_offset:#x}"),
+                            got = format_args!("{got:#04x}"),
+                            expected = format_args!("{exp:#04x}"),
+                            diff_bytes,
+                            "VICTORY_GPU_COPIES_CHECK MISMATCH (cbv-gpu shadow stale vs cpu_src)"
+                        );
+                    }
+                }
+            }
+        } else if let Some((first_offset, got, expected, diff_bytes)) =
+            crate::gpu_copy::diff_bytes(gpu_dst, gpu_src)
+        {
+            let n = crate::gpu_copy::CBV_CHECK_STATS[3].fetch_add(1, Ordering::Relaxed) + 1;
             if n <= 32 || n.is_power_of_two() {
                 tracing::warn!(
                     checked,
                     mismatches = n,
                     frame = crate::frame::current(),
                     source = check.source.as_str(),
+                    from_mirror = check.from_mirror,
                     address = format_args!("{:#x}", check.address),
                     len = check.len,
                     first_offset = format_args!("{first_offset:#x}"),
                     got = format_args!("{got:#04x}"),
                     expected = format_args!("{expected:#04x}"),
                     diff_bytes,
-                    "VICTORY_GPU_COPIES_CHECK MISMATCH (gpu_cbv_copy dst != shadow src)"
+                    "VICTORY_GPU_COPIES_CHECK MISMATCH (cbv-gpu dst != shadow src)"
                 );
             }
         } else {
@@ -5009,6 +5261,8 @@ impl Host {
                 cbv_scratch: Mutex::default(),
                 readback_scratch: Mutex::default(),
                 gpu_copy_dsts: Mutex::default(),
+                cbv_cache: Mutex::default(),
+                uav_mirror_syncs: Mutex::default(),
                 copy_batch_open: std::sync::atomic::AtomicBool::new(false),
                 copy_barriers: Mutex::default(),
                 states: Mutex::default(),
@@ -5670,6 +5924,91 @@ impl Host {
         }
     }
 
+    /// Executes a small pre-submission GPU copy list for any active cross-list
+    /// aligned CBV mirror slots whose backing shadows received CPU updates
+    /// (`Shadow::update` or `merge_under_writes`) in this submission.
+    fn flush_mirror_syncs(&self) -> Option<Prelude> {
+        let syncs = {
+            let mut pending = MIRROR_PENDING_SYNCS.lock().unwrap_or_else(|e| e.into_inner());
+            if pending.is_empty() {
+                return None;
+            }
+            std::mem::take(&mut *pending)
+        };
+        let mirror_buf = aligned_mirror_buffer()?;
+        let prelude = MIRROR_SYNC_LISTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop()
+            .or_else(|| self.make_prelude())?;
+        let (allocator, list) = &prelude;
+        // SAFETY: pooled prelude is not in flight; `mirror_buf` and each
+        // `shadow.buffer` stay alive across recording and execution (kept by
+        // the global mirror pool and the submission's lists).
+        let recorded = unsafe {
+            (|| -> windows::core::Result<()> {
+                allocator.Reset()?;
+                list.Reset(allocator, None)?;
+                let mut pre = Vec::with_capacity(1 + syncs.len());
+                pre.push(buffer_barrier(
+                    &mirror_buf,
+                    COPY_READER_SYNC,
+                    D3D12_BARRIER_SYNC_COPY,
+                    COPY_READER_ACCESS,
+                    D3D12_BARRIER_ACCESS_COPY_DEST,
+                ));
+                let mut seen_src = Vec::with_capacity(syncs.len());
+                for (shadow, _) in &syncs {
+                    let key = shadow.buffer.as_raw() as usize;
+                    if !seen_src.contains(&key) {
+                        seen_src.push(key);
+                        pre.push(buffer_barrier(
+                            &shadow.buffer,
+                            COPY_WRITER_SYNC,
+                            D3D12_BARRIER_SYNC_COPY,
+                            COPY_WRITER_ACCESS,
+                            D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                        ));
+                    }
+                }
+                emit_buffer_barriers(self, list, &pre);
+                for (shadow, slot) in &syncs {
+                    let src_off = shadow.offset(slot.dst as u64);
+                    list.CopyBufferRegion(
+                        &mirror_buf,
+                        slot.pool_off,
+                        &shadow.buffer,
+                        src_off,
+                        slot.len as u64,
+                    );
+                }
+                let post = [buffer_barrier(
+                    &mirror_buf,
+                    D3D12_BARRIER_SYNC_COPY,
+                    D3D12_BARRIER_SYNC_ALL_SHADING,
+                    D3D12_BARRIER_ACCESS_COPY_DEST,
+                    D3D12_BARRIER_ACCESS_CONSTANT_BUFFER,
+                )];
+                emit_buffer_barriers(self, list, &post);
+                list.Close()?;
+                self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                Ok(())
+            })()
+        };
+        match recorded {
+            Ok(()) => {
+                crate::gpu_copy::CBV_CACHE_STATS[5]
+                    .fetch_add(syncs.len() as u64, Ordering::Relaxed);
+                Some(prelude)
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "could not record CPU-dirty CBV mirror sync list");
+                return_mirror_sync(Some(prelude));
+                None
+            }
+        }
+    }
+
     /// The relay's own list, fence, event for [`Host::relay_card_back`].
     fn make_relay_fetch(&self) -> Option<RelayFetch> {
         let list = self.make_prelude()?;
@@ -6156,6 +6495,7 @@ impl Host {
                     if let Some(card) = flight.card {
                         self.card_done(card);
                     }
+                    return_mirror_sync(flight.mirror_sync);
                     landed.push((flight.lists, flight.order));
                 }
                 Late::Write(at, what, bytes) => what.write(at as *mut u8, bytes),
@@ -6439,6 +6779,7 @@ impl Host {
                 back: sent.back,
                 texture_back_ranges: sent.texture_back_ranges,
                 gpu_copied: sent.gpu_copied,
+                mirror_sync: sent.mirror_sync,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
             *flying >= late_most()
@@ -6496,6 +6837,7 @@ impl Host {
                 back: sent.back,
                 texture_back_ranges: sent.texture_back_ranges,
                 gpu_copied: sent.gpu_copied,
+                mirror_sync: sent.mirror_sync,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
         }
@@ -6635,6 +6977,7 @@ impl Host {
                         if let Some(card) = flight.card {
                             self.card_done(card);
                         }
+                        return_mirror_sync(flight.mirror_sync);
                         landed.push((flight.lists, flight.order));
                     }
                     Late::Write(at, what, bytes) => what.write(at as *mut u8, bytes),
@@ -6799,6 +7142,7 @@ impl Host {
             settled += settling.elapsed();
         }
         let card = self.card_before(runs, flown, *submitted);
+        let mirror_sync = self.flush_mirror_syncs();
         // After `take_snapshots()` and `card_before()`: update each mirrored
         // GPU copy's reference copy without re-marking `Card::dirty`.
         for (shadow, at, bytes) in batch.placed.drain(..) {
@@ -6840,6 +7184,7 @@ impl Host {
                 back,
                 texture_back_ranges,
                 gpu_copied: batch.unmirrored_gpu_copied,
+                mirror_sync,
                 writes,
             };
             working(was_working);
@@ -6954,6 +7299,7 @@ impl Host {
         if let Some(card) = card {
             self.card_done(card);
         }
+        return_mirror_sync(mirror_sync);
         #[cfg(feature = "diagnostics")]
         if !back.is_empty() {
             crate::copystat::add(crate::copystat::C::BackSubmissions, 1);
@@ -7307,6 +7653,7 @@ impl HostList {
     }
 
     pub(crate) fn close(&self) {
+        self.flush_uav_mirror_syncs();
         self.flush_copy_barriers();
         self.twins_to_depth();
         self.textures_back();
@@ -7425,6 +7772,14 @@ impl HostList {
             }
         }
         self.gpu_copy_dsts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.cbv_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.uav_mirror_syncs
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
@@ -8481,7 +8836,7 @@ impl HostList {
                         res,
                         COPY_READER_SYNC,
                         D3D12_BARRIER_SYNC_COPY,
-                        COPY_WRITER_ACCESS,
+                        COPY_READER_ACCESS,
                         D3D12_BARRIER_ACCESS_COPY_DEST,
                     ));
                     shading_bufs += 1;
@@ -8505,6 +8860,91 @@ impl HostList {
         BARRIER_STATS[0].fetch_add(1, Ordering::Relaxed);
         BARRIER_STATS[1].fetch_add(shading_bufs, Ordering::Relaxed);
         BARRIER_STATS[2].fetch_add(c2c_bufs, Ordering::Relaxed);
+    }
+
+    /// Syncs any cross-list mirror slots that a shader UAV write on this list
+    /// retired mid-recording so parallel-recorded lists pointing at them see
+    /// post-UAV bytes before this list closes.
+    fn flush_uav_mirror_syncs(&self) {
+        let syncs = {
+            let mut guard = self.uav_mirror_syncs.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_empty() {
+                return;
+            }
+            std::mem::take(&mut *guard)
+        };
+        let (Some(host), Some(mirror_buf)) = (host(), aligned_mirror_buffer()) else {
+            return;
+        };
+        for (shadow, slot) in syncs {
+            let src_off = shadow.offset(slot.dst as u64);
+            let len_u64 = slot.len as u64;
+            self.keep(&shadow.buffer);
+            // SAFETY: open command list; live buffers; offsets in bounds.
+            unsafe {
+                self.begin_gpu_copy(
+                    host,
+                    Some((&shadow.buffer, src_off, src_off + len_u64)),
+                    Some((&mirror_buf, slot.pool_off, slot.pool_off + len_u64)),
+                    None,
+                    Some(&mirror_buf),
+                );
+                self.list.CopyBufferRegion(
+                    &mirror_buf,
+                    slot.pool_off,
+                    &shadow.buffer,
+                    src_off,
+                    len_u64,
+                );
+            }
+        }
+    }
+
+    fn invalidate_cbv_cache_range(&self, from: usize, to: usize) {
+        if crate::gpu_copy::cbv_cache_mode().uses_list_cache() {
+            self.cbv_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .cache
+                .invalidate_range(from, to);
+        }
+    }
+
+    /// Emits producer-side cross-list aligned mirror updates inside the open
+    /// copy batch right after a real `HostList::gpu_copy`.
+    fn emit_mirror_updates(
+        &self,
+        host: &Host,
+        to_id: u64,
+        dst: usize,
+        len: usize,
+        copy_src: &ID3D12Resource,
+        copy_src_base_off: u64,
+    ) {
+        let Some((mirror_buf, updates)) = aligned_mirror_on_gpu_copy(host, to_id, dst, len) else {
+            return;
+        };
+        for u in &updates {
+            // SAFETY: open command list; `copy_src` is already in COPY_SOURCE
+            // from the primary copy in this batch; `mirror_buf` lives globally.
+            unsafe {
+                self.begin_gpu_copy(
+                    host,
+                    None,
+                    Some((&mirror_buf, u.pool_off, u.pool_off + u.len)),
+                    None,
+                    Some(&mirror_buf),
+                );
+                self.list.CopyBufferRegion(
+                    &mirror_buf,
+                    u.pool_off,
+                    copy_src,
+                    copy_src_base_off + u.src_delta,
+                    u.len,
+                );
+            }
+        }
+        crate::gpu_copy::CBV_CACHE_STATS[4].fetch_add(updates.len() as u64, Ordering::Relaxed);
     }
 
     /// Flushes any batched post-copy buffer barriers before a subsequent draw,
@@ -8688,10 +9128,15 @@ impl HostList {
                         self.list.CopyBufferRegion(vd_buf, *vd_off, &to.buffer, dst_off, len_u64);
                     }
                 }
+                let to_id = to.id();
+                if let Some(between) = &between {
+                    self.emit_mirror_updates(host, to_id, dst, len, between, 0);
+                } else {
+                    self.emit_mirror_updates(host, to_id, dst, len, &from.buffer, src_off);
+                }
                 let from_wc_uncompared = from.carded()
                     && crate::census::skip_wc_compare()
                     && crate::census::is_wc(from.title_start());
-                let to_id = to.id();
                 let to_raw = to.buffer.as_raw() as usize;
                 to.gpu_writes(self, dst as u64, len as u64);
                 let mut deferred = self.deferred();
@@ -8713,6 +9158,7 @@ impl HostList {
                 deferred.textures.remove(&(usize::MAX - 0x77));
                 drop(deferred);
                 let dst_end = dst.saturating_add(len);
+                self.invalidate_cbv_cache_range(dst, dst_end);
                 self.note_gpu_copy_gather_hazard(crate::segment_hazard::BufferWrite {
                     src_id: to_id,
                     src_raw: to_raw,
@@ -8771,6 +9217,7 @@ impl HostList {
                     }
                 }
                 let to_id = to.id();
+                self.emit_mirror_updates(host, to_id, dst, len, &scratch_buf, scratch_off);
                 let to_raw = to.buffer.as_raw() as usize;
                 to.gpu_writes(self, dst as u64, len as u64);
                 let mut deferred = self.deferred();
@@ -8790,6 +9237,7 @@ impl HostList {
                 deferred.textures.remove(&(usize::MAX - 0x77));
                 drop(deferred);
                 let dst_end = dst.saturating_add(len);
+                self.invalidate_cbv_cache_range(dst, dst_end);
                 self.note_gpu_copy_gather_hazard(crate::segment_hazard::BufferWrite {
                     src_id: to_id,
                     src_raw: to_raw,
@@ -8931,10 +9379,131 @@ impl HostList {
         if ActiveDstTracker::combine(local, global) != ActiveDstMatch::SameShadow {
             return None;
         }
+        crate::gpu_copy::note_cbv_gpu_site(from, len, source);
         let host = host()?;
-        let (cbv_buf, cbv_off, cbv_gpu) = self.gpu_cbv_scratch(host, len as u64)?;
         let src_off = shadow.offset(address);
         let len_u64 = len as u64;
+        let shadow_wc_uncompared = shadow.carded()
+            && crate::census::skip_wc_compare()
+            && crate::census::is_wc(shadow.title_start());
+        let cache_mode = crate::gpu_copy::cbv_cache_mode();
+
+        // 1. Cross-list persistent 256-byte-aligned mirror hit (`VICTORY_GPU_COPIES_CBV_CACHE=1`).
+        if cache_mode.uses_cross_list_mirror()
+            && let Some((mirror_buf, mirror_off, mirror_gpu)) =
+                aligned_mirror_lookup(shadow_id, from, to)
+        {
+            shadow.refresh(self, address, len_u64);
+            if crate::gpu_copy::should_check_cbv(len)
+                && let (Some((vd_buf, vd_off, dst_ptr)), Some((vs_buf, vs_off, src_ptr))) = (
+                    self.readback_scratch(host, len_u64),
+                    self.readback_scratch(host, len_u64),
+                )
+            {
+                self.keep(&shadow.buffer);
+                // SAFETY: open command list; `mirror_buf` lives globally,
+                // `shadow.buffer` kept via `keep`, readback chunks kept until reset.
+                unsafe {
+                    self.begin_gpu_copy(
+                        host,
+                        Some((&mirror_buf, mirror_off, mirror_off + len_u64)),
+                        None,
+                        None,
+                        None,
+                    );
+                    self.begin_gpu_copy(
+                        host,
+                        Some((&shadow.buffer, src_off, src_off + len_u64)),
+                        None,
+                        None,
+                        None,
+                    );
+                    self.list
+                        .CopyBufferRegion(&vd_buf, vd_off, &mirror_buf, mirror_off, len_u64);
+                    self.list
+                        .CopyBufferRegion(&vs_buf, vs_off, &shadow.buffer, src_off, len_u64);
+                }
+                let mut deferred = self.deferred();
+                let idx = deferred.cbv_checks.len();
+                deferred.cbv_checks.push(CbvCopyCheck {
+                    address: from,
+                    len,
+                    source,
+                    shadow_wc_uncompared,
+                    from_mirror: true,
+                    verify_dst_ptr: dst_ptr,
+                    verify_src_ptr: src_ptr,
+                    expected: Mutex::new(None),
+                    done: std::sync::atomic::AtomicBool::new(false),
+                });
+                deferred.copies.push(Step::CbvCheckSnapshot(idx));
+            }
+            crate::gpu_copy::CBV_CACHE_STATS[0].fetch_add(1, Ordering::Relaxed);
+            crate::gpu_copy::CBV_CACHE_STATS[1].fetch_add(len_u64, Ordering::Relaxed);
+            return Some(mirror_gpu);
+        }
+
+        // 2. Per-list CBV scratch cache hit (`VICTORY_GPU_COPIES_CBV_CACHE=1|list`).
+        if cache_mode.uses_list_cache() {
+            let hit = {
+                let guard = self.cbv_cache.lock().unwrap_or_else(|e| e.into_inner());
+                guard
+                    .cache
+                    .lookup(shadow_id, from, to)
+                    .map(|(gpu, buf_idx, off)| (gpu, guard.buffers[buf_idx].clone(), off))
+            };
+            if let Some((cached_gpu, cached_buf, cached_off)) = hit {
+                if crate::gpu_copy::should_check_cbv(len)
+                    && let (Some((vd_buf, vd_off, dst_ptr)), Some((vs_buf, vs_off, src_ptr))) = (
+                        self.readback_scratch(host, len_u64),
+                        self.readback_scratch(host, len_u64),
+                    )
+                {
+                    self.keep(&shadow.buffer);
+                    // SAFETY: open command list; `cached_buf` and `shadow.buffer` live until reset.
+                    unsafe {
+                        self.begin_gpu_copy(
+                            host,
+                            Some((&cached_buf, cached_off, cached_off + len_u64)),
+                            None,
+                            None,
+                            None,
+                        );
+                        self.begin_gpu_copy(
+                            host,
+                            Some((&shadow.buffer, src_off, src_off + len_u64)),
+                            None,
+                            None,
+                            None,
+                        );
+                        self.list
+                            .CopyBufferRegion(&vd_buf, vd_off, &cached_buf, cached_off, len_u64);
+                        self.list
+                            .CopyBufferRegion(&vs_buf, vs_off, &shadow.buffer, src_off, len_u64);
+                    }
+                    let mut deferred = self.deferred();
+                    let idx = deferred.cbv_checks.len();
+                    deferred.cbv_checks.push(CbvCopyCheck {
+                        address: from,
+                        len,
+                        source,
+                        shadow_wc_uncompared,
+                        from_mirror: false,
+                        verify_dst_ptr: dst_ptr,
+                        verify_src_ptr: src_ptr,
+                        expected: Mutex::new(None),
+                        done: std::sync::atomic::AtomicBool::new(false),
+                    });
+                    deferred.copies.push(Step::CbvCheckSnapshot(idx));
+                }
+                crate::gpu_copy::CBV_CACHE_STATS[2].fetch_add(1, Ordering::Relaxed);
+                crate::gpu_copy::CBV_CACHE_STATS[3].fetch_add(len_u64, Ordering::Relaxed);
+                return Some(cached_gpu);
+            }
+        }
+
+        // 3. Cache miss: allocate aligned per-list scratch slice and copy from shadow on GPU.
+        let (cbv_buf, cbv_off, cbv_gpu) = self.gpu_cbv_scratch(host, len_u64)?;
         let check_targets = crate::gpu_copy::should_check_cbv(len)
             .then(|| {
                 let dst_rb = self.readback_scratch(host, len_u64)?;
@@ -8974,14 +9543,34 @@ impl HostList {
             }
         }
         if let Some(((_, _, dst_ptr), (_, _, src_ptr))) = check_targets {
-            self.deferred().cbv_checks.push(CbvCopyCheck {
+            let mut deferred = self.deferred();
+            let idx = deferred.cbv_checks.len();
+            deferred.cbv_checks.push(CbvCopyCheck {
                 address: from,
                 len,
                 source,
+                shadow_wc_uncompared,
+                from_mirror: false,
                 verify_dst_ptr: dst_ptr,
                 verify_src_ptr: src_ptr,
+                expected: Mutex::new(None),
                 done: std::sync::atomic::AtomicBool::new(false),
             });
+            deferred.copies.push(Step::CbvCheckSnapshot(idx));
+        }
+        if cache_mode.uses_list_cache() {
+            let mut guard = self.cbv_cache.lock().unwrap_or_else(|e| e.into_inner());
+            let buf_idx = guard
+                .buffers
+                .iter()
+                .position(|b| b.as_raw() == cbv_buf.as_raw())
+                .unwrap_or_else(|| {
+                    guard.buffers.push(cbv_buf);
+                    guard.buffers.len() - 1
+                });
+            guard
+                .cache
+                .insert(shadow_id, from, to, cbv_gpu, buf_idx, cbv_off);
         }
         CBV_GPU_STATS[0].fetch_add(1, Ordering::Relaxed);
         CBV_GPU_STATS[1].fetch_add(len as u64, Ordering::Relaxed);
@@ -8999,6 +9588,7 @@ impl HostList {
 
     /// Copies `len` bytes from `src` to `dst` when the list is submitted.
     pub(crate) fn defer_copy(&self, dst: *mut u8, src: *const u8, len: usize) {
+        self.invalidate_cbv_cache_range(dst as usize, (dst as usize).saturating_add(len));
         let mut deferred = self.deferred();
         COPIES_JOINED[0].fetch_add(1, Ordering::Relaxed);
         // A copy that goes on where the one recorded just before it ended,
@@ -9059,6 +9649,7 @@ impl HostList {
         address: usize,
         len: usize,
     ) {
+        self.invalidate_cbv_cache_range(address, address.saturating_add(len));
         self.deferred()
             .copies
             .push(Step::GpuWrite(shadow.clone(), address, len));
@@ -9349,6 +9940,12 @@ impl HostList {
     /// Runs `work` when the list is submitted, in order with its copies.
     /// `work` may write title memory (refreshes after it copy again).
     pub(crate) fn defer(&self, work: impl Fn() + Send + 'static) {
+        if crate::gpu_copy::cbv_cache_mode().uses_list_cache() {
+            self.cbv_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+        }
         self.deferred().copies.push(Step::Run(Box::new(work)));
         self.deferred().refreshed.clear();
     }
@@ -9608,6 +10205,23 @@ impl HostList {
                     crate::framelog::add(crate::framelog::T::RefreshUs, us);
                     continue;
                 }
+                &Step::CbvCheckSnapshot(check_idx) => {
+                    if let Some(check) = deferred.cbv_checks.get(check_idx) {
+                        let end = check.address.saturating_add(check.len);
+                        let mut cpu_src = vec![0u8; check.len];
+                        copy_mapped(cpu_src.as_mut_ptr(), check.address as *const u8, check.len, false);
+                        let src_gpu_written = check.shadow_wc_uncompared
+                            || touches(air, check.address, end)
+                            || crate::gpu_copy::touches_unmirrored(air_gpu_copied, check.address, end)
+                            || batch.touches_unmirrored(check.address, end)
+                            || batch.same_sub_written.iter().any(|&(a, b)| a < end && check.address < b);
+                        *check.expected.lock().unwrap_or_else(|e| e.into_inner()) = Some(GpuCopyExpected {
+                            cpu_src,
+                            src_gpu_written,
+                        });
+                    }
+                    continue;
+                }
             };
             preparing(0, us);
             preparing(1, copied as u64);
@@ -9797,9 +10411,12 @@ impl Batch {
     }
 
     /// Brings `[from, to)` of a copy up to date, timed.
-    fn update(shadow: &crate::shadow::Shadow, from: usize, to: usize) {
+    fn update(shadow: &std::sync::Arc<crate::shadow::Shadow>, from: usize, to: usize) {
         let started = std::time::Instant::now();
         let copied = shadow.update(from, to - from);
+        if copied > 0 {
+            note_mirror_cpu_dirty(shadow, from, to);
+        }
         let us = started.elapsed().as_micros() as u64;
         #[cfg(feature = "diagnostics")]
         crate::copystat::range(from, to - from, us, 0);

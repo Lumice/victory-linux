@@ -99,6 +99,64 @@ pub(crate) fn diag_log() -> bool {
     })
 }
 
+/// Caching mode for GPU-chained unaligned CBV reads (`VICTORY_GPU_COPIES_CBV_CACHE`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CbvCacheMode {
+    /// Disabled (default): emit a fresh per-bind GPU CBV copy as in S1b.
+    Off,
+    /// Per-list reuse + targeted `fresh_tables` invalidation only (`=list`).
+    ListOnly,
+    /// Per-list reuse + targeted `fresh_tables` invalidation + cross-list
+    /// persistent 256-byte-aligned mirror pool (`=1` / `=full`).
+    Full,
+}
+
+impl CbvCacheMode {
+    pub(crate) fn uses_list_cache(self) -> bool {
+        !matches!(self, CbvCacheMode::Off)
+    }
+
+    pub(crate) fn uses_cross_list_mirror(self) -> bool {
+        matches!(self, CbvCacheMode::Full)
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            CbvCacheMode::Off => "off",
+            CbvCacheMode::ListOnly => "list",
+            CbvCacheMode::Full => "full",
+        }
+    }
+}
+
+/// Parses `VICTORY_GPU_COPIES_CBV_CACHE` (`"1"`/`"full"` -> `Full`, `"list"` -> `ListOnly`,
+/// unset/`"0"`/other -> `Off`; opt-in, default off).
+pub(crate) fn parse_cbv_cache_mode(val: Option<&str>) -> CbvCacheMode {
+    match val.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1") | Some("full") => CbvCacheMode::Full,
+        Some("list") => CbvCacheMode::ListOnly,
+        _ => CbvCacheMode::Off,
+    }
+}
+
+/// Returns the active GPU CBV cache mode (`VICTORY_GPU_COPIES_CBV_CACHE`; default `Off`).
+pub(crate) fn cbv_cache_mode() -> CbvCacheMode {
+    static MODE: OnceLock<CbvCacheMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = parse_cbv_cache_mode(
+            std::env::var("VICTORY_GPU_COPIES_CBV_CACHE").ok().as_deref(),
+        );
+        if mode != CbvCacheMode::Off {
+            tracing::info!(
+                mode = mode.as_str(),
+                "GPU-chained CBV copy caching enabled (VICTORY_GPU_COPIES_CBV_CACHE={})",
+                mode.as_str()
+            );
+        }
+        mode
+    })
+}
+
 /// Origin of a `Step::Fill` upload copy recorded on a command list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -1010,8 +1068,406 @@ pub(crate) static FALLBACKS: [AtomicU64; FallbackReason::COUNT] =
 pub(crate) static CHECK_STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 /// Cumulative `VICTORY_GPU_COPIES_CHECK` counters for GPU-chained CBV copies:
-/// `[checked, exact, mismatches]`
-pub(crate) static CBV_CHECK_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// - 0: total checked
+/// - 1: exact matches (`gpu_dst == gpu_src == cpu_src`)
+/// - 2: GPU-fresher (`gpu_dst == gpu_src != cpu_src` with in-flight/same-sub GPU write)
+/// - 3: GPU-copy mismatches (`gpu_dst != gpu_src`)
+/// - 4: CPU-stale mismatches (`gpu_dst == gpu_src != cpu_src` with no GPU write)
+pub(crate) static CBV_CHECK_STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// Per-frame CBV copy cache / cross-list mirror stats (swapped on each frame-rate line):
+/// - 0: cross-list aligned mirror hits (consumer binds saved)
+/// - 1: cross-list aligned mirror bytes saved
+/// - 2: per-list CBV cache hits (consumer binds saved)
+/// - 3: per-list CBV cache bytes saved
+/// - 4: producer `gpu_copy` mirror updates emitted
+/// - 5: submission CPU-write mirror syncs emitted
+/// - 6: UAV-taint mirror retirements
+pub(crate) static CBV_CACHE_STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+/// Pure per-command-list CBV scratch reuse cache (`VICTORY_GPU_COPIES_CBV_CACHE`).
+///
+/// Tracks `(shadow_id, from, to, cbv_gpu, buf_idx, cbv_off)` ranges already
+/// copied into this list's 256-byte-aligned `cbv_scratch` since the last write
+/// to any overlapping address on this list.
+#[derive(Default)]
+pub(crate) struct PerListCbvCache {
+    /// `(shadow_id, from, to, cbv_gpu, buf_idx, cbv_off)`
+    entries: Vec<(u64, usize, usize, u64, usize, u64)>,
+}
+
+impl PerListCbvCache {
+    const MAX_ENTRIES: usize = 256;
+
+    /// Looks up a previously copied aligned slice covering `[from, to)` on
+    /// `shadow_id` with a 256-byte-aligned relative offset.
+    /// Returns `(cbv_gpu, buf_idx, cbv_off)` for `[from, to)`.
+    pub(crate) fn lookup(&self, shadow_id: u64, from: usize, to: usize) -> Option<(u64, usize, u64)> {
+        if from >= to {
+            return None;
+        }
+        // Scan newest first so the most recent copy wins.
+        for &(id, a, b, gpu, buf_idx, off) in self.entries.iter().rev() {
+            if id == shadow_id && a <= from && to <= b && (from - a) % 256 == 0 {
+                let delta = (from - a) as u64;
+                return Some((gpu + delta, buf_idx, off + delta));
+            }
+        }
+        None
+    }
+
+    pub(crate) fn insert(
+        &mut self,
+        shadow_id: u64,
+        from: usize,
+        to: usize,
+        cbv_gpu: u64,
+        buf_idx: usize,
+        cbv_off: u64,
+    ) {
+        if from >= to {
+            return;
+        }
+        if self.entries.len() >= Self::MAX_ENTRIES {
+            self.entries.remove(0);
+        }
+        self.entries.push((shadow_id, from, to, cbv_gpu, buf_idx, cbv_off));
+    }
+
+    /// Invalidates every cached entry overlapping `[from, to)` across all shadows
+    /// (covering title-VA aliases as well).
+    pub(crate) fn invalidate_range(&mut self, from: usize, to: usize) {
+        if from >= to || self.entries.is_empty() {
+            return;
+        }
+        self.entries.retain(|&(_, a, b, _, _, _)| !(a < to && from < b));
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+/// Total device-local VRAM budget for persistent cross-list aligned CBV mirror
+/// slots (`4 MiB` cap; never reclaimed so in-flight GPU pointers stay valid).
+pub(crate) const MIRROR_POOL_BYTES: u64 = 4 << 20;
+/// Maximum persistent cross-list aligned CBV mirror slots allocated.
+pub(crate) const MIRROR_MAX_SLOTS: usize = 256;
+/// Minimum repeated GPU copies to the same unaligned `(shadow_id, dst, len)`
+/// before promoting it to a persistent cross-list aligned mirror slot.
+pub(crate) const MIRROR_MIN_HITS: u32 = 2;
+/// Maximum disjoint shader-UAV tainted ranges tracked per `shadow_id` before
+/// marking the entire shadow UAV-tainted.
+const MIRROR_MAX_UAV_RANGES_PER_SHADOW: usize = 64;
+
+/// Metadata for one persistent 256-byte-aligned cross-list CBV mirror slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MirrorSlot {
+    pub(crate) shadow_id: u64,
+    pub(crate) dst: usize,
+    pub(crate) len: usize,
+    pub(crate) pool_off: u64,
+    pub(crate) active: bool,
+}
+
+/// Action the producer `HostList::gpu_copy` must take on the persistent aligned
+/// mirror pool to keep all cross-list readers exact.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MirrorCopyUpdate {
+    /// Destination offset in the persistent mirror pool buffer.
+    pub(crate) pool_off: u64,
+    /// Byte delta from the start of the `gpu_copy` source to copy from.
+    pub(crate) src_delta: u64,
+    /// Byte length to copy into `pool_off`.
+    pub(crate) len: u64,
+}
+
+/// Pure OS-independent allocator and coherence state for the persistent
+/// cross-list 256-byte-aligned CBV mirror pool (`VICTORY_GPU_COPIES_CBV_CACHE=1`).
+#[derive(Default)]
+pub(crate) struct AlignedMirrorTable {
+    /// Persistent slots ever allocated (retired slots stay with `active = false`
+    /// and their `pool_off` is never reused, keeping in-flight command lists safe).
+    slots: Vec<MirrorSlot>,
+    /// Next 256-byte-aligned byte offset in the `MIRROR_POOL_BYTES` buffer.
+    pool_used: u64,
+    /// Repetition counter `(shadow_id, dst, len) -> hits` for unaligned GPU-copy
+    /// destinations before promotion (`MIRROR_MIN_HITS`).
+    seen: Vec<(u64, usize, usize, u32)>,
+    /// Exact byte ranges written by shader UAVs (NOT `gpu_copy`) per `shadow_id`,
+    /// or `None` when the entire shadow is UAV-tainted.
+    uav_tainted: std::collections::HashMap<u64, Option<Vec<(usize, usize)>>>,
+}
+
+impl AlignedMirrorTable {
+    const MAX_SEEN: usize = 512;
+
+    pub(crate) fn active_slots(&self) -> usize {
+        self.slots.iter().filter(|s| s.active).count()
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn pool_used_bytes(&self) -> u64 {
+        self.pool_used
+    }
+
+    fn is_uav_tainted(&self, shadow_id: u64, from: usize, to: usize) -> bool {
+        match self.uav_tainted.get(&shadow_id) {
+            None => false,
+            Some(None) => true,
+            Some(Some(ranges)) => ranges.iter().any(|&(a, b)| a < to && from < b),
+        }
+    }
+
+    /// Records a shader UAV write to `(shadow_id, from, to)`. Any active mirror
+    /// slot overlapping that range is retired so no future draw binds it, and
+    /// returned so the recording list can sync it once for any parallel list
+    /// that already bound its GPU address in the current frame.
+    pub(crate) fn note_uav_write(
+        &mut self,
+        shadow_id: u64,
+        from: usize,
+        to: usize,
+    ) -> Vec<MirrorSlot> {
+        if from >= to {
+            return Vec::new();
+        }
+        let entry = self
+            .uav_tainted
+            .entry(shadow_id)
+            .or_insert_with(|| Some(Vec::new()));
+        if let Some(ranges) = entry {
+            // Coalesce overlapping/adjacent intervals.
+            let mut s = from;
+            let mut e = to;
+            let mut i = 0;
+            while i < ranges.len() && ranges[i].1 < s {
+                i += 1;
+            }
+            let first = i;
+            while i < ranges.len() && ranges[i].0 <= e {
+                s = s.min(ranges[i].0);
+                e = e.max(ranges[i].1);
+                i += 1;
+            }
+            ranges.splice(first..i, std::iter::once((s, e)));
+            if ranges.len() > MIRROR_MAX_UAV_RANGES_PER_SHADOW {
+                *entry = None;
+            }
+        }
+        let mut retired = Vec::new();
+        for slot in &mut self.slots {
+            if slot.active
+                && slot.shadow_id == shadow_id
+                && slot.dst < to
+                && from < slot.dst.saturating_add(slot.len)
+            {
+                slot.active = false;
+                retired.push(*slot);
+            }
+        }
+        retired
+    }
+
+    /// Called by `HostList::gpu_copy` for a real GPU copy into `(shadow_id, dst, len)`.
+    ///
+    /// Returns zero or more `MirrorCopyUpdate` commands the producer must emit
+    /// into the mirror pool buffer inside the same copy batch:
+    /// - Exact match on an active slot: updates that slot in place.
+    /// - Partial overlap with one or more active slots: copies the overlapping
+    ///   sub-ranges into those slots (protecting any parallel-recorded list
+    ///   already referencing them) and retires those slots from future lookups.
+    /// - No overlap, unaligned (`dst % 256 != 0`), `len <= 65_536`, not UAV-tainted:
+    ///   promotes on the `MIRROR_MIN_HITS`-th copy if pool budget remains.
+    pub(crate) fn on_gpu_copy(
+        &mut self,
+        shadow_id: u64,
+        dst: usize,
+        len: usize,
+    ) -> Vec<MirrorCopyUpdate> {
+        if len == 0 {
+            return Vec::new();
+        }
+        let dst_end = dst.saturating_add(len);
+        let mut updates = Vec::new();
+        let mut exact_found = false;
+        let mut had_partial = false;
+        for slot in &mut self.slots {
+            if !slot.active || slot.shadow_id != shadow_id {
+                continue;
+            }
+            let slot_end = slot.dst.saturating_add(slot.len);
+            if slot.dst == dst && slot.len == len {
+                updates.push(MirrorCopyUpdate {
+                    pool_off: slot.pool_off,
+                    src_delta: 0,
+                    len: len as u64,
+                });
+                exact_found = true;
+            } else if slot.dst < dst_end && dst < slot_end {
+                let ov_lo = slot.dst.max(dst);
+                let ov_hi = slot_end.min(dst_end);
+                if ov_lo < ov_hi {
+                    updates.push(MirrorCopyUpdate {
+                        pool_off: slot.pool_off + (ov_lo - slot.dst) as u64,
+                        src_delta: (ov_lo - dst) as u64,
+                        len: (ov_hi - ov_lo) as u64,
+                    });
+                }
+                slot.active = false;
+                had_partial = true;
+            }
+        }
+        if exact_found || had_partial {
+            return updates;
+        }
+        // Only promote unaligned CBV-sized copies not tainted by shader UAVs.
+        if dst % 256 == 0 || len > 65_536 || self.is_uav_tainted(shadow_id, dst, dst_end) {
+            return updates;
+        }
+        let hits = if let Some(entry) = self
+            .seen
+            .iter_mut()
+            .find(|e| e.0 == shadow_id && e.1 == dst && e.2 == len)
+        {
+            entry.3 = entry.3.saturating_add(1);
+            entry.3
+        } else {
+            if self.seen.len() >= Self::MAX_SEEN {
+                self.seen.remove(0);
+            }
+            self.seen.push((shadow_id, dst, len, 1));
+            1
+        };
+        if hits < MIRROR_MIN_HITS || self.slots.len() >= MIRROR_MAX_SLOTS {
+            return updates;
+        }
+        let aligned = (len as u64).next_multiple_of(256);
+        if self.pool_used.saturating_add(aligned) > MIRROR_POOL_BYTES {
+            return updates;
+        }
+        let pool_off = self.pool_used;
+        self.pool_used += aligned;
+        self.slots.push(MirrorSlot {
+            shadow_id,
+            dst,
+            len,
+            pool_off,
+            active: true,
+        });
+        updates.push(MirrorCopyUpdate {
+            pool_off,
+            src_delta: 0,
+            len: len as u64,
+        });
+        updates
+    }
+
+    /// Looks up an active cross-list mirror slot fully containing `[from, to)`
+    /// on `shadow_id` with `(from - slot.dst) % 256 == 0`.
+    /// Returns the exact `pool_off` for `[from, to)`.
+    pub(crate) fn lookup(&self, shadow_id: u64, from: usize, to: usize) -> Option<u64> {
+        if from >= to {
+            return None;
+        }
+        for slot in &self.slots {
+            if slot.active
+                && slot.shadow_id == shadow_id
+                && slot.dst <= from
+                && to <= slot.dst.saturating_add(slot.len)
+                && (from - slot.dst) % 256 == 0
+            {
+                return Some(slot.pool_off + (from - slot.dst) as u64);
+            }
+        }
+        None
+    }
+
+    /// Returns all active mirror slots on `shadow_id` overlapping `[from, to)`
+    /// (used when a CPU write / `Shadow::update` dirties `shadow.buffer` so the
+    /// submission prepends a GPU copy from `shadow.buffer` into the mirror pool).
+    pub(crate) fn slots_overlapping(
+        &self,
+        shadow_id: u64,
+        from: usize,
+        to: usize,
+    ) -> Vec<MirrorSlot> {
+        if from >= to {
+            return Vec::new();
+        }
+        self.slots
+            .iter()
+            .copied()
+            .filter(|s| {
+                s.active
+                    && s.shadow_id == shadow_id
+                    && s.dst < to
+                    && from < s.dst.saturating_add(s.len)
+            })
+            .collect()
+    }
+}
+
+/// Pure deduplicated tracker for `cbv-gpu` hits (`VICTORY_GPU_COPIES_LOG=1`).
+#[derive(Default)]
+pub(crate) struct CbvGpuTracker {
+    /// `(address, len, source, count)`
+    seen: Vec<(usize, usize, FillSource, u64)>,
+}
+
+impl CbvGpuTracker {
+    const MAX_TRACKED: usize = 256;
+
+    pub(crate) fn record(&mut self, address: usize, len: usize, source: FillSource) {
+        if let Some(entry) = self
+            .seen
+            .iter_mut()
+            .find(|e| e.0 == address && e.1 == len && e.2 == source)
+        {
+            entry.3 += 1;
+            return;
+        }
+        if self.seen.len() < Self::MAX_TRACKED {
+            self.seen.push((address, len, source, 1));
+        }
+    }
+
+    pub(crate) fn distinct_len(&self) -> usize {
+        self.seen.len()
+    }
+
+    pub(crate) fn format_top(&self, limit: usize) -> String {
+        let mut ranked = self.seen.clone();
+        ranked.sort_by(|a, b| b.3.cmp(&a.3));
+        ranked
+            .into_iter()
+            .take(limit)
+            .map(|(addr, len, src, count)| {
+                format!(
+                    "{}[{addr:#x}+{len:#x} mod256={:#x}] {count}x",
+                    src.as_str(),
+                    addr & 0xff,
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+static CBV_GPU_LOG_TOTAL: AtomicU64 = AtomicU64::new(0);
+static CBV_GPU_SEEN: Mutex<Option<CbvGpuTracker>> = Mutex::new(None);
+
+/// Records one `cbv-gpu` request (hit or miss) when `VICTORY_GPU_COPIES_LOG=1`.
+pub(crate) fn note_cbv_gpu_site(address: usize, len: usize, source: FillSource) {
+    if !diag_log() {
+        return;
+    }
+    CBV_GPU_LOG_TOTAL.fetch_add(1, Relaxed);
+    let mut guard = CBV_GPU_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .get_or_insert_with(CbvGpuTracker::default)
+        .record(address, len, source);
+}
 
 /// Sequence counter for selecting every Nth GPU copy when checking.
 pub(crate) static CHECK_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1097,10 +1553,11 @@ pub(crate) fn log_frame_line(frames: f64) {
     let every = check_every();
     if every > 0 {
         let c: [u64; 6] = std::array::from_fn(|i| CHECK_STATS[i].load(Relaxed));
-        let cb: [u64; 3] = std::array::from_fn(|i| CBV_CHECK_STATS[i].load(Relaxed));
+        let cb: [u64; 5] = std::array::from_fn(|i| CBV_CHECK_STATS[i].load(Relaxed));
         tracing::info!(
             "GPU copy check since start (VICTORY_GPU_COPIES_CHECK={every}): {} checked, {} exact, {} gpu-fresher, \
-             {} mismatches (gpu-copy {}, upload {}, cpu-stale {}); cbv-gpu: {} checked, {} exact, {} mismatches",
+             {} mismatches (gpu-copy {}, upload {}, cpu-stale {}); cbv-gpu: {} checked, {} exact, {} gpu-fresher, \
+             {} mismatches (gpu-copy {}, cpu-stale {})",
             c[0],
             c[1],
             c[2],
@@ -1111,6 +1568,24 @@ pub(crate) fn log_frame_line(frames: f64) {
             cb[0],
             cb[1],
             cb[2],
+            cb[3] + cb[4],
+            cb[3],
+            cb[4],
+        );
+    }
+    if cbv_cache_mode() != CbvCacheMode::Off {
+        let cc: [f64; 7] = std::array::from_fn(|i| CBV_CACHE_STATS[i].swap(0, Relaxed) as f64 / frames);
+        tracing::info!(
+            "GPU CBV cache per frame (VICTORY_GPU_COPIES_CBV_CACHE={}): mirror-hits {:.1} ({:.1} KB saved), \
+             list-hits {:.1} ({:.1} KB saved), mirror-updates {:.1}, cpu-syncs {:.1}, uav-retires {:.2}",
+            cbv_cache_mode().as_str(),
+            cc[0],
+            cc[1] / 1024.0,
+            cc[2],
+            cc[3] / 1024.0,
+            cc[4],
+            cc[5],
+            cc[6],
         );
     }
     log_diag_lines();
@@ -1380,6 +1855,20 @@ fn log_diag_lines() {
         fb[4],
         fb[5],
     );
+    let cbv_total = CBV_GPU_LOG_TOTAL.load(Relaxed);
+    if cbv_total > 0 {
+        let (cbv_distinct, cbv_top) = {
+            let guard = CBV_GPU_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            match guard.as_ref() {
+                Some(t) => (t.distinct_len(), t.format_top(6)),
+                None => (0, String::new()),
+            }
+        };
+        tracing::info!(
+            "cbv-gpu sites since start (VICTORY_GPU_COPIES_LOG=1): {cbv_total} total; \
+             {cbv_distinct} distinct, top: {cbv_top}",
+        );
+    }
 }
 
 /// Pure deduplicated tracker for `Step::Copy` blocks (Step 1 release
@@ -2072,5 +2561,122 @@ mod tests {
         assert!(!should_sample(1, 0, MAX_CHECK_COPY_BYTES + 1, MAX_CHECK_COPY_BYTES));
         assert!(should_sample(1, 0, 65_536, 65_536));
         assert!(!should_sample(1, 0, 65_537, 65_536));
+    }
+
+    #[test]
+    fn cbv_cache_mode_defaults_off_and_parses_modes() {
+        assert_eq!(parse_cbv_cache_mode(None), CbvCacheMode::Off);
+        assert_eq!(parse_cbv_cache_mode(Some("")), CbvCacheMode::Off);
+        assert_eq!(parse_cbv_cache_mode(Some("0")), CbvCacheMode::Off);
+        assert_eq!(parse_cbv_cache_mode(Some("list")), CbvCacheMode::ListOnly);
+        assert_eq!(parse_cbv_cache_mode(Some("1")), CbvCacheMode::Full);
+        assert_eq!(parse_cbv_cache_mode(Some("full")), CbvCacheMode::Full);
+        assert!(!CbvCacheMode::Off.uses_list_cache());
+        assert!(CbvCacheMode::ListOnly.uses_list_cache());
+        assert!(!CbvCacheMode::ListOnly.uses_cross_list_mirror());
+        assert!(CbvCacheMode::Full.uses_list_cache());
+        assert!(CbvCacheMode::Full.uses_cross_list_mirror());
+    }
+
+    #[test]
+    fn per_list_cbv_cache_reuses_exact_and_aligned_subranges_and_invalidates() {
+        let mut cache = PerListCbvCache::default();
+        cache.insert(10, 0x16740_7640, 0x16740_7e40, 0xA000_0000, 0, 0x400);
+        // Exact hit.
+        assert_eq!(
+            cache.lookup(10, 0x16740_7640, 0x16740_7e40),
+            Some((0xA000_0000, 0, 0x400))
+        );
+        // 256-byte-aligned sub-range inside cached slice hits with shifted offset.
+        assert_eq!(
+            cache.lookup(10, 0x16740_7740, 0x16740_7940),
+            Some((0xA000_0100, 0, 0x500))
+        );
+        // Unaligned sub-range misses (would violate D3D12 256-byte CBV alignment).
+        assert_eq!(cache.lookup(10, 0x16740_7680, 0x16740_7780), None);
+        // Different shadow id misses.
+        assert_eq!(cache.lookup(11, 0x16740_7640, 0x16740_7e40), None);
+        // Disjoint write leaves cache intact.
+        cache.invalidate_range(0x16740_7e40, 0x16740_8000);
+        assert!(cache.lookup(10, 0x16740_7640, 0x16740_7e40).is_some());
+        // Overlapping write invalidates immediately (even across shadows).
+        cache.invalidate_range(0x16740_7d00, 0x16740_7f00);
+        assert_eq!(cache.lookup(10, 0x16740_7640, 0x16740_7e40), None);
+    }
+
+    #[test]
+    fn aligned_mirror_table_promotes_updates_retires_on_partial_or_uav() {
+        let mut tbl = AlignedMirrorTable::default();
+        let addr = 0x16740_7640usize;
+        let len = 0x800usize;
+
+        // First copy does not promote yet (avoids one-shot streaming copies).
+        assert!(tbl.on_gpu_copy(10, addr, len).is_empty());
+        assert_eq!(tbl.lookup(10, addr, addr + len), None);
+
+        // Aligned destinations (dst % 256 == 0) never promote (bound directly).
+        assert!(tbl.on_gpu_copy(10, 0x16740_7000, 0x800).is_empty());
+        assert!(tbl.on_gpu_copy(10, 0x16740_7000, 0x800).is_empty());
+        assert_eq!(tbl.active_slots(), 0);
+
+        // Second copy promotes and allocates offset 0 (2048 bytes).
+        let u2 = tbl.on_gpu_copy(10, addr, len);
+        assert_eq!(u2, vec![MirrorCopyUpdate { pool_off: 0, src_delta: 0, len: 0x800 }]);
+        assert_eq!(tbl.active_slots(), 1);
+        assert_eq!(tbl.pool_used_bytes(), 0x800);
+        assert_eq!(tbl.lookup(10, addr, addr + len), Some(0));
+        // 256-byte-aligned sub-range hits; unaligned sub-range misses.
+        assert_eq!(tbl.lookup(10, addr + 0x200, addr + 0x400), Some(0x200));
+        assert_eq!(tbl.lookup(10, addr + 0x10, addr + 0x200), None);
+
+        // Third exact copy updates the same slot in place without growing the pool.
+        let u3 = tbl.on_gpu_copy(10, addr, len);
+        assert_eq!(u3, vec![MirrorCopyUpdate { pool_off: 0, src_delta: 0, len: 0x800 }]);
+        assert_eq!(tbl.pool_used_bytes(), 0x800);
+
+        // CPU dirty query finds overlapping active slot.
+        let ov = tbl.slots_overlapping(10, addr + 0x700, addr + 0x900);
+        assert_eq!(ov.len(), 1);
+        assert_eq!(ov[0].pool_off, 0);
+
+        // Partial overlapping GPU copy updates overlapping bytes for any in-flight
+        // parallel readers AND retires the slot from future lookups.
+        let up = tbl.on_gpu_copy(10, addr + 0x100, 0x200);
+        assert_eq!(
+            up,
+            vec![MirrorCopyUpdate {
+                pool_off: 0x100,
+                src_delta: 0,
+                len: 0x200,
+            }]
+        );
+        assert_eq!(tbl.active_slots(), 0);
+        assert_eq!(tbl.lookup(10, addr, addr + len), None);
+
+        // Second address promoted cleanly at pool_off = 0x800 (retired offset never reused).
+        let addr2 = 0x1673f_f640usize;
+        assert!(tbl.on_gpu_copy(10, addr2, len).is_empty());
+        let u_b = tbl.on_gpu_copy(10, addr2, len);
+        assert_eq!(u_b, vec![MirrorCopyUpdate { pool_off: 0x800, src_delta: 0, len: 0x800 }]);
+        assert_eq!(tbl.lookup(10, addr2, addr2 + len), Some(0x800));
+
+        // Shader UAV write overlapping addr2 retires the slot and blocks re-promotion.
+        let retired = tbl.note_uav_write(10, addr2 + 0x40, addr2 + 0x80);
+        assert_eq!(retired.len(), 1);
+        assert_eq!(retired[0].pool_off, 0x800);
+        assert_eq!(tbl.lookup(10, addr2, addr2 + len), None);
+        assert!(tbl.on_gpu_copy(10, addr2, len).is_empty());
+        assert!(tbl.on_gpu_copy(10, addr2, len).is_empty());
+    }
+
+    #[test]
+    fn cbv_gpu_tracker_ranks_top_distinct_sites() {
+        let mut t = CbvGpuTracker::default();
+        t.record(0x16740_7640, 0x800, FillSource::TableCbv);
+        t.record(0x16740_7640, 0x800, FillSource::TableCbv);
+        t.record(0x1d82b_0d80, 0xf0, FillSource::TableCbv);
+        assert_eq!(t.distinct_len(), 2);
+        let top = t.format_top(2);
+        assert!(top.starts_with("table-cbv[0x167407640+0x800 mod256=0x40] 2x"), "{top}");
     }
 }

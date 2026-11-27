@@ -305,6 +305,7 @@ pub(crate) fn ready(
         }
         if writes && (first_write || n >= numbered) {
             shadow.gpu_writes(list, start, len);
+            crate::host::note_shader_uav_write(list, shadow, start as usize, len as usize);
         }
     }
     if first_read {

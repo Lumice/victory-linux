@@ -404,6 +404,10 @@ pub(crate) struct State {
     /// Tables made afresh in this list: (table, slot count, contents) → first
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64), u32>,
+    /// Unaligned CBV byte ranges `(from, to)` captured inside each cached
+    /// `fresh_tables` entry (populated when `VICTORY_GPU_COPIES_CBV_CACHE` is on)
+    /// so `invalidate_fresh_tables_for_copy` only evicts overlapping tables.
+    fresh_table_cbvs: Vec<((u64, u32, u64), Vec<(usize, usize)>)>,
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
@@ -434,8 +438,30 @@ impl State {
     /// slots out, and up to 4,900 draws a frame went without their tables.
     /// shortcut: a list the title runs a second time without a reset then
     /// reads slots others may have taken (logged once).
-    pub(crate) fn invalidate_fresh_tables(&mut self) {
-        self.fresh_tables.clear();
+    /// Invalidates cached `fresh_tables` entries after a mid-list `gpu_copy`
+    /// targeting `[dst, dst + len)`: when `VICTORY_GPU_COPIES_CBV_CACHE` is on,
+    /// evicts only tables containing an unaligned CBV overlapping `[dst, dst + len)`;
+    /// otherwise clears all cached tables as in S1b.
+    pub(crate) fn invalidate_fresh_tables_for_copy(&mut self, dst: usize, len: usize) {
+        if !crate::gpu_copy::cbv_cache_mode().uses_list_cache() {
+            self.fresh_tables.clear();
+            self.fresh_table_cbvs.clear();
+            return;
+        }
+        let end = dst.saturating_add(len);
+        let mut i = 0;
+        while i < self.fresh_table_cbvs.len() {
+            let overlaps = self.fresh_table_cbvs[i]
+                .1
+                .iter()
+                .any(|&(a, b)| a < end && dst < b);
+            if overlaps {
+                let (key, _) = self.fresh_table_cbvs.swap_remove(i);
+                self.fresh_tables.remove(&key);
+            } else {
+                i += 1;
+            }
+        }
     }
 
     pub(crate) fn tables_done(&mut self) {
@@ -450,6 +476,7 @@ impl State {
             crate::descriptor::release_dynamic(heap, first, n);
         }
         self.fresh_tables.clear();
+        self.fresh_table_cbvs.clear();
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
         self.tables_gone = true;
@@ -1415,6 +1442,7 @@ impl State {
             s.refresh(list, a, len);
             if writes {
                 s.gpu_writes(list, a, len);
+                crate::host::note_shader_uav_write(list, s, a as usize, len as usize);
             }
         };
         if !crate::pipeline::host::bounded_root_srvs() {
@@ -3494,6 +3522,8 @@ impl State {
             self.fresh_tables.insert(key, first);
             self.dynamic
                 .push((std::ptr::from_ref(heap) as usize, first, n));
+            let track_table_cbvs = crate::gpu_copy::cbv_cache_mode().uses_list_cache();
+            let mut table_cbv_ranges: Vec<(usize, usize)> = Vec::new();
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
             let title_first = heap.index(table).filter(|first| first + n <= host.count());
@@ -3530,12 +3560,20 @@ impl State {
                                 crate::gpu_copy::FillSource::TableCbv,
                             )
                         {
+                            if track_table_cbvs {
+                                let from = address as usize;
+                                table_cbv_ranges.push((from, from.saturating_add(size as usize)));
+                            }
                             host.constant_at(index, gpu, size);
                         } else {
                             let Some((gpu, to)) = list.scratch(u64::from(size)) else {
                                 host.make_null(index);
                                 continue;
                             };
+                            if track_table_cbvs {
+                                let from = address as usize;
+                                table_cbv_ranges.push((from, from.saturating_add(size as usize)));
+                            }
                             list.defer_fill(
                                 to,
                                 address as *const u8,
@@ -3574,6 +3612,9 @@ impl State {
                         }
                     }
                 }
+            }
+            if !table_cbv_ranges.is_empty() {
+                self.fresh_table_cbvs.push((key, table_cbv_ranges));
             }
             made.push((slot, first * 32));
         }
@@ -4564,6 +4605,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             // the title has it: nothing to find afterwards.
             if STORES.get() || !write_skip() {
                 shadow.gpu_writes(list, address, len);
+                crate::host::note_shader_uav_write(list, &shadow, address as usize, len as usize);
             } else {
                 #[cfg(feature = "diagnostics")]
                 {
