@@ -2648,8 +2648,9 @@ enum Step {
     Run(Box<dyn Fn() + Send>),
     /// Work that writes host memory only.
     Host(Box<dyn Fn() + Send>),
-    /// Shaders write a range (address, bytes) of a buffer's host copy.
-    GpuWrite(std::sync::Arc<crate::shadow::Shadow>, usize, usize),
+    /// Shaders or GPU copies write a range (address, bytes) of a buffer's host
+    /// copy, tagged with its origin (`WriteSource`).
+    GpuWrite(std::sync::Arc<crate::shadow::Shadow>, usize, usize, crate::page_writes::WriteSource),
     /// Brings a texture's staging buffer up to date: once per submission,
     /// whichever lists sample it, until a `Copy` or `Run` intervenes.
     Texture(std::sync::Arc<crate::texture::Staging>),
@@ -3189,6 +3190,8 @@ struct Sent {
     back: Vec<Declared>,
     /// Title-memory ranges written when its shader textures are copied back.
     texture_back_ranges: Vec<(usize, usize)>,
+    /// Per-flight 4 KiB GPU write set (`VICTORY_PAGE_WRITES_TRACK=1`).
+    write_set: crate::page_writes::FlightWriteSet,
     /// Unmirrored GPU-copy destinations `(dst_shadow, from, to)` that live on
     /// the GPU until this flight lands.
     gpu_copied: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
@@ -3210,6 +3213,8 @@ struct Flight {
     card: Option<CardPlan>,
     back: Vec<Declared>,
     texture_back_ranges: Vec<(usize, usize)>,
+    /// Per-flight 4 KiB GPU write set (`VICTORY_PAGE_WRITES_TRACK=1`).
+    write_set: crate::page_writes::FlightWriteSet,
     gpu_copied: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
     mirror_sync: Option<Prelude>,
 }
@@ -3235,6 +3240,9 @@ struct Line {
     lists: usize,
     /// The value signalled on the host's fence behind the last flight.
     target: u64,
+    /// Highest `Flight::number` whose copy-back and `copy_back_done` have
+    /// completed (updated under [`LINE`] lock for narrow `relay_wait`).
+    landed_flight: u64,
     /// A settle has taken the line and is not done: a signal still goes
     /// behind it.
     settling: bool,
@@ -3248,6 +3256,9 @@ struct Line {
     /// With [`relay`]: the bottom-of-pipe writes of the flights being
     /// landed (taken out of `line`, not done yet), for [`late_met`].
     in_hand: Vec<(usize, crate::queue::Written, usize)>,
+    /// With [`relay`] and `VICTORY_PAGE_WRITES_TRACK=1`: per-flight 4 KiB
+    /// write sets of flights drained into `relay_land` and not yet done.
+    in_hand_writes: Vec<crate::page_writes::FlightWriteSet>,
 }
 
 // SAFETY: D3D12 objects (free-threaded) and host lists nothing records
@@ -3260,10 +3271,12 @@ static LINE: Mutex<Line> = Mutex::new(Line {
     gpu_copied: Vec::new(),
     lists: 0,
     target: 0,
+    landed_flight: 0,
     settling: false,
     poke: false,
     landed: Vec::new(),
     in_hand: Vec::new(),
+    in_hand_writes: Vec::new(),
 });
 /// Told when a flight joins [`LINE`] or it is poked.
 static LINE_MOVED: std::sync::Condvar = std::sync::Condvar::new();
@@ -4217,6 +4230,102 @@ fn stale_under_flights(runs: &[&HostList]) -> bool {
     spans.iter().any(|(shadow, from, to)| shadow.stale_under_writes(*from, *to - *from))
 }
 
+/// Settle decision for `VICTORY_PAGE_WRITES_TRACK=1`.
+enum StaleWait {
+    /// Wait only until `line.landed_flight >= target_flight` (narrow per-flight wait).
+    Narrow { target_flight: u64, left_flying: usize },
+    /// Fall back to settling the whole line.
+    Full,
+    /// Conflicting flight finished landing concurrently; re-ask write-watch if needed.
+    JustLanded,
+}
+
+/// Tracked variant of [`stale_under_flights`] (`VICTORY_PAGE_WRITES_TRACK=1`):
+/// keeps exact disjoint refresh ranges per shadow (never collapses disjoint
+/// refreshes into a bounding box) and resolves any genuine CPU+GPU overlap to
+/// the exact in-flight submission(s) that wrote the conflicting 4 KiB page(s).
+fn stale_under_flights_tracked(runs: &[&HostList]) -> Option<StaleWait> {
+    use std::sync::Arc;
+    let mut spans: Vec<(Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)> = Vec::new();
+    for list in runs {
+        for step in &list.deferred().copies {
+            if let Step::Refresh(shadow, address, len) = step
+                && shadow.writes_pending()
+            {
+                let from = *address;
+                let to = address.saturating_add(*len);
+                match spans.iter_mut().find(|(s, _)| Arc::ptr_eq(s, shadow)) {
+                    Some((_, ranges)) => crate::page_writes::insert_byte_range(ranges, from, to),
+                    None => spans.push((shadow.clone(), vec![(from, to)])),
+                }
+            }
+        }
+    }
+    if spans.is_empty() {
+        return None;
+    }
+    let mut conflicts = crate::page_writes::PageSet::new();
+    let mut needs_settle = false;
+    if late_exact() {
+        static RUNS: OnceLock<usize> = OnceLock::new();
+        let mut runs_left = *RUNS.get_or_init(|| {
+            std::env::var("VICTORY_MERGE_RUNS")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .map_or(512, |n| n.clamp(1, 1 << 16))
+        });
+        for (shadow, ranges) in &spans {
+            let mut merged_any = false;
+            let outcome = shadow.merge_under_writes_tracked(
+                ranges,
+                &mut runs_left,
+                &mut merged_any,
+                &mut conflicts,
+            );
+            if merged_any {
+                for &(from, to) in ranges {
+                    note_mirror_cpu_dirty(shadow, from, to);
+                }
+            }
+            if matches!(outcome, crate::shadow::TrackedMergeOutcome::NeedsSettle) {
+                needs_settle = true;
+                break;
+            }
+        }
+    } else {
+        for (shadow, ranges) in &spans {
+            if shadow.stale_under_writes_tracked(ranges, &mut conflicts) {
+                needs_settle = true;
+                break;
+            }
+        }
+    }
+    if !needs_settle {
+        return None;
+    }
+    if !relay() || conflicts.is_empty() {
+        return Some(StaleWait::Full);
+    }
+    let line = line();
+    let inflight = line.in_hand_writes.iter().chain(line.line.iter().filter_map(|item| match item {
+        Late::Run(flight) => Some(&flight.write_set),
+        _ => None,
+    }));
+    match crate::page_writes::conflicting_flights_for_pages(inflight, &conflicts) {
+        Some((plan, left_flying)) => Some(StaleWait::Narrow {
+            target_flight: plan.target_flight_number,
+            left_flying,
+        }),
+        None => {
+            if line.line.is_empty() && !line.settling {
+                Some(StaleWait::JustLanded)
+            } else {
+                Some(StaleWait::Full)
+            }
+        }
+    }
+}
+
 /// A fence signal on a queue ([`late`]): goes behind the flights in the
 /// air, if there are any, and is set when they are settled. Whether it
 /// did; if not the caller sets the fence now.
@@ -4421,10 +4530,10 @@ fn late_threads() {
 /// time flights have landed. Counted as a settle for `why`, and its time
 /// as waiting for the card. The caller may hold the submission lock: the
 /// thread that lands flights never takes it.
-fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
+fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) -> bool {
     let mut line = line();
     if done(&line) {
-        return;
+        return false;
     }
     LATE_STATS[1].fetch_add(1, Ordering::Relaxed);
     LATE_STATS[why].fetch_add(1, Ordering::Relaxed);
@@ -4440,6 +4549,7 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     LATE_STATS[12].fetch_add(us, Ordering::Relaxed);
     LATE_WAITED[why.min(10)].fetch_add(us, Ordering::Relaxed);
     submission_us(1, us);
+    true
 }
 
 /// What the thread that lands flights fetches card copies' pieces with
@@ -4503,6 +4613,17 @@ fn relay_worker() {
                         _ => None,
                     })
                     .collect();
+                line.in_hand_writes = if crate::page_writes::enabled() {
+                    items
+                        .iter()
+                        .filter_map(|l| match l {
+                            Late::Run(flight) => Some(flight.write_set.clone()),
+                            _ => None,
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 break Ok(items);
             }
         };
@@ -4577,6 +4698,7 @@ fn late_line(frames: f64) {
     fill_check::line();
     crate::gpu_copy::log_blocked_copy_line();
     crate::gpu_copy::log_frame_line(frames);
+    crate::page_writes::log_frame_line(frames);
     fill_ahead::line(frames);
     let s: Vec<f64> = LATE_STATS.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     tracing::info!(
@@ -4807,7 +4929,7 @@ fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
     let mut back: Vec<Declared> = Vec::new();
     for list in runs {
         for step in &list.deferred().copies {
-            if let Step::GpuWrite(shadow, address, len) = step {
+            if let Step::GpuWrite(shadow, address, len, _) = step {
                 let range = (*address, *address + *len);
                 match back.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
                     Some((_, ranges)) => {
@@ -5594,7 +5716,7 @@ impl Host {
         for list in runs {
             for step in &list.deferred().copies {
                 match step {
-                    Step::GpuWrite(shadow, address, len) if shadow.carded() => {
+                    Step::GpuWrite(shadow, address, len, _) if shadow.carded() => {
                         let range = (*address, *address + *len);
                         match declared.iter_mut().find(|(s, _)| Arc::ptr_eq(s, shadow)) {
                             Some((_, ranges)) => {
@@ -6618,14 +6740,20 @@ impl Host {
                 written,
                 gpu_copied,
                 lists,
+                landed_flight,
                 settling,
                 poke,
                 landed: kept,
                 in_hand,
+                in_hand_writes,
                 ..
             } = &mut *line;
             kept.extend(landed);
             in_hand.clear();
+            in_hand_writes.clear();
+            if last > 0 {
+                *landed_flight = (*landed_flight).max(last);
+            }
             // What is still in the air, from the flights that are.
             written.clear();
             gpu_copied.clear();
@@ -6881,6 +7009,7 @@ impl Host {
                 card: sent.card,
                 back: sent.back,
                 texture_back_ranges: sent.texture_back_ranges,
+                write_set: sent.write_set,
                 gpu_copied: sent.gpu_copied,
                 mirror_sync: sent.mirror_sync,
             }));
@@ -6940,6 +7069,7 @@ impl Host {
                 card: sent.card,
                 back: sent.back,
                 texture_back_ranges: sent.texture_back_ranges,
+                write_set: sent.write_set,
                 gpu_copied: sent.gpu_copied,
                 mirror_sync: sent.mirror_sync,
             }));
@@ -7092,7 +7222,14 @@ impl Host {
                 FINISHED.store(last, Ordering::Release);
                 bury(last);
             }
-            line().landed.extend(landed);
+            {
+                let mut line = line();
+                line.landed.extend(landed);
+                line.in_hand_writes.clear();
+                if last > 0 {
+                    line.landed_flight = line.landed_flight.max(last);
+                }
+            }
         }
         if counted {
             self.log_messages();
@@ -7105,6 +7242,51 @@ impl Host {
             }
         }
         working(was_working);
+    }
+
+    /// Tracked `WHY_STALE` settle loop (`VICTORY_PAGE_WRITES_TRACK=1`):
+    /// settles only when a refreshed CPU write overlaps a 4 KiB page written by
+    /// an in-flight submission, waiting only for the conflicting flight(s) via
+    /// `relay_wait` rather than draining the whole line.
+    fn settle_stale_tracked(
+        &self,
+        submitted: &mut u64,
+        runs: &[&HostList],
+        ask_ranges: Option<&[(usize, usize)]>,
+        settled: &mut std::time::Duration,
+    ) {
+        while flying() {
+            match stale_under_flights_tracked(runs) {
+                None => break,
+                Some(StaleWait::JustLanded) => {
+                    if let Some(ranges) = ask_ranges {
+                        crate::watch::ask_once(ranges);
+                    }
+                    break;
+                }
+                Some(StaleWait::Narrow { target_flight, left_flying }) => {
+                    let settling = std::time::Instant::now();
+                    let waited = relay_wait(WHY_STALE, |line| line.landed_flight >= target_flight);
+                    *settled += settling.elapsed();
+                    if waited {
+                        crate::page_writes::note_settle_kept(true, left_flying);
+                    }
+                    if let Some(ranges) = ask_ranges {
+                        crate::watch::ask_once(ranges);
+                    }
+                }
+                Some(StaleWait::Full) => {
+                    let settling = std::time::Instant::now();
+                    self.settle(submitted, WHY_STALE);
+                    *settled += settling.elapsed();
+                    crate::page_writes::note_settle_kept(false, 0);
+                    if let Some(ranges) = ask_ranges {
+                        crate::watch::ask_once(ranges);
+                    }
+                    break;
+                }
+            }
+        }
     }
 
     /// [`Host::execute`], or with `late` the first half of
@@ -7198,16 +7380,24 @@ impl Host {
             // may write too, and this submission refreshes it. The flights
             // are settled, and the asking made again: the copy-back wrote
             // title memory, which other copies of it must see.
-            if behind && stale_under_flights(runs) {
+            if behind {
+                if crate::page_writes::enabled() {
+                    self.settle_stale_tracked(&mut submitted, runs, Some(&ranges), &mut settled);
+                } else if stale_under_flights(runs) {
+                    let settling = std::time::Instant::now();
+                    self.settle(&mut submitted, WHY_STALE);
+                    settled += settling.elapsed();
+                    crate::watch::ask_once(&ranges);
+                }
+            }
+        } else if behind {
+            if crate::page_writes::enabled() {
+                self.settle_stale_tracked(&mut submitted, runs, None, &mut settled);
+            } else if stale_under_flights(runs) {
                 let settling = std::time::Instant::now();
                 self.settle(&mut submitted, WHY_STALE);
                 settled += settling.elapsed();
-                crate::watch::ask_once(&ranges);
             }
-        } else if behind && stale_under_flights(runs) {
-            let settling = std::time::Instant::now();
-            self.settle(&mut submitted, WHY_STALE);
-            settled += settling.elapsed();
         }
         // What flights in the air may write (after any WHY_READ / WHY_STALE settles).
         let (air, air_gpu_copied) = if late {
@@ -7285,11 +7475,28 @@ impl Host {
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]
             crate::copystat::submission_ends(lock);
+            let write_set = if crate::page_writes::enabled() {
+                let mut ws = crate::page_writes::FlightWriteSet::new(this_submission, *submitted);
+                for list in runs {
+                    for step in &list.deferred().copies {
+                        if let Step::GpuWrite(_, address, len, source) = step {
+                            ws.record_write_sourced(*address, address.saturating_add(*len), *source);
+                        }
+                    }
+                }
+                for &(from, to) in &texture_back_ranges {
+                    ws.record_write_sourced(from, to, crate::page_writes::WriteSource::TextureBack);
+                }
+                ws
+            } else {
+                crate::page_writes::FlightWriteSet::new(this_submission, *submitted)
+            };
             let sent = Sent {
                 number: this_submission,
                 card,
                 back,
                 texture_back_ranges,
+                write_set,
                 gpu_copied: batch.unmirrored_gpu_copied,
                 mirror_sync,
                 writes,
@@ -9245,7 +9452,7 @@ impl HostList {
                     && crate::census::skip_wc_compare()
                     && crate::census::is_wc(from.title_start());
                 let to_raw = to.buffer.as_raw() as usize;
-                to.gpu_writes(self, dst as u64, len as u64);
+                to.gpu_writes_sourced(self, dst as u64, len as u64, crate::page_writes::WriteSource::GpuCopy);
                 let mut deferred = self.deferred();
                 deferred.copies.push(Step::GpuCopy(GpuCopy {
                     dst,
@@ -9326,7 +9533,7 @@ impl HostList {
                 let to_id = to.id();
                 self.emit_mirror_updates(host, to_id, dst, len, &scratch_buf, scratch_off);
                 let to_raw = to.buffer.as_raw() as usize;
-                to.gpu_writes(self, dst as u64, len as u64);
+                to.gpu_writes_sourced(self, dst as u64, len as u64, crate::page_writes::WriteSource::GpuCopy);
                 let mut deferred = self.deferred();
                 deferred.copies.push(Step::GpuCopy(GpuCopy {
                     dst,
@@ -9748,18 +9955,20 @@ impl HostList {
         }
     }
 
-    /// Shaders of the list write `[address, address + len)` of a buffer's
-    /// host copy: copied back into title memory once the list has run.
-    pub(crate) fn defer_gpu_write(
+    /// Shaders or GPU copies of the list write `[address, address + len)` of a
+    /// buffer's host copy: copied back into title memory once the list has run,
+    /// tagged with [`crate::page_writes::WriteSource`] for `VICTORY_PAGE_WRITES_TRACK=1`.
+    pub(crate) fn defer_gpu_write_sourced(
         &self,
         shadow: &std::sync::Arc<crate::shadow::Shadow>,
         address: usize,
         len: usize,
+        source: crate::page_writes::WriteSource,
     ) {
         self.invalidate_cbv_cache_range(address, address.saturating_add(len));
         self.deferred()
             .copies
-            .push(Step::GpuWrite(shadow.clone(), address, len));
+            .push(Step::GpuWrite(shadow.clone(), address, len, source));
     }
 
     /// A read back: once the list has run, `rows` rows of `row` bytes go
@@ -10267,7 +10476,7 @@ impl HostList {
                     }
                     continue;
                 }
-                Step::GpuWrite(shadow, address, len) => {
+                Step::GpuWrite(shadow, address, len, _) => {
                     // The shaders start from the title's data: this copy's
                     // pending refresh first. The other copies' wait for
                     // the next flush of all (flushing all of them at every

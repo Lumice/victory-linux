@@ -70,6 +70,10 @@ pub(crate) struct Shader {
     /// ([`Shader::walks`]).
     #[cfg(windows)]
     walks: OnceLock<bool>,
+    /// Per-binding static buffer UAV write set (`VICTORY_PAGE_WRITES_TRACK=1`),
+    /// computed lazily on first bind when the switch is enabled.
+    #[cfg(windows)]
+    uav_writes: OnceLock<crate::page_writes::BufferWriteBindings>,
 }
 
 impl Shader {
@@ -136,6 +140,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 translated: OnceLock::new(),
                 #[cfg(windows)]
                 walks: OnceLock::new(),
+                #[cfg(windows)]
+                uav_writes: OnceLock::new(),
             })
         })
         .clone()
@@ -374,6 +380,44 @@ impl Shader {
     fn walks(&self) -> bool {
         *self.walks.get_or_init(|| container_walks(&self.container))
     }
+
+    /// Per-binding static buffer UAV store set (`VICTORY_PAGE_WRITES_TRACK=1`),
+    /// computed lazily once per unique shader container without modifying
+    /// `victory-shader` or invalidating the disk shader cache.
+    pub(crate) fn uav_writes(&self) -> &crate::page_writes::BufferWriteBindings {
+        self.uav_writes.get_or_init(|| {
+            if let Some(t) = self.translated.get().and_then(Option::as_ref)
+                && !t.code_writes.contains(crate::segment_hazard::WriteFlags::BUFFER_STORE)
+                && !t.code_writes.contains(crate::segment_hazard::WriteFlags::UNKNOWN)
+            {
+                return crate::page_writes::BufferWriteBindings::default();
+            }
+            container_uav_writes(&self.container)
+        })
+    }
+}
+
+/// Computes per-binding buffer UAV write targets from a console container's
+/// native GFX10 programs.
+#[cfg(windows)]
+fn container_uav_writes(container: &[u8]) -> crate::page_writes::BufferWriteBindings {
+    use victory_shader::{Container, FourCC};
+    let Ok(c) = Container::parse(container) else {
+        return crate::page_writes::BufferWriteBindings::conservative(
+            crate::page_writes::ShaderFallbackReason::NoNativePrograms,
+        );
+    };
+    let Some(part) = c.part(FourCC::DXIL) else {
+        return crate::page_writes::BufferWriteBindings::conservative(
+            crate::page_writes::ShaderFallbackReason::NoNativePrograms,
+        );
+    };
+    let Ok(programs) = victory_shader::native_programs(part.data) else {
+        return crate::page_writes::BufferWriteBindings::conservative(
+            crate::page_writes::ShaderFallbackReason::DecodeFailed,
+        );
+    };
+    crate::page_writes::analyze_programs_buffer_writes(&programs)
 }
 
 /// Whether a console container's code tests rays against the nodes of a

@@ -58,6 +58,8 @@ mod indirect;
 mod inplace;
 pub mod list;
 pub mod object;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod page_writes;
 pub mod pipeline;
 #[cfg(windows)]
 mod plaincopy;

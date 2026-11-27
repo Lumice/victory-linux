@@ -1229,10 +1229,12 @@ impl State {
         } else if crate::cardmeter::on() {
             list.used_pipeline_again(&p.name);
         }
+        let page_writes = crate::page_writes::enabled();
         for stage in &p.stages {
             let t = stage.translated();
+            let uav_bindings = page_writes.then(|| stage.shader.uav_writes());
             STORES.set(t.stores);
-            let made = self.tables(list, &t.used, &t.host.root_indexed_views, compute);
+            let made = self.tables(list, &t.used, &t.host.root_indexed_views, compute, uav_bindings);
             STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!("a draw whose descriptor table found no free slots is dropped");
@@ -1248,7 +1250,17 @@ impl State {
                 && !crate::pipeline::builder_quarantined(self.pipeline as This);
             // Title memory by address: what the shader finds it by.
             let memory = if t.host.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY) {
-                let Some(ready) = self.memory_ready(list, compute, writes) else {
+                let mem_writes = match uav_bindings {
+                    Some(b) => {
+                        let w = writes && (b.memory_written() || !write_skip());
+                        if writes && !w {
+                            crate::page_writes::note_readonly_uav_skipped(1);
+                        }
+                        w
+                    }
+                    None => writes,
+                };
+                let Some(ready) = self.memory_ready(list, compute, mem_writes) else {
                     once!("a shader that reads title memory by address without a view heap to hold its views: the draw is dropped");
                     return false;
                 };
@@ -1383,7 +1395,17 @@ impl State {
                         None
                     }
                 };
-                if !self.root_uav(list, address, param, compute, writes) {
+                let (root_writes, shader_fallback) = match uav_bindings {
+                    Some(b) => {
+                        let w = writes && (b.root_uav_written(slot) || !write_skip());
+                        if writes && !w {
+                            crate::page_writes::note_readonly_uav_skipped(1);
+                        }
+                        (w, b.fallback.is_some())
+                    }
+                    None => (writes, false),
+                };
+                if !self.root_uav(list, address, param, compute, root_writes, shader_fallback) {
                     return false;
                 }
             }
@@ -1424,6 +1446,7 @@ impl State {
         param: u32,
         compute: bool,
         writes: bool,
+        shader_fallback: bool,
     ) -> bool {
         const UNORDERED: i32 = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
         let limit = Self::root_uav_limit();
@@ -1441,7 +1464,22 @@ impl State {
             let len = s.left(a).min(limit);
             s.refresh(list, a, len);
             if writes {
-                s.gpu_writes(list, a, len);
+                if crate::page_writes::enabled() {
+                    s.gpu_writes_sourced(
+                        list,
+                        a,
+                        len,
+                        crate::page_writes::WriteSource::RootUav,
+                    );
+                    crate::page_writes::note_fallback(crate::page_writes::FallbackSource::RootUav);
+                    if shader_fallback {
+                        crate::page_writes::note_fallback(
+                            crate::page_writes::FallbackSource::ShaderFallback,
+                        );
+                    }
+                } else {
+                    s.gpu_writes(list, a, len);
+                }
                 crate::host::note_shader_uav_write(list, s, a as usize, len as usize);
             }
         };
@@ -3359,7 +3397,13 @@ impl State {
         }
     }
 
-    fn table_entry(&self, list: &HostList, u: &UsedResource, compute: bool) {
+    fn table_entry(
+        &self,
+        list: &HostList,
+        u: &UsedResource,
+        compute: bool,
+        uav_bindings: Option<&crate::page_writes::BufferWriteBindings>,
+    ) {
         let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
             return;
         };
@@ -3371,7 +3415,8 @@ impl State {
             return;
         };
         if let Some(view) = host.mirror(index, handle, true) {
-            readable(list, u.kind, &view);
+            let mode = table_uav_mode(uav_bindings, u.kind, u.slot, Some(u.table_offset_dwords));
+            readable_uav(list, u.kind, &view, mode);
             // Up to date by this draw: not the texture pass's to make.
             if crate::descriptor::host::is_texture_view(&view) {
                 host.texture_slot_tabled(index, true);
@@ -3396,6 +3441,7 @@ impl State {
         used: &[UsedResource],
         indexed: &[RootIndexedView],
         compute: bool,
+        uav_bindings: Option<&crate::page_writes::BufferWriteBindings>,
     ) -> Vec<(u8, u32)> {
         let tables = |u: &&UsedResource| u.root == RootType::Table;
         let mut fresh: Vec<u8> = used
@@ -3429,7 +3475,7 @@ impl State {
         fresh.dedup();
         for u in used.iter().filter(tables) {
             if !fresh.contains(&u.slot) {
-                self.table_entry(list, u, compute);
+                self.table_entry(list, u, compute, uav_bindings);
             }
         }
         let mut made = Vec::new();
@@ -3496,7 +3542,13 @@ impl State {
                 for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
                     let handle = table + u64::from(u.table_offset_dwords) * 4;
                     if let Some(view) = crate::descriptor::view(handle) {
-                        readable(list, u.kind, &view);
+                        let mode = table_uav_mode(
+                            uav_bindings,
+                            u.kind,
+                            u.slot,
+                            Some(u.table_offset_dwords),
+                        );
+                        readable_uav(list, u.kind, &view, mode);
                     }
                 }
                 for k in selected {
@@ -3507,7 +3559,8 @@ impl State {
                     if let Some(view) = crate::descriptor::view(handle)
                         && let Some(kind) = view_kind(&view)
                     {
-                        readable(list, kind, &view);
+                        let mode = table_uav_mode(uav_bindings, kind, slot, None);
+                        readable_uav(list, kind, &view, mode);
                     }
                 }
                 made.push((slot, first * 32));
@@ -3589,7 +3642,13 @@ impl State {
                             selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
                         });
                         if let Some(kind) = kind {
-                            readable(list, kind, &view);
+                            let mode = table_uav_mode(
+                                uav_bindings,
+                                kind,
+                                slot,
+                                used.map(|u| u.table_offset_dwords),
+                            );
+                            readable_uav(list, kind, &view, mode);
                         }
                         // The title's slot is a table's: out of the queue
                         // of textures picked by index if the draw read it
@@ -4592,7 +4651,39 @@ fn depth_state(texture: &ID3D12Resource, desc: Option<&D3D12_DEPTH_STENCIL_VIEW_
     }
 }
 
+#[derive(Clone, Copy)]
+enum UavWriteMode {
+    Legacy,
+    Tracked { written: bool, shader_fallback: bool },
+}
+
+fn table_uav_mode(
+    bindings: Option<&crate::page_writes::BufferWriteBindings>,
+    kind: ResourceType,
+    slot: u8,
+    table_offset_dwords: Option<u32>,
+) -> UavWriteMode {
+    if kind != ResourceType::Uav {
+        return UavWriteMode::Legacy;
+    }
+    let Some(b) = bindings else {
+        return UavWriteMode::Legacy;
+    };
+    let written = match table_offset_dwords {
+        Some(off) => b.table_uav_written(slot, off),
+        None => b.root_indexed_table_written(slot),
+    };
+    UavWriteMode::Tracked {
+        written,
+        shader_fallback: b.fallback.is_some(),
+    }
+}
+
 fn readable(list: &HostList, kind: ResourceType, view: &View) {
+    readable_uav(list, kind, view, UavWriteMode::Legacy);
+}
+
+fn readable_uav(list: &HostList, kind: ResourceType, view: &View, uav_mode: UavWriteMode) {
     const UNORDERED_ACCESS: u32 = 0x8;
     let placed = crate::descriptor::host::placed_texture(view);
     let view = placed.as_ref().unwrap_or(view);
@@ -4601,16 +4692,63 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
     if let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(view) {
         shadow.refresh(list, address, len);
         if kind == ResourceType::Uav {
-            // A shader that cannot store to buffers leaves the range as
-            // the title has it: nothing to find afterwards.
-            if STORES.get() || !write_skip() {
-                shadow.gpu_writes(list, address, len);
-                crate::host::note_shader_uav_write(list, &shadow, address as usize, len as usize);
-            } else {
-                #[cfg(feature = "diagnostics")]
-                {
-                    crate::copystat::add(crate::copystat::C::GpuWritesLeftOut, 1);
-                    crate::copystat::add(crate::copystat::C::GpuWritesLeftOutBytes, len);
+            match uav_mode {
+                UavWriteMode::Legacy => {
+                    // A shader that cannot store to buffers leaves the range as
+                    // the title has it: nothing to find afterwards.
+                    if STORES.get() || !write_skip() {
+                        shadow.gpu_writes(list, address, len);
+                        crate::host::note_shader_uav_write(
+                            list,
+                            &shadow,
+                            address as usize,
+                            len as usize,
+                        );
+                    } else {
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            crate::copystat::add(crate::copystat::C::GpuWritesLeftOut, 1);
+                            crate::copystat::add(crate::copystat::C::GpuWritesLeftOutBytes, len);
+                        }
+                    }
+                }
+                UavWriteMode::Tracked {
+                    written,
+                    shader_fallback,
+                } => {
+                    if written || !write_skip() {
+                        shadow.gpu_writes_sourced(
+                            list,
+                            address,
+                            len,
+                            crate::page_writes::WriteSource::TableUav,
+                        );
+                        crate::host::note_shader_uav_write(
+                            list,
+                            &shadow,
+                            address as usize,
+                            len as usize,
+                        );
+                        if shader_fallback {
+                            crate::page_writes::note_fallback(
+                                crate::page_writes::FallbackSource::ShaderFallback,
+                            );
+                        } else if (len as usize)
+                            >= crate::page_writes::WHOLE_TABLE_FALLBACK_MIN_BYTES
+                            && len >= shadow.span().1
+                        {
+                            crate::page_writes::note_fallback(
+                                crate::page_writes::FallbackSource::WholeTableUav,
+                            );
+                        }
+                    } else {
+                        crate::page_writes::note_readonly_uav_skipped(1);
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            crate::copystat::add(crate::copystat::C::GpuWritesLeftOut, 1);
+                            crate::copystat::add(crate::copystat::C::GpuWritesLeftOutBytes, len);
+                        }
+                    }
                 }
             }
         }
