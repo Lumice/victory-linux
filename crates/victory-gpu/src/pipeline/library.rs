@@ -50,7 +50,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{HSTRING, Interface, PCWSTR};
@@ -420,14 +420,43 @@ unsafe impl Send for Library {}
 // SAFETY: as above; the other fields are an atomic and a lock.
 unsafe impl Sync for Library {}
 
+/// Guard returned by [`same_name`]: releases the active-load slot for `name`
+/// and wakes any thread waiting to load the exact same pipeline.
+struct SameNameGuard {
+    name: Arc<str>,
+}
+
+static LOADING_NAMES: (Mutex<Option<HashSet<Arc<str>>>>, Condvar) =
+    (Mutex::new(None), Condvar::new());
+
+impl Drop for SameNameGuard {
+    fn drop(&mut self) {
+        let (lock, cv) = &LOADING_NAMES;
+        let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(set) = active.as_mut() {
+            set.remove(&self.name);
+        }
+        cv.notify_all();
+    }
+}
+
 /// Held by a load of the pipeline named `name`: loads of the same name
 /// wait for each other (the host's one exception to the library's thread
-/// safety: such a load may change that pipeline's entry). Names share 64
-/// locks, so two different names seldom wait.
-fn same_name(name: &str) -> MutexGuard<'static, ()> {
-    static LOADING: [Mutex<()>; 64] = [const { Mutex::new(()) }; 64];
-    let at = name.bytes().fold(0usize, |h, b| h.wrapping_mul(31).wrapping_add(usize::from(b)));
-    LOADING[at % LOADING.len()].lock().unwrap_or_else(|e| e.into_inner())
+/// safety: such a load may change that pipeline's entry). Keyed by exact
+/// name rather than a fixed 64-mutex table: under 10 warm-up workers, slow
+/// `LoadComputePipeline` calls (2-23 s on NVIDIA GLCache misses) otherwise
+/// stalled unrelated fast shaders colliding on `hash % 64`.
+fn same_name(name: &str) -> SameNameGuard {
+    let (lock, cv) = &LOADING_NAMES;
+    let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while active.as_ref().is_some_and(|s| s.contains(name)) {
+        active = cv.wait(active).unwrap_or_else(|e| e.into_inner());
+    }
+    let key: Arc<str> = Arc::from(name);
+    active
+        .get_or_insert_with(HashSet::new)
+        .insert(Arc::clone(&key));
+    SameNameGuard { name: key }
 }
 
 /// With `VICTORY_LIBRARY_LOCK=1`: held by every library call, as before.
@@ -930,5 +959,75 @@ mod tests {
             pattern(page * 4096, &mut expected);
             assert!(bytes == &expected[..], "page {page} of the replaced library no longer reads as the old file");
         }
+    }
+
+    #[test]
+    fn same_name_allows_distinct_mod64_colliders_and_serializes_duplicates() {
+        let old_bucket = |s: &str| {
+            s.bytes()
+                .fold(0usize, |h, b| h.wrapping_mul(31).wrapping_add(usize::from(b)))
+                % 64
+        };
+        let a = "00000000000000000000000000000000";
+        let b = "00000000000000000000000000000022";
+        assert_eq!(old_bucket(a), old_bucket(b));
+
+        // 1. Distinct names that collided under the old 64-mutex table run concurrently.
+        let both = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let t1 = std::thread::spawn({
+            let both = Arc::clone(&both);
+            move || {
+                let _guard = same_name(a);
+                let (lock, cv) = &*both;
+                let mut count = lock.lock().unwrap();
+                *count += 1;
+                cv.notify_all();
+                let deadline = std::time::Instant::now();
+                while *count < 2 && deadline.elapsed() < std::time::Duration::from_secs(5) {
+                    count = cv
+                        .wait_timeout(count, std::time::Duration::from_millis(50))
+                        .unwrap()
+                        .0;
+                }
+                *count
+            }
+        });
+        let t2 = std::thread::spawn({
+            let both = Arc::clone(&both);
+            move || {
+                let _guard = same_name(b);
+                let (lock, cv) = &*both;
+                let mut count = lock.lock().unwrap();
+                *count += 1;
+                cv.notify_all();
+                let deadline = std::time::Instant::now();
+                while *count < 2 && deadline.elapsed() < std::time::Duration::from_secs(5) {
+                    count = cv
+                        .wait_timeout(count, std::time::Duration::from_millis(50))
+                        .unwrap()
+                        .0;
+                }
+                *count
+            }
+        });
+        assert_eq!(t1.join().unwrap(), 2);
+        assert_eq!(t2.join().unwrap(), 2);
+
+        // 2. Two loads of the exact same name still serialize strictly.
+        let dup = "same-name-serialize-test-0000001";
+        let entered = Arc::new(AtomicBool::new(false));
+        let guard = same_name(dup);
+        let waiter = std::thread::spawn({
+            let entered = Arc::clone(&entered);
+            move || {
+                let _g = same_name(dup);
+                entered.store(true, Ordering::Release);
+            }
+        });
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        assert!(!entered.load(Ordering::Acquire));
+        drop(guard);
+        waiter.join().unwrap();
+        assert!(entered.load(Ordering::Acquire));
     }
 }
