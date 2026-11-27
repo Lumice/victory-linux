@@ -338,6 +338,108 @@ impl Module {
         self.constant(ty, Const::Aggregate(ids))
     }
 
+    /// A sound lower bound on the number of trailing zero bits of integer `v`
+    /// (used to prove 16-byte alignment for vectorized dynamic CBV loads).
+    pub fn low_zero_bits(&self, v: V) -> u32 {
+        self.low_zero_bits_depth(v, 6)
+    }
+
+    fn low_zero_bits_depth(&self, v: V, depth: u8) -> u32 {
+        if let Some(x) = self.int_value(v) {
+            return (x as u32).trailing_zeros();
+        }
+        if depth == 0 {
+            return 0;
+        }
+        let V::Inst(i) = v else { return 0 };
+        match self.insts[i as usize].op {
+            Op::Bin(Bin::Shl, a, b) => match self.int_value(b) {
+                Some(sh) if (0..32).contains(&sh) => {
+                    (self.low_zero_bits_depth(a, depth - 1) + sh as u32).min(32)
+                }
+                _ => 0,
+            },
+            Op::Bin(Bin::And, a, b) => {
+                self.low_zero_bits_depth(a, depth - 1)
+                    .max(self.low_zero_bits_depth(b, depth - 1))
+            }
+            Op::Bin(Bin::Or | Bin::Xor | Bin::Add | Bin::Sub, a, b) => {
+                self.low_zero_bits_depth(a, depth - 1)
+                    .min(self.low_zero_bits_depth(b, depth - 1))
+            }
+            Op::Bin(Bin::Mul, a, b) => {
+                (self.low_zero_bits_depth(a, depth - 1) + self.low_zero_bits_depth(b, depth - 1))
+                    .min(32)
+            }
+            Op::Select(_, t, f) => self
+                .low_zero_bits_depth(t, depth - 1)
+                .min(self.low_zero_bits_depth(f, depth - 1)),
+            _ => 0,
+        }
+    }
+
+    /// Decomposes `v` as `(Option<base>, const_offset)` by peeling one constant `Add`.
+    pub fn split_const_add(&self, v: V) -> (Option<V>, u32) {
+        if let Some(k) = self.int_value(v) {
+            return (None, k as u32);
+        }
+        if let V::Inst(i) = v
+            && let Op::Bin(Bin::Add, a, b) = self.insts[i as usize].op
+        {
+            if let Some(k) = self.int_value(b) {
+                let (base, c) = self.split_const_add(a);
+                return (base, c.wrapping_add(k as u32));
+            }
+            if let Some(k) = self.int_value(a) {
+                let (base, c) = self.split_const_add(b);
+                return (base, c.wrapping_add(k as u32));
+            }
+        }
+        (Some(v), 0)
+    }
+
+    /// Returns true if `v` is provably an integer multiple of `m` (`m > 0`).
+    pub fn is_multiple_of(&self, v: V, m: u32) -> bool {
+        m != 0 && self.is_multiple_of_depth(v, m, 6)
+    }
+
+    fn is_multiple_of_depth(&self, v: V, m: u32, depth: u8) -> bool {
+        if let Some(k) = self.int_value(v) {
+            return (k as u32).is_multiple_of(m);
+        }
+        if depth == 0 {
+            return false;
+        }
+        let V::Inst(i) = v else { return false };
+        match self.insts[i as usize].op {
+            Op::Bin(Bin::Mul, a, b) => {
+                self.is_multiple_of_depth(a, m, depth - 1)
+                    || self.is_multiple_of_depth(b, m, depth - 1)
+            }
+            Op::Bin(Bin::Add | Bin::Sub, a, b) => {
+                self.is_multiple_of_depth(a, m, depth - 1)
+                    && self.is_multiple_of_depth(b, m, depth - 1)
+            }
+            Op::Bin(Bin::Shl, a, b) => {
+                if self.is_multiple_of_depth(a, m, depth - 1) {
+                    return true;
+                }
+                if let Some(sh) = self.int_value(b)
+                    && (0..32).contains(&sh)
+                {
+                    let factor = 1u32 << sh as u32;
+                    return factor.is_multiple_of(m);
+                }
+                false
+            }
+            Op::Select(_, t, f) => {
+                self.is_multiple_of_depth(t, m, depth - 1)
+                    && self.is_multiple_of_depth(f, m, depth - 1)
+            }
+            _ => false,
+        }
+    }
+
     /// The value of an integer constant; `None` for anything else.
     pub fn int_value(&self, v: V) -> Option<i64> {
         match v {

@@ -372,6 +372,45 @@ pub(crate) fn with_native_16bit<R>(host: bool, switch: bool, f: impl FnOnce() ->
     r
 }
 
+/// Vectorize multi-dword uniform `s_buffer_load_dwordx2..x16` (and multi-dword
+/// root-SRV `global_load_dwordx2..x4`) into up to 4-dword `rawBufferLoad` /
+/// aligned `cbufferLoadLegacy` calls, and narrow unread trailing components in
+/// `opt::DEAD` (`VICTORY_SHADER_WIDE_SBUF`, default `0` = off):
+/// - `0` / unset: legacy per-dword loads (unchanged).
+/// - `1`: branchless exact vectorization on unbounded root SRVs (`Source::Built`),
+///   structured heap SRVs whose chunks provably cannot straddle the view's
+///   `stride`-aligned end, 16-byte-aligned dynamic CBVs, plus `narrow_raw_loads`.
+/// - `2`: `1` plus a single uniform `getDimensions` bounds-check diamond on
+///   unproven / raw (`stride == 0`) / dynamically-picked heap SRVs.
+///
+/// Part of the translation: `build.rs` hashes `VICTORY_SHADER_WIDE_SBUF` into
+/// [`translation_fingerprint`].
+pub fn shader_wide_sbuf() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = TEST_WIDE_SBUF.get() {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_SHADER_WIDE_SBUF").ok().as_deref().map(str::trim) {
+        Some("1") => 1,
+        Some("2") => 2,
+        _ => 0,
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_WIDE_SBUF: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_shader_wide_sbuf<R>(mode: u8, f: impl FnOnce() -> R) -> R {
+    let prev = TEST_WIDE_SBUF.replace(Some(mode));
+    let r = f();
+    TEST_WIDE_SBUF.set(prev);
+    r
+}
+
 /// Everything a translation depends on besides the container: the
 /// translator's own source (hashed at build time), the value of every
 /// `VICTORY_*` switch it reads, the host facts the device hands it (widest
