@@ -90,6 +90,14 @@ impl Shader {
             .static_writes
             .get_or_init(|| crate::pipeline_wait::classify_shader_container_writes(&self.container))
     }
+
+    /// Whether this container carries a valid console `DXIL` part (used to skip
+    /// non-DXIL blobs during cold speculative compute precompile).
+    #[cfg(windows)]
+    pub(crate) fn has_dxil_part(&self) -> bool {
+        use victory_shader::{Container, FourCC};
+        Container::parse(&self.container).is_ok_and(|c| c.part(FourCC::DXIL).is_some())
+    }
 }
 
 impl std::fmt::Debug for Shader {
@@ -435,9 +443,14 @@ pub(crate) static WALKS_HELD: std::sync::atomic::AtomicU64 = std::sync::atomic::
 /// whole. What the passes would have written stays as the title left it
 /// (their targets are not cleared by us): the picture has to be looked at.
 #[cfg(windows)]
-pub(crate) fn walk_held(this: This) -> bool {
+pub(crate) fn walk_hold_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    if this.is_null() || !*ON.get_or_init(|| std::env::var_os("VICTORY_BVH_HOLD").is_some_and(|v| v == "1")) {
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_HOLD").is_some_and(|v| v == "1"))
+}
+
+#[cfg(windows)]
+pub(crate) fn walk_held(this: This) -> bool {
+    if this.is_null() || !walk_hold_enabled() {
         return false;
     }
     let p = pipeline(this);
@@ -476,12 +489,19 @@ pub(crate) fn builder_off(why: &'static str) {
     }
 }
 
+/// Whether `VICTORY_BVH_BUILDER=1` enables the console ray-tracing structure
+/// builder.
+#[cfg(windows)]
+pub(crate) fn builder_allowed() -> bool {
+    static ALLOWED: OnceLock<bool> = OnceLock::new();
+    *ALLOWED.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1"))
+}
+
 /// At a dispatch of a builder pipeline: whether the builder runs (see
 /// [`Builder`]).
 #[cfg(windows)]
 pub(crate) fn builder_runs() -> bool {
-    static ALLOWED: OnceLock<bool> = OnceLock::new();
-    if !*ALLOWED.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1")) {
+    if !builder_allowed() {
         return false;
     }
     let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
@@ -599,6 +619,84 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     make::ready(&pipeline(this).host)
 }
 
+/// Fast path for graphics draws: returns the host pipeline immediately when it
+/// is already built and recorded as used, avoiding render-target descriptor
+/// reads on the warm draw hot path.
+#[cfg(windows)]
+pub(crate) fn host_pipeline_ready_fast<'a>(this: This) -> Option<&'a host::HostPipeline> {
+    if this.is_null() {
+        return None;
+    }
+    let host = &pipeline(this).host;
+    let hp = host.peek()?;
+    host.is_used().then_some(hp)
+}
+
+/// The host pipeline of a title graphics/mesh pipeline, classifying its
+/// cold-start wait rule from static shader writes plus the bound render targets
+/// and depth attachment.
+#[cfg(windows)]
+pub(crate) fn host_pipeline_for_draw<'a>(
+    this: This,
+    targets: &[crate::pipeline_wait::TargetDesc],
+    has_depth: bool,
+) -> Option<&'a host::HostPipeline> {
+    if this.is_null() {
+        return None;
+    }
+    let host = &pipeline(this).host;
+    let rule = crate::pipeline_wait::classify_draw_wait_rule(
+        host.class(),
+        crate::pipeline_wait::DrawTargetContext {
+            targets,
+            has_depth,
+            pipeline_first_draw: !host.was_drawn(),
+        },
+    );
+    make::ready_with_rule(host, rule)
+}
+
+/// Marks a pipeline as having completed at least one draw (used by
+/// [`crate::pipeline_wait::WaitRule::TargetFirstWrite`]).
+#[cfg(windows)]
+pub(crate) fn mark_drawn(this: This) {
+    if this.is_null() {
+        return;
+    }
+    pipeline(this).host.mark_drawn();
+}
+
+/// Non-blocking `SetPipelineState` prefetch: if `VICTORY_PIPELINE_WAIT_COMPUTE`
+/// is active and `this` is a still-unbuilt statically critical pipeline
+/// (`Compute`, `GraphicsWrite`, or `BakeFallback`), promote it to `URGENT` at
+/// bind time so workers start compiling before the first dispatch/draw waits.
+#[cfg(windows)]
+pub(crate) fn prefetch_on_bind(this: This) {
+    if this.is_null() || crate::pipeline_wait::compute_wait_budget().is_none() {
+        return;
+    }
+    let p = pipeline(this);
+    if p.host.is_made() || p.host.queue_state_is_at_least_urgent() {
+        return;
+    }
+    if p.builder && !builder_allowed() {
+        return;
+    }
+    if walk_hold_enabled() && p.shaders.iter().any(|s| s.stage == "compute" && s.walks()) {
+        return;
+    }
+    if p.host.class().is_critical() {
+        make::start_urgent_nowait(&p.host);
+    }
+}
+
+/// Notifies the cold speculative compute precompiler that a frame presented
+/// with `draws_this_frame` host draws.
+#[cfg(windows)]
+pub(crate) fn note_frame_presented(draws_this_frame: u64) {
+    make::note_frame_presented(draws_this_frame);
+}
+
 /// Returns the already-built host pipeline without queueing, bumping priority,
 /// or waiting. Used by non-execution state probes (`may_store`,
 /// `draw_ends_window`, diagnostics, post-draw capture).
@@ -616,14 +714,18 @@ pub(crate) fn making() -> u64 {
     make::waiting()
 }
 
-/// Per-frame cold-start pipeline wait/drop summary line, if any wait or
-/// `being_made` drop occurred since the previous call.
+/// Per-frame cold-start pipeline wait/drop summary line, if any cold-start
+/// wait, drop, bump, or speculative compile activity occurred since the last call.
 #[cfg(windows)]
 pub(crate) fn wait_stats_line(frames: f64) -> Option<String> {
     let interval = crate::pipeline_wait::take_interval();
     let totals = crate::pipeline_wait::totals();
-    let policy_ms = crate::pipeline_wait::compute_wait_budget().map(|d| d.as_millis() as u64);
-    crate::pipeline_wait::format_interval_line(&interval, &totals, frames, policy_ms)
+    crate::pipeline_wait::format_interval_line(
+        &interval,
+        &totals,
+        frames,
+        crate::pipeline_wait::policy_summary(),
+    )
 }
 
 /// Draws and dispatches dropped since the last [`take_drops`], by reason
@@ -650,10 +752,10 @@ pub(crate) fn check_skip(this: This, frame: u64) -> Option<String> {
 /// for want of a host pipeline.
 #[cfg(windows)]
 pub(crate) fn note_drop(this: This) {
-    let (why, class, being_made) = if this.is_null() {
+    let (why, rule, being_made) = if this.is_null() {
         (
             Some("no pipeline set".to_owned()),
-            crate::pipeline_wait::PipelineClass::GraphicsPlain,
+            crate::pipeline_wait::WaitRule::GraphicsPlain,
             false,
         )
     } else {
@@ -663,7 +765,41 @@ pub(crate) fn note_drop(this: This) {
         (why, host.class(), being_made)
     };
     if let Some(why) = why {
-        crate::pipeline_wait::record_drop(class, being_made);
+        crate::pipeline_wait::record_drop(rule, being_made);
+        note_why(why);
+    }
+}
+
+/// Counts a graphics/mesh draw dropped for want of a host pipeline, attributing
+/// the drop to its draw-time effective [`crate::pipeline_wait::WaitRule`].
+#[cfg(windows)]
+pub(crate) fn note_drop_for_draw(
+    this: This,
+    targets: &[crate::pipeline_wait::TargetDesc],
+    has_depth: bool,
+) {
+    let (why, rule, being_made) = if this.is_null() {
+        (
+            Some("no pipeline set".to_owned()),
+            crate::pipeline_wait::WaitRule::GraphicsPlain,
+            false,
+        )
+    } else {
+        let host = &pipeline(this).host;
+        let why = make::missing(host);
+        let being_made = why.as_deref() == Some("being made");
+        let rule = crate::pipeline_wait::classify_draw_wait_rule(
+            host.class(),
+            crate::pipeline_wait::DrawTargetContext {
+                targets,
+                has_depth,
+                pipeline_first_draw: !host.was_drawn(),
+            },
+        );
+        (why, rule, being_made)
+    };
+    if let Some(why) = why {
+        crate::pipeline_wait::record_drop(rule, being_made);
         note_why(why);
     }
 }
@@ -709,9 +845,12 @@ fn hand_out(
     #[cfg(windows)]
     let host = make::pending(shaders.clone(), graphics);
     #[cfg(windows)]
-    make::early(&host);
-    #[cfg(windows)]
     let builder = of_builder(&shaders);
+    #[cfg(windows)]
+    let walk_held_early =
+        walk_hold_enabled() && shaders.iter().any(|s| s.stage == "compute" && s.walks());
+    #[cfg(windows)]
+    make::early(&host, builder, walk_held_early);
     #[cfg(windows)]
     if builder {
         // Another stage: the group is looked at again at its next dispatch.

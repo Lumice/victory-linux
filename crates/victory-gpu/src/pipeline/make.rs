@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
+use crate::pipeline_wait::{WaitRule, normal_worker_count, warm_worker_count};
 
 /// Parses `VICTORY_WARM_BLOCK_SECS=<N>` (seconds). Unset, empty, `"0"`, or
 /// invalid values disable blocking boot warm-up.
@@ -96,20 +97,6 @@ fn parse_warm_after_secs(value: Option<&str>) -> Duration {
 
 fn logical_processors() -> usize {
     std::thread::available_parallelism().map_or(2, |n| n.get())
-}
-
-/// Normal in-game worker count: half the logical processors, 2 to 8 (6 on a
-/// 12-thread CPU).
-fn normal_worker_count(processors: usize) -> usize {
-    (processors / 2).clamp(2, 8)
-}
-
-/// Boosted worker count while boot warm-up blocks before the title starts:
-/// uses most of the CPU (leaving 2 threads for OS/vkd3d/driver work, capped at
-/// 12; 10 on a 12-thread CPU), then retires back to [`normal_worker_count`].
-fn warm_worker_count(processors: usize) -> usize {
-    let normal = normal_worker_count(processors);
-    processors.saturating_sub(2).clamp(normal, 12)
 }
 
 /// Inserts valid 16-hex shader container hashes (`Shader::hash`) from `value`
@@ -273,9 +260,15 @@ pub(crate) struct Pending {
     /// whether a draw or dispatch has requested it yet.
     key: String,
     used: AtomicBool,
-    /// Cached static cold-start wait class (`Compute`, `GraphicsWrite`,
-    /// `GraphicsBake`, or `GraphicsPlain`), computed lazily before translation.
-    class: OnceLock<crate::pipeline_wait::PipelineClass>,
+    /// Whether at least one draw has succeeded with this pipeline (used by
+    /// [`WaitRule::TargetFirstWrite`]).
+    drawn: AtomicBool,
+    /// Whether this pipeline was queued speculatively at create time under
+    /// `VICTORY_PIPELINE_EARLY_COMPUTE` (for `early_cs` completion accounting).
+    speculative_queued: AtomicBool,
+    /// Cached static cold-start wait rule (`Compute`, `GraphicsWrite`,
+    /// `BakeFallback`, or `GraphicsPlain`), computed lazily before translation.
+    class: OnceLock<WaitRule>,
     #[cfg(test)]
     test_attempts: AtomicU8,
     #[cfg(test)]
@@ -359,21 +352,42 @@ fn register_boot_warmed(batch: &[Arc<Pending>]) {
     }
 }
 
-/// Returns an existing boot-warmed [`Pending`] matching `(shaders, graphics)`
-/// if one was created before title start, otherwise allocates a new one.
+/// Compute pipelines created during this run, deduplicated by [`Pending::key`]
+/// so cold speculative precompile and duplicate compute pipeline creations
+/// share one [`Pending`] without compiling the same compute shader twice.
+static COMPUTE_BY_KEY: Mutex<Option<HashMap<String, Vec<Arc<Pending>>>>> = Mutex::new(None);
+
+/// Returns an existing boot-warmed (or deduplicated compute) [`Pending`]
+/// matching `(shaders, graphics)` if one exists, otherwise allocates a new one.
 pub(crate) fn pending(
     shaders: Vec<Arc<Shader>>,
     graphics: Option<Box<GraphicsState>>,
 ) -> Arc<Pending> {
     if !shaders.is_empty() {
         let key = pending_key(&shaders, graphics.as_deref());
-        let map = BOOT_WARMED.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = map.as_ref().and_then(|m| m.get(&key)).and_then(|list| {
-            list.iter()
-                .find(|p| same_pipeline(p, &shaders, graphics.as_deref()))
+        {
+            let map = BOOT_WARMED.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = map.as_ref().and_then(|m| m.get(&key)).and_then(|list| {
+                list.iter()
+                    .find(|p| same_pipeline(p, &shaders, graphics.as_deref()))
+                    .cloned()
+            }) {
+                return existing;
+            }
+        }
+        if graphics.is_none() && shaders.len() == 1 && shaders[0].stage == "compute" {
+            let mut map = COMPUTE_BY_KEY.lock().unwrap_or_else(|e| e.into_inner());
+            let entries = map.get_or_insert_with(HashMap::new).entry(key).or_default();
+            if let Some(existing) = entries
+                .iter()
+                .find(|p| same_pipeline(p, &shaders, None))
                 .cloned()
-        }) {
-            return existing;
+            {
+                return existing;
+            }
+            let fresh = Arc::new(Pending::new(shaders, None));
+            entries.push(fresh.clone());
+            return fresh;
         }
     }
     Arc::new(Pending::new(shaders, graphics))
@@ -395,6 +409,8 @@ impl Pending {
             waited_us: AtomicU64::new(0),
             key,
             used: AtomicBool::new(false),
+            drawn: AtomicBool::new(false),
+            speculative_queued: AtomicBool::new(false),
             class: OnceLock::new(),
             #[cfg(test)]
             test_attempts: AtomicU8::new(0),
@@ -414,12 +430,34 @@ impl Pending {
         self.made.get()?.as_ref()
     }
 
-    /// Returns this pipeline's static cold-start wait class without waiting
+    pub(crate) fn is_made(&self) -> bool {
+        self.made.get().is_some()
+    }
+
+    pub(crate) fn is_used(&self) -> bool {
+        self.used.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn was_drawn(&self) -> bool {
+        self.drawn.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn mark_drawn(&self) {
+        if !self.drawn.load(Ordering::Relaxed) {
+            self.drawn.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn queue_state_is_at_least_urgent(&self) -> bool {
+        self.queue_state.load(Ordering::Relaxed) >= URGENT
+    }
+
+    /// Returns this pipeline's static cold-start wait rule without waiting
     /// for DXIL translation or host PSO compilation.
-    pub(crate) fn class(&self) -> crate::pipeline_wait::PipelineClass {
+    pub(crate) fn class(&self) -> WaitRule {
         *self.class.get_or_init(|| {
             if self.shaders.iter().any(|s| s.stage == "compute") {
-                return crate::pipeline_wait::PipelineClass::Compute;
+                return WaitRule::Compute;
             }
             let stages: Vec<(&str, &str, crate::segment_hazard::WriteFlags)> = self
                 .shaders
@@ -552,9 +590,12 @@ static LIVE_WORKERS: AtomicUsize = AtomicUsize::new(0);
 static TOTAL_WORKERS: AtomicUsize = AtomicUsize::new(0);
 static NEXT_WORKER_ID: AtomicUsize = AtomicUsize::new(0);
 static LOGGED_POOL_EXHAUSTED: AtomicBool = AtomicBool::new(false);
+static BOOT_WARM_ACTIVE: AtomicBool = AtomicBool::new(false);
+static URGENT_WAITERS: AtomicUsize = AtomicUsize::new(0);
 
 enum AbandonOutcome {
     Requeued,
+    DroppedSpeculative { hit_zero_waiting: bool },
     ResolvedNone { hit_zero_waiting: bool },
 }
 
@@ -563,6 +604,7 @@ fn abandon_under_queue(
     p: &Arc<Pending>,
     claimed: u64,
     expect_seq: Option<u64>,
+    mut is_speculative: bool,
 ) -> Option<AbandonOutcome> {
     let _pub_guard = p.publish_lock.lock().unwrap_or_else(|e| e.into_inner());
     if p.made.get().is_some()
@@ -577,18 +619,31 @@ fn abandon_under_queue(
         }
     } else {
         let current_seq = p.claim_seq.load(Ordering::Relaxed);
-        if let Some(pos) = queue
-            .in_flight
-            .iter()
-            .position(|(_, seq, _, _)| *seq == current_seq)
-        {
-            let (_, _, _, was_early) = queue.in_flight.swap_remove(pos);
+        if let Some(pos) = queue.in_flight.iter().position(|e| e.seq == current_seq) {
+            let entry = queue.in_flight.swap_remove(pos);
+            is_speculative |= entry.is_speculative;
             let prev_live = LIVE_WORKERS.fetch_sub(1, Ordering::AcqRel);
             debug_assert!(prev_live > 0);
-            if was_early && queue.early_cap.is_some() && !queue.early.is_empty() {
+            if entry.is_early
+                && queue.early_cap.is_some()
+                && (!queue.early.is_empty() || !queue.speculative.is_empty())
+            {
                 AVAILABLE.notify_one();
             }
         }
+    }
+    if is_speculative && !p.used.load(Ordering::Relaxed) {
+        // Unused cold speculative compute hung past the timeout: return to
+        // NOT_QUEUED with abandoned_count=1 so it never auto-requeues unless
+        // the title actually requests it later.
+        p.abandoned_count.fetch_add(1, Ordering::AcqRel);
+        p.claimed_us.store(0, Ordering::Relaxed);
+        p.claim_seq.store(0, Ordering::Relaxed);
+        p.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+        p.speculative_queued.store(false, Ordering::Relaxed);
+        let hit_zero_waiting = p.in_waiting.swap(false, Ordering::Relaxed)
+            && WAITING.fetch_sub(1, Ordering::Relaxed) == 1;
+        return Some(AbandonOutcome::DroppedSpeculative { hit_zero_waiting });
     }
     if p.abandoned_count.fetch_add(1, Ordering::AcqRel) == 0 {
         p.claimed_us.store(0, Ordering::Relaxed);
@@ -657,6 +712,65 @@ fn try_retire_surplus_worker() -> bool {
     false
 }
 
+/// Adjusts `TARGET_WORKERS` between `normal_worker_count` and
+/// `VICTORY_PIPELINE_URGENT_WORKERS` while urgent queues or waiters are active.
+/// Returns `true` when the target increased (caller should call
+/// [`ensure_worker_capacity`] outside the `QUEUE` lock).
+fn update_worker_target_under_queue(queue: &Queue) -> bool {
+    if BOOT_WARM_ACTIVE.load(Ordering::Acquire) || TARGET_WORKERS.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let procs = logical_processors();
+    let Some(urgent_w) = crate::pipeline_wait::urgent_worker_count(procs) else {
+        return false;
+    };
+    let normal = normal_worker_count(procs);
+    let need_boost = URGENT_WAITERS.load(Ordering::Acquire) > 0
+        || queue
+            .urgent
+            .iter()
+            .any(|p| p.queue_state.load(Ordering::Relaxed) == URGENT);
+    let desired = if need_boost { urgent_w.max(normal) } else { normal };
+    let prev = TARGET_WORKERS.swap(desired, Ordering::AcqRel);
+    if desired > prev {
+        crate::pipeline_wait::record_worker_boost(desired as u64);
+        AVAILABLE.notify_all();
+        true
+    } else if desired < prev {
+        AVAILABLE.notify_all();
+        false
+    } else {
+        false
+    }
+}
+
+/// RAII guard tracking an active `wait_critical` thread for dynamic `URGENT`
+/// worker boosting.
+struct UrgentWaiterGuard;
+
+impl UrgentWaiterGuard {
+    fn enter() -> Self {
+        URGENT_WAITERS.fetch_add(1, Ordering::AcqRel);
+        let need_spawn = {
+            let queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            update_worker_target_under_queue(&queue)
+        };
+        if need_spawn {
+            ensure_worker_capacity();
+            AVAILABLE.notify_all();
+        }
+        Self
+    }
+}
+
+impl Drop for UrgentWaiterGuard {
+    fn drop(&mut self) {
+        URGENT_WAITERS.fetch_sub(1, Ordering::AcqRel);
+        let queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = update_worker_target_under_queue(&queue);
+    }
+}
+
 /// Temporarily raises `TARGET_WORKERS` during boot warm-up and restores the
 /// normal count on drop so surplus workers retire cleanly.
 struct WorkerBoost {
@@ -666,6 +780,7 @@ struct WorkerBoost {
 
 impl WorkerBoost {
     fn enter(normal: usize, warm: usize) -> Self {
+        BOOT_WARM_ACTIVE.store(true, Ordering::Release);
         if warm > normal {
             TARGET_WORKERS.store(warm, Ordering::Release);
             ensure_worker_capacity();
@@ -677,10 +792,12 @@ impl WorkerBoost {
     }
 
     /// Restores `TARGET_WORKERS` while the caller already holds `QUEUE`.
-    fn restore_under_queue(&mut self, _queue: &mut Queue) {
+    fn restore_under_queue(&mut self, queue: &mut Queue) {
         if !self.restored {
             self.restored = true;
+            BOOT_WARM_ACTIVE.store(false, Ordering::Release);
             TARGET_WORKERS.store(self.normal, Ordering::Release);
+            let _ = update_worker_target_under_queue(queue);
             AVAILABLE.notify_all();
         }
     }
@@ -748,6 +865,7 @@ fn fail_queued_if_pool_exhausted() -> usize {
             .into_iter()
             .chain(std::mem::take(&mut queue.requested))
             .chain(std::mem::take(&mut queue.early))
+            .chain(std::mem::take(&mut queue.speculative))
         {
             {
                 let _pub_guard = cand.publish_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -796,6 +914,7 @@ fn sweep_abandoned(now_us: u64) -> usize {
     }
     let threshold = abandoned_threshold_us();
     let mut requeued = Vec::new();
+    let mut dropped_speculative = Vec::new();
     let mut resolved = Vec::new();
     let mut hit_zero_waiting = false;
     let mut retired = 0usize;
@@ -803,9 +922,15 @@ fn sweep_abandoned(now_us: u64) -> usize {
         let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         let mut idx = 0;
         while idx < queue.in_flight.len() {
-            let (cand, seq, worker_claimed_us, was_early) = {
-                let (c, s, t, e) = &queue.in_flight[idx];
-                (c.clone(), *s, *t, *e)
+            let (cand, seq, worker_claimed_us, was_early, was_speculative) = {
+                let e = &queue.in_flight[idx];
+                (
+                    e.pending.clone(),
+                    e.seq,
+                    e.claimed_us,
+                    e.is_early,
+                    e.is_speculative,
+                )
             };
             if now_us.saturating_sub(worker_claimed_us) <= threshold {
                 idx += 1;
@@ -815,12 +940,25 @@ fn sweep_abandoned(now_us: u64) -> usize {
             let prev_live = LIVE_WORKERS.fetch_sub(1, Ordering::AcqRel);
             debug_assert!(prev_live > 0);
             retired += 1;
-            if was_early && queue.early_cap.is_some() && !queue.early.is_empty() {
+            if was_early
+                && queue.early_cap.is_some()
+                && (!queue.early.is_empty() || !queue.speculative.is_empty())
+            {
                 AVAILABLE.notify_one();
             }
             if cand.made.get().is_none() && cand.claim_seq.load(Ordering::Relaxed) == seq {
-                match abandon_under_queue(&mut queue, &cand, worker_claimed_us, Some(seq)) {
+                match abandon_under_queue(
+                    &mut queue,
+                    &cand,
+                    worker_claimed_us,
+                    Some(seq),
+                    was_speculative,
+                ) {
                     Some(AbandonOutcome::Requeued) => requeued.push(cand),
+                    Some(AbandonOutcome::DroppedSpeculative { hit_zero_waiting: hit }) => {
+                        hit_zero_waiting |= hit;
+                        dropped_speculative.push(cand);
+                    }
                     Some(AbandonOutcome::ResolvedNone { hit_zero_waiting: hit }) => {
                         hit_zero_waiting |= hit;
                         resolved.push(cand);
@@ -847,14 +985,23 @@ fn sweep_abandoned(now_us: u64) -> usize {
             "a pipeline claimed by a worker that never answered is queued again"
         );
     }
-    if retired > 0 || !requeued.is_empty() || !resolved.is_empty() {
+    if !dropped_speculative.is_empty() {
+        crate::pipeline_wait::record_early_cs_dropped(dropped_speculative.len() as u64);
+        for cand in &dropped_speculative {
+            tracing::warn!(
+                key = %cand.key,
+                "a cold speculative compute pipeline hung a worker past the timeout; dropped until requested"
+            );
+        }
+    }
+    if retired > 0 || !requeued.is_empty() || !resolved.is_empty() || !dropped_speculative.is_empty() {
         ensure_worker_capacity();
     }
     let cap_resolved = fail_queued_if_pool_exhausted();
     if hit_zero_waiting && cap_resolved == 0 {
         drained();
     }
-    requeued.len() + resolved.len() + cap_resolved
+    requeued.len() + resolved.len() + dropped_speculative.len() + cap_resolved
 }
 
 /// Requeues a `MAKING` claim older than [`abandoned_threshold_us`] at most once so
@@ -893,7 +1040,7 @@ fn recover_abandoned(p: &Arc<Pending>, now_us: u64) -> bool {
     }
     let outcome = {
         let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        abandon_under_queue(&mut queue, p, claimed, None)
+        abandon_under_queue(&mut queue, p, claimed, None, false)
     };
     ensure_worker_capacity();
     let cap_resolved = fail_queued_if_pool_exhausted();
@@ -913,6 +1060,17 @@ fn recover_abandoned(p: &Arc<Pending>, now_us: u64) -> bool {
             );
             false
         }
+        Some(AbandonOutcome::DroppedSpeculative { hit_zero_waiting }) => {
+            crate::pipeline_wait::record_early_cs_dropped(1);
+            if hit_zero_waiting && cap_resolved == 0 {
+                drained();
+            }
+            tracing::warn!(
+                key = %p.key,
+                "a cold speculative compute pipeline hung a worker past the timeout; dropped until requested"
+            );
+            false
+        }
         Some(AbandonOutcome::Requeued) => {
             tracing::warn!(
                 key = %p.key,
@@ -925,8 +1083,15 @@ fn recover_abandoned(p: &Arc<Pending>, now_us: u64) -> bool {
 }
 
 /// The host pipeline if it is made (or is made within the frame's budget);
-/// queues it on first use.
+/// queues it on first use using its static [`WaitRule`].
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    ready_with_rule(p, p.class())
+}
+
+/// The host pipeline if it is made (or is made within the applicable budget),
+/// applying the effective [`WaitRule`] (`Compute`, `GraphicsWrite`,
+/// `TargetOffscreen`, `TargetFirstWrite`, `BakeFallback`, or `GraphicsPlain`).
+pub(crate) fn ready_with_rule(p: &Arc<Pending>, rule: WaitRule) -> Option<&HostPipeline> {
     if deny_if_listed(p) {
         return None;
     }
@@ -939,17 +1104,16 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     if p.made.get().is_none() {
-        let class = p.class();
         let plan = crate::pipeline_wait::decide_wait_plan(
-            class,
+            rule,
             crate::pipeline_wait::compute_wait_budget(),
         );
         let priority = if plan.priority_bump { URGENT } else { REQUESTED };
-        start(p, priority);
+        let _ = start(p, priority);
         if let Some(budget) = plan.per_pipeline_wait {
-            wait_critical(p, class, budget);
+            wait_critical(p, rule, budget);
         } else {
-            wait(p, crate::frame::current(), class);
+            wait(p, crate::frame::current(), rule);
         }
     }
     // Recover stalled workers (either this pipeline's own claim or other active
@@ -964,6 +1128,20 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     p.made.get()?.as_ref()
 }
 
+/// Non-blocking urgent promotion at `SetPipelineState` bind time so workers
+/// start compiling critical pipelines before the first dispatch/draw waits.
+pub(crate) fn start_urgent_nowait(p: &Arc<Pending>) {
+    if p.made.get().is_some()
+        || p.queue_state.load(Ordering::Relaxed) >= URGENT
+        || deny_if_listed(p)
+    {
+        return;
+    }
+    if start(p, URGENT) {
+        crate::pipeline_wait::record_bind_bump();
+    }
+}
+
 /// Makes `p` on this thread if it is not made yet (waiting for a worker
 /// that is making it); whether it has a host pipeline.
 pub(crate) fn now(p: &Arc<Pending>) -> bool {
@@ -974,9 +1152,20 @@ pub(crate) fn now(p: &Arc<Pending>) -> bool {
     p.made.get().is_some_and(|made| made.is_some())
 }
 
-/// At the title's creation of a pipeline: starts it at once if an earlier
-/// run drew with it (during loading, so the world's first frames find it).
-pub(crate) fn early(p: &Arc<Pending>) {
+static SPECULATIVE_COUNT: AtomicUsize = AtomicUsize::new(0);
+static SPECULATIVE_WORLD_FRAMES: AtomicU64 = AtomicU64::new(0);
+static SPECULATIVE_STOPPED: AtomicBool = AtomicBool::new(false);
+const SPECULATIVE_WORLD_FRAME_DRAWS: u64 = 500;
+const SPECULATIVE_STOP_AFTER_WORLD_FRAMES: u64 = 3;
+
+/// At the title's creation of a pipeline:
+/// 1. Starts it at `EARLY` if an earlier run drew/dispatched with it (`wanted_early`).
+/// 2. Otherwise, on a cold cache (`initial_early_count < 64`) with
+///    `VICTORY_PIPELINE_EARLY_COMPUTE` enabled, speculatively queues eligible
+///    compute pipelines into the lowest-priority `SPECULATIVE` tier during
+///    loading (without recording them in `early-pipelines.txt` or `warm_store`
+///    until actually used).
+pub(crate) fn early(p: &Arc<Pending>, is_builder: bool, walk_held: bool) {
     if !p.shaders.is_empty() && super::library::wanted_early(&p.key) {
         if p.made.get().is_some() || p.queue_state.load(Ordering::Relaxed) >= EARLY {
             return;
@@ -986,7 +1175,95 @@ pub(crate) fn early(p: &Arc<Pending>) {
             return;
         }
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
-        start(p, EARLY);
+        let _ = start(p, EARLY);
+        return;
+    }
+    let Some(cap) = crate::pipeline_wait::early_compute_cap() else {
+        return;
+    };
+    if SPECULATIVE_STOPPED.load(Ordering::Relaxed)
+        || p.graphics.is_some()
+        || p.shaders.len() != 1
+        || p.shaders[0].stage != "compute"
+        || p.made.get().is_some()
+        || p.queue_state.load(Ordering::Relaxed) >= SPECULATIVE
+        || (is_builder && !super::builder_allowed())
+        || walk_held
+        || super::library::initial_early_count() >= crate::pipeline_wait::COLD_EARLY_LIST_MAX
+        || !p.shaders[0].has_dxil_part()
+        || deny_if_listed(p)
+    {
+        return;
+    }
+    let mut cur = SPECULATIVE_COUNT.load(Ordering::Relaxed);
+    loop {
+        if cur >= cap {
+            return;
+        }
+        match SPECULATIVE_COUNT.compare_exchange_weak(
+            cur,
+            cur + 1,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => break,
+            Err(obs) => cur = obs,
+        }
+    }
+    if !start(p, SPECULATIVE) {
+        SPECULATIVE_COUNT.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Drops un-started `SPECULATIVE` entries from `queue.speculative`, returning
+/// them to `NOT_QUEUED` once world rendering has started so unused speculative
+/// compiles do not burn CPU during gameplay.
+fn drop_unstarted_speculative(queue: &mut Queue) -> usize {
+    let mut dropped = 0usize;
+    while let Some(p) = queue.speculative.pop_front() {
+        if p.made.get().is_none()
+            && p.queue_state
+                .compare_exchange(SPECULATIVE, NOT_QUEUED, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
+            p.speculative_queued.store(false, Ordering::Relaxed);
+            if p.in_waiting.swap(false, Ordering::Relaxed)
+                && WAITING.fetch_sub(1, Ordering::Relaxed) == 1
+            {
+                PEAK.store(0, Ordering::Relaxed);
+            }
+            dropped += 1;
+        }
+    }
+    dropped
+}
+
+/// Called once per presented frame; stops cold speculative compute precompile
+/// and drops remaining un-started `SPECULATIVE` jobs after 3 world frames
+/// (`>= 500` draws each) have presented.
+pub(crate) fn note_frame_presented(draws_this_frame: u64) {
+    if SPECULATIVE_STOPPED.load(Ordering::Relaxed)
+        || crate::pipeline_wait::early_compute_cap().is_none()
+        || draws_this_frame < SPECULATIVE_WORLD_FRAME_DRAWS
+    {
+        return;
+    }
+    let wf = SPECULATIVE_WORLD_FRAMES.fetch_add(1, Ordering::AcqRel) + 1;
+    if wf >= SPECULATIVE_STOP_AFTER_WORLD_FRAMES
+        && !SPECULATIVE_STOPPED.swap(true, Ordering::AcqRel)
+    {
+        let dropped = {
+            let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            drop_unstarted_speculative(&mut queue)
+        };
+        if dropped > 0 {
+            crate::pipeline_wait::record_early_cs_dropped(dropped as u64);
+            tracing::info!(
+                dropped,
+                world_frames = wf,
+                "stopped cold speculative compute precompile after world frames presented"
+            );
+        }
     }
 }
 
@@ -1417,21 +1694,37 @@ fn wait_once() -> bool {
 }
 
 /// Bounded per-pipeline wait for critical pipelines (`Compute`, `GraphicsWrite`,
-/// `GraphicsBake`) under `VICTORY_PIPELINE_WAIT_COMPUTE=<ms>`, preventing
-/// cold-start drops of one-time or stateful GPU passes while keeping genuinely
-/// hung compiles bounded and allowing abandoned worker recovery to make progress.
-fn wait_critical(p: &Arc<Pending>, class: crate::pipeline_wait::PipelineClass, budget: Duration) {
+/// `TargetOffscreen`, `TargetFirstWrite`, `BakeFallback`) under
+/// `VICTORY_PIPELINE_WAIT_COMPUTE=<ms>`, subject to any active per-frame
+/// wall-clock cap (`VICTORY_PIPELINE_WAIT_FRAME_MS`) and temporarily boosting
+/// workers (`VICTORY_PIPELINE_URGENT_WORKERS`) while waiting.
+fn wait_critical(p: &Arc<Pending>, rule: WaitRule, budget: Duration) {
     if p.made.get().is_some() {
         return;
     }
-    let left = crate::pipeline_wait::remaining_per_pipeline_wait(
+    let per_pipeline_left = crate::pipeline_wait::remaining_per_pipeline_wait(
         budget,
         p.waited_us.load(Ordering::Relaxed),
         wait_once(),
     );
-    if left.is_zero() {
+    if per_pipeline_left.is_zero() {
         return;
     }
+    let frame = crate::frame::current();
+    let frame_budget = crate::pipeline_wait::frame_wait_allowance(
+        frame,
+        crate::host::now_us(),
+        rule,
+        per_pipeline_left,
+    );
+    if frame_budget.allowed.is_zero() {
+        if frame_budget.frame_capped {
+            crate::pipeline_wait::record_frame_capped(rule);
+        }
+        return;
+    }
+    let left = frame_budget.allowed;
+    let _urgent_guard = UrgentWaiterGuard::enter();
     let started = Instant::now();
     let mut last_sweep = started;
     let sweep_every = Duration::from_millis(500);
@@ -1463,8 +1756,10 @@ fn wait_critical(p: &Arc<Pending>, class: crate::pipeline_wait::PipelineClass, b
                 .unwrap_or_else(|e| e.into_inner());
         }
     }
+    drop(_urgent_guard);
     let elapsed = started.elapsed();
     let waited = elapsed.min(left);
+    crate::pipeline_wait::frame_wait_finished(frame, frame_budget.from_bake_reserve, waited);
     let outcome = match p.made.get() {
         Some(Some(_)) => crate::pipeline_wait::WaitOutcome::Hit,
         Some(None) => crate::pipeline_wait::WaitOutcome::ResolvedNone,
@@ -1473,35 +1768,39 @@ fn wait_critical(p: &Arc<Pending>, class: crate::pipeline_wait::PipelineClass, b
                 p.waited_us
                     .fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
             }
-            static NAMED: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
-            let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
-            let named = named.get_or_insert_with(Default::default);
-            if named.len() < 64 && named.insert(Arc::as_ptr(p) as usize) {
-                let stages: Vec<String> = p
-                    .shaders
-                    .iter()
-                    .map(|s| format!("{} {} {}", s.stage, s.hash, s.program_name().unwrap_or("?")))
-                    .collect();
-                tracing::warn!(
-                    ?stages,
-                    class = class.label(),
-                    graphics = p.graphics.is_some(),
-                    waited = format_args!("{waited:?}"),
-                    "a critical pipeline timed out waiting under VICTORY_PIPELINE_WAIT_COMPUTE"
-                );
+            if frame_budget.frame_capped {
+                crate::pipeline_wait::record_frame_capped(rule);
+            } else {
+                static NAMED: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+                let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
+                let named = named.get_or_insert_with(Default::default);
+                if named.len() < 64 && named.insert(Arc::as_ptr(p) as usize) {
+                    let stages: Vec<String> = p
+                        .shaders
+                        .iter()
+                        .map(|s| format!("{} {} {}", s.stage, s.hash, s.program_name().unwrap_or("?")))
+                        .collect();
+                    tracing::warn!(
+                        ?stages,
+                        rule = rule.label(),
+                        graphics = p.graphics.is_some(),
+                        waited = format_args!("{waited:?}"),
+                        "a critical pipeline timed out waiting under VICTORY_PIPELINE_WAIT_COMPUTE"
+                    );
+                }
             }
             crate::pipeline_wait::WaitOutcome::TimedOut
         }
     };
     let elapsed_us = elapsed.as_micros() as u64;
-    crate::pipeline_wait::record_wait(class, elapsed_us, outcome);
+    crate::pipeline_wait::record_wait(rule, elapsed_us, outcome);
     crate::framelog::add(crate::framelog::T::PipelineWaitUs, elapsed_us);
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::PipelineWaitUs, elapsed_us);
 }
 
 /// Waits for `p` while frame `frame` has budget left.
-fn wait(p: &Pending, frame: u64, class: crate::pipeline_wait::PipelineClass) {
+fn wait(p: &Pending, frame: u64, rule: WaitRule) {
     if p.made.get().is_some() {
         return;
     }
@@ -1591,17 +1890,18 @@ fn wait(p: &Pending, frame: u64, class: crate::pipeline_wait::PipelineClass) {
         }
     }
     let elapsed_us = elapsed.as_micros() as u64;
-    crate::pipeline_wait::record_wait(class, elapsed_us, outcome);
+    crate::pipeline_wait::record_wait(rule, elapsed_us, outcome);
     crate::framelog::add(crate::framelog::T::PipelineWaitUs, elapsed_us);
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::PipelineWaitUs, elapsed_us);
 }
 
 const NOT_QUEUED: u8 = 0;
-const EARLY: u8 = 1;
-const REQUESTED: u8 = 2;
-const URGENT: u8 = 3;
-const MAKING: u8 = 4;
+const SPECULATIVE: u8 = 1;
+const EARLY: u8 = 2;
+const REQUESTED: u8 = 3;
+const URGENT: u8 = 4;
+const MAKING: u8 = 5;
 
 #[derive(Clone, Copy)]
 struct EarlyCap {
@@ -1615,18 +1915,27 @@ enum PopResult {
     Empty,
 }
 
+struct InFlight {
+    pending: Arc<Pending>,
+    seq: u64,
+    claimed_us: u64,
+    is_early: bool,
+    is_speculative: bool,
+}
+
 struct Queue {
+    speculative: VecDeque<Arc<Pending>>,
     early: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
     urgent: VecDeque<Arc<Pending>>,
-    /// `(pending, claim_seq, claimed_us, is_early)`
-    in_flight: Vec<(Arc<Pending>, u64, u64, bool)>,
+    in_flight: Vec<InFlight>,
     early_cap: Option<EarlyCap>,
 }
 
 impl Queue {
     const fn new() -> Self {
         Self {
+            speculative: VecDeque::new(),
             early: VecDeque::new(),
             requested: VecDeque::new(),
             urgent: VecDeque::new(),
@@ -1646,12 +1955,18 @@ impl Queue {
         match priority {
             URGENT => self.urgent.push_back(p.clone()),
             REQUESTED => self.requested.push_back(p.clone()),
-            _ => self.early.push_back(p.clone()),
+            EARLY => self.early.push_back(p.clone()),
+            _ => self.speculative.push_back(p.clone()),
         }
         Some(prev == NOT_QUEUED)
     }
 
-    fn claim(&mut self, p: Arc<Pending>, is_early: bool) -> (Arc<Pending>, u64) {
+    fn claim(
+        &mut self,
+        p: Arc<Pending>,
+        is_early: bool,
+        is_speculative: bool,
+    ) -> (Arc<Pending>, u64) {
         let seq = NEXT_CLAIM_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
         let claimed_at = crate::host::now_us().max(1);
         {
@@ -1660,7 +1975,13 @@ impl Queue {
             p.claim_seq.store(seq, Ordering::Release);
             p.claimed_us.store(claimed_at, Ordering::Release);
         }
-        self.in_flight.push((p.clone(), seq, claimed_at, is_early));
+        self.in_flight.push(InFlight {
+            pending: p.clone(),
+            seq,
+            claimed_us: claimed_at,
+            is_early,
+            is_speculative,
+        });
         (p, seq)
     }
 
@@ -1673,7 +1994,7 @@ impl Queue {
             self.urgent.pop_front();
         }
         if let Some(p) = self.urgent.pop_front() {
-            let (p, seq) = self.claim(p, false);
+            let (p, seq) = self.claim(p, false, false);
             return PopResult::Job(p, seq);
         }
         while self
@@ -1684,10 +2005,10 @@ impl Queue {
             self.requested.pop_front();
         }
         if let Some(p) = self.requested.pop_front() {
-            let (p, seq) = self.claim(p, false);
+            let (p, seq) = self.claim(p, false, false);
             return PopResult::Job(p, seq);
         }
-        // Discard early entries that were already promoted, dropped, or claimed.
+        // Discard early and speculative entries that were already promoted, dropped, or claimed.
         while self
             .early
             .front()
@@ -1695,12 +2016,19 @@ impl Queue {
         {
             self.early.pop_front();
         }
-        if self.early.is_empty() {
+        while self
+            .speculative
+            .front()
+            .is_some_and(|p| p.queue_state.load(Ordering::Relaxed) != SPECULATIVE)
+        {
+            self.speculative.pop_front();
+        }
+        if self.early.is_empty() && self.speculative.is_empty() {
             return PopResult::Empty;
         }
         if let Some(cap) = self.early_cap {
             if now < cap.until {
-                let in_flight_early = self.in_flight.iter().filter(|e| e.3).count();
+                let in_flight_early = self.in_flight.iter().filter(|e| e.is_early).count();
                 if in_flight_early >= cap.max_workers {
                     return PopResult::EarlyCapped(cap.until.saturating_duration_since(now));
                 }
@@ -1709,8 +2037,12 @@ impl Queue {
                 AVAILABLE.notify_all();
             }
         }
-        let p = self.early.pop_front().expect("checked non-empty above");
-        let (p, seq) = self.claim(p, true);
+        if let Some(p) = self.early.pop_front() {
+            let (p, seq) = self.claim(p, true, false);
+            return PopResult::Job(p, seq);
+        }
+        let p = self.speculative.pop_front().expect("checked non-empty above");
+        let (p, seq) = self.claim(p, true, true);
         PopResult::Job(p, seq)
     }
 
@@ -1728,32 +2060,36 @@ static AVAILABLE: Condvar = Condvar::new();
 
 /// Start or promote work for a draw without waiting behind the entire early
 /// list. Queue changes and worker claims happen under the same lock.
-fn start(p: &Arc<Pending>, priority: u8) {
+/// Returns `true` if `p` was newly queued or promoted to `priority`.
+fn start(p: &Arc<Pending>, priority: u8) -> bool {
     if p.made.get().is_some() || p.queue_state.load(Ordering::Relaxed) >= priority {
-        return;
+        return false;
     }
     if !workers() {
         if p.queue_state.swap(MAKING, Ordering::Relaxed) == NOT_QUEUED {
             p.claimed_us.store(crate::host::now_us(), Ordering::Relaxed);
             p.make();
+            return true;
         }
-        return;
+        return false;
     }
     if LIVE_WORKERS.load(Ordering::Acquire) == 0 {
         let _ = sweep_abandoned(crate::host::now_us());
         ensure_worker_capacity();
     }
     let mut hit_zero = false;
+    let mut changed = false;
+    let mut need_spawn = false;
     let resolved_capped = {
         let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         if p.made.get().is_some() {
-            return;
+            return false;
         }
         if LIVE_WORKERS.load(Ordering::Acquire) == 0 && queue.in_flight.is_empty() {
             {
                 let _pub_guard = p.publish_lock.lock().unwrap_or_else(|e| e.into_inner());
                 if p.made.get().is_some() {
-                    return;
+                    return false;
                 }
                 p.queue_state.store(MAKING, Ordering::Relaxed);
                 p.claimed_us.store(0, Ordering::Relaxed);
@@ -1768,8 +2104,13 @@ fn start(p: &Arc<Pending>, priority: u8) {
             true
         } else {
             if let Some(new) = queue.push(p, priority) {
+                changed = true;
                 if priority == URGENT {
                     crate::pipeline_wait::record_priority_bump();
+                    need_spawn = update_worker_target_under_queue(&queue);
+                } else if priority == SPECULATIVE && new {
+                    p.speculative_queued.store(true, Ordering::Relaxed);
+                    crate::pipeline_wait::record_early_cs_queued();
                 }
                 if new && !p.in_waiting.swap(true, Ordering::Relaxed) {
                     PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
@@ -1779,6 +2120,10 @@ fn start(p: &Arc<Pending>, priority: u8) {
             false
         }
     };
+    if need_spawn {
+        ensure_worker_capacity();
+        AVAILABLE.notify_all();
+    }
     if resolved_capped {
         {
             let (lock, done) = &DONE;
@@ -1796,14 +2141,18 @@ fn start(p: &Arc<Pending>, priority: u8) {
             drained();
         }
     }
+    changed
 }
 
 fn next(prev_seq: Option<u64>) -> Option<(Arc<Pending>, u64)> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(seq) = prev_seq {
-        if let Some(pos) = queue.in_flight.iter().position(|(_, s, _, _)| *s == seq) {
-            let (_, _, _, was_early) = queue.in_flight.swap_remove(pos);
-            if was_early && queue.early_cap.is_some() && !queue.early.is_empty() {
+        if let Some(pos) = queue.in_flight.iter().position(|e| e.seq == seq) {
+            let entry = queue.in_flight.swap_remove(pos);
+            if entry.is_early
+                && queue.early_cap.is_some()
+                && (!queue.early.is_empty() || !queue.speculative.is_empty())
+            {
                 AVAILABLE.notify_one();
             }
         } else if !try_reserve_live_worker() {
@@ -1814,6 +2163,7 @@ fn next(prev_seq: Option<u64>) -> Option<(Arc<Pending>, u64)> {
         }
     }
     loop {
+        let _ = update_worker_target_under_queue(&queue);
         if try_retire_surplus_worker() {
             TOTAL_WORKERS.fetch_sub(1, Ordering::AcqRel);
             return None;
@@ -1837,6 +2187,7 @@ fn spawn_worker_one(check_cap: bool) -> bool {
     if !try_reserve_live_worker() {
         return false;
     }
+    crate::pipeline_wait::record_peak_workers(LIVE_WORKERS.load(Ordering::Relaxed) as u64);
     let max_total = TARGET_WORKERS.load(Ordering::Acquire) + MAX_EXTRA_WORKERS;
     if check_cap {
         if !try_reserve_total_worker(max_total) {
@@ -1894,6 +2245,9 @@ fn spawn_worker_one(check_cap: bool) -> bool {
                                 && job.made.set(None).is_ok()
                         };
                         if published {
+                            if job.speculative_queued.swap(false, Ordering::Relaxed) {
+                                crate::pipeline_wait::record_early_cs_done();
+                            }
                             {
                                 let (lock, done) = &DONE;
                                 let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1916,6 +2270,9 @@ fn spawn_worker_one(check_cap: bool) -> bool {
                                     || job.made.get().is_some_and(Option::is_some))
                         };
                         if resolved_here {
+                            if job.speculative_queued.swap(false, Ordering::Relaxed) {
+                                crate::pipeline_wait::record_early_cs_done();
+                            }
                             if job.in_waiting.swap(false, Ordering::Relaxed) {
                                 if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
                                     drained();
@@ -1994,11 +2351,12 @@ fn drained() {
         );
         let totals = crate::pipeline_wait::totals();
         if totals.any_cold_activity() {
-            let policy_ms =
-                crate::pipeline_wait::compute_wait_budget().map(|d| d.as_millis() as u64);
             tracing::info!(
                 "{}",
-                crate::pipeline_wait::format_totals_line(&totals, policy_ms)
+                crate::pipeline_wait::format_totals_line(
+                    &totals,
+                    crate::pipeline_wait::policy_summary()
+                )
             );
         }
     }
@@ -2729,5 +3087,75 @@ mod tests {
         assert!(Arc::ptr_eq(&queue.pop().unwrap().0, &early_only));
         // Stale entries in requested/early must have been discarded (no double claim).
         assert!(queue.pop().is_none());
+    }
+
+    #[test]
+    fn speculative_tier_is_lowest_priority_respects_early_cap_and_drops_cleanly() {
+        let mut q = Queue::new();
+        let now = Instant::now();
+        q.early_cap = Some(EarlyCap {
+            max_workers: 1,
+            until: now + Duration::from_secs(10),
+        });
+        let spec_only = Arc::new(Pending::new(Vec::new(), None));
+        let spec_dropped = Arc::new(Pending::new(Vec::new(), None));
+        let spec_promoted = Arc::new(Pending::new(Vec::new(), None));
+        let early_job = Arc::new(Pending::new(Vec::new(), None));
+        let req_job = Arc::new(Pending::new(Vec::new(), None));
+        let urgent_job = Arc::new(Pending::new(Vec::new(), None));
+
+        assert_eq!(q.push(&spec_only, SPECULATIVE), Some(true));
+        assert_eq!(q.push(&spec_dropped, SPECULATIVE), Some(true));
+        assert_eq!(q.push(&spec_promoted, SPECULATIVE), Some(true));
+        assert_eq!(q.push(&early_job, EARLY), Some(true));
+        assert_eq!(q.push(&req_job, REQUESTED), Some(true));
+        assert_eq!(q.push(&urgent_job, URGENT), Some(true));
+        // Promoting a SPECULATIVE item to URGENT succeeds and skips duplicate pop.
+        assert_eq!(q.push(&spec_promoted, URGENT), Some(false));
+
+        // 1. URGENT pops first (FIFO): urgent_job then spec_promoted.
+        match q.pop_at(now) {
+            PopResult::Job(p, _) => assert!(Arc::ptr_eq(&p, &urgent_job)),
+            _ => panic!("expected urgent_job"),
+        }
+        match q.pop_at(now) {
+            PopResult::Job(p, _) => assert!(Arc::ptr_eq(&p, &spec_promoted)),
+            _ => panic!("expected spec_promoted"),
+        }
+        // 2. REQUESTED pops next.
+        match q.pop_at(now) {
+            PopResult::Job(p, _) => assert!(Arc::ptr_eq(&p, &req_job)),
+            _ => panic!("expected req_job"),
+        }
+        // 3. EARLY pops (takes the single early_cap slot).
+        match q.pop_at(now) {
+            PopResult::Job(p, _) => assert!(Arc::ptr_eq(&p, &early_job)),
+            _ => panic!("expected early_job"),
+        }
+        // 4. SPECULATIVE is throttled by early_cap while early_job is in flight.
+        assert!(matches!(q.pop_at(now), PopResult::EarlyCapped(_)));
+
+        // 5. After early_cap expires, spec_only pops and records is_speculative = true.
+        match q.pop_at(now + Duration::from_secs(11)) {
+            PopResult::Job(p, seq) => {
+                assert!(Arc::ptr_eq(&p, &spec_only));
+                assert!(q.in_flight.iter().any(|e| e.seq == seq && e.is_speculative));
+            }
+            _ => panic!("expected spec_only after cap expiry"),
+        }
+
+        // 6. Dropping un-started speculative entries resets spec_dropped to NOT_QUEUED
+        //    without disturbing already-promoted/claimed items.
+        assert_eq!(drop_unstarted_speculative(&mut q), 1);
+        assert_eq!(spec_dropped.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        assert!(q.pop().is_none());
+    }
+
+    #[test]
+    fn cold_compute_pending_deduplicates_by_key() {
+        let sh = super::super::shader("compute", b"cold-compute-dedup-test-shader");
+        let a = pending(vec![sh.clone()], None);
+        let b = pending(vec![sh], None);
+        assert!(Arc::ptr_eq(&a, &b));
     }
 }

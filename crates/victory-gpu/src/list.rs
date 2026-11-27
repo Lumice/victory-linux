@@ -627,6 +627,10 @@ fn new_list(
         #[cfg(windows)]
         gate: Vec::new(),
     });
+    #[cfg(windows)]
+    if !pipeline.is_null() {
+        crate::pipeline::prefetch_on_bind(pipeline);
+    }
     #[cfg(not(windows))]
     let _ = pipeline;
     object::hand_out(LIST, list, iid, &LIST_IIDS, out)
@@ -694,10 +698,15 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         list.gate.clear();
     }
     #[cfg(windows)]
-    with_state(this, |host, state| {
-        host.reset();
-        state.reset(pipeline);
-    });
+    {
+        with_state(this, |host, state| {
+            host.reset();
+            state.reset(pipeline);
+        });
+        if !pipeline.is_null() {
+            crate::pipeline::prefetch_on_bind(pipeline);
+        }
+    }
     #[cfg(not(windows))]
     let _ = (this, pipeline);
     S_OK
@@ -1678,7 +1687,10 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
 extern "system" fn set_pipeline(this: This, pipeline: This) {
     crate::pipeline::bound(pipeline);
     #[cfg(windows)]
-    with_state(this, |_, state| state.set_pipeline(pipeline));
+    {
+        with_state(this, |_, state| state.set_pipeline(pipeline));
+        crate::pipeline::prefetch_on_bind(pipeline);
+    }
     #[cfg(not(windows))]
     let _ = this;
 }
@@ -2125,16 +2137,25 @@ impl ValueWait {
         if self.address == 0 {
             return true;
         }
-        static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *ASK.get_or_init(|| std::env::var_os("VICTORY_WAIT_ASK").is_some_and(|v| v == "1"))
-            && !crate::texture::committed(self.address as *const u8, bytes)
+        #[cfg(windows)]
         {
-            return true;
+            static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *ASK.get_or_init(|| std::env::var_os("VICTORY_WAIT_ASK").is_some_and(|v| v == "1"))
+                && !crate::texture::committed(self.address as *const u8, bytes)
+            {
+                return true;
+            }
         }
         // The low `bytes` bytes; the rest stays zero.
         let mut raw = [0u8; 8];
+        #[cfg(windows)]
         if !crate::host::read_into(self.address as *const u8, &mut raw[..bytes]) {
             return true;
+        }
+        #[cfg(not(windows))]
+        // SAFETY: host unit tests pass valid stack/heap pointers to `wait_for`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(self.address as *const u8, raw.as_mut_ptr(), bytes);
         }
         self.holds_for(u64::from_le_bytes(raw))
     }

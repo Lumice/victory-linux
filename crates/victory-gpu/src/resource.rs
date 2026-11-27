@@ -615,6 +615,7 @@ pub(crate) const SRGB: [(u32, u32); 3] = [(29, 28), (91, 87), (93, 88)];
 /// The format a view of a title texture must name when its host copy is
 /// typeless (see [`DEPTH_FORMATS`], [`SRGB`]): the title's own; `None` if
 /// the host copy is typed.
+#[cfg(windows)]
 pub(crate) fn view_format(this: This) -> Option<u32> {
     // First: a view of no resource (a typed null view) has none.
     let host = host_resource(this)?;
@@ -1166,6 +1167,12 @@ struct Hosted {
     gone: std::sync::atomic::AtomicBool,
     /// A texture of [`PLACED_TEXTURES`].
     placed: std::sync::atomic::AtomicBool,
+    /// Whether this texture has ever been passed to `Present` (plane 0 or 1).
+    presented: std::sync::atomic::AtomicBool,
+    /// Whether a draw has succeeded with this texture bound as a render target.
+    rt_drawn: std::sync::atomic::AtomicBool,
+    /// Whether `CreateShaderResourceView` has referenced this texture.
+    has_srv: std::sync::atomic::AtomicBool,
 }
 
 /// Counts for the memory line: host copies of textures the title fills
@@ -2503,6 +2510,68 @@ pub(crate) fn texture_memory(this: This) -> Option<(*const u8, ResourceDesc)> {
     (r.desc.dimension != BUFFER).then(|| (r.data().cast_const(), r.desc))
 }
 
+/// Snapshot of a texture's render-target properties for cold-start bake
+/// classification (`pipeline_wait`); `None` for null or buffers.
+#[cfg(windows)]
+pub(crate) fn target_desc(this: This) -> Option<crate::pipeline_wait::TargetDesc> {
+    if this.is_null() {
+        return None;
+    }
+    let r = resource(this);
+    if r.desc.dimension == BUFFER {
+        return None;
+    }
+    use std::sync::atomic::Ordering::Relaxed;
+    Some(crate::pipeline_wait::TargetDesc {
+        dimension: r.desc.dimension,
+        width: r.desc.width,
+        height: r.desc.height,
+        depth_or_array: r.desc.depth_or_array_size,
+        mip_levels: r.desc.mip_levels,
+        format: r.desc.format,
+        sample_count: r.desc.sample_count.max(1),
+        presented: r.host.presented.load(Relaxed),
+        rt_drawn: r.host.rt_drawn.load(Relaxed),
+        has_srv: r.host.has_srv.load(Relaxed),
+    })
+}
+
+/// Marks a texture as a presented swap-chain / UI plane.
+#[cfg(windows)]
+pub(crate) fn mark_presented(this: This) {
+    if this.is_null() {
+        return;
+    }
+    let flag = &resource(this).host.presented;
+    if !flag.load(std::sync::atomic::Ordering::Relaxed) {
+        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Marks a texture as having completed at least one render-target draw.
+#[cfg(windows)]
+pub(crate) fn mark_rt_drawn(this: This) {
+    if this.is_null() {
+        return;
+    }
+    let flag = &resource(this).host.rt_drawn;
+    if !flag.load(std::sync::atomic::Ordering::Relaxed) {
+        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Marks a texture as referenced by `CreateShaderResourceView`.
+#[cfg(windows)]
+pub(crate) fn mark_srv_created(this: This) {
+    if this.is_null() {
+        return;
+    }
+    let flag = &resource(this).host.has_srv;
+    if !flag.load(std::sync::atomic::Ordering::Relaxed) {
+        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// A buffer's host memory and size; `None` for textures.
 pub(crate) fn buffer_bytes(this: This) -> Option<(*mut u8, u64)> {
     if this.is_null() {
@@ -2565,6 +2634,9 @@ fn hand_out_resource(
             refused: std::sync::atomic::AtomicBool::new(false),
             gone: std::sync::atomic::AtomicBool::new(false),
             placed: std::sync::atomic::AtomicBool::new(false),
+            presented: std::sync::atomic::AtomicBool::new(false),
+            rt_drawn: std::sync::atomic::AtomicBool::new(false),
+            has_srv: std::sync::atomic::AtomicBool::new(false),
         },
     });
     // The host copy waits for the texture's first use ([`Hosted`]).
@@ -3232,6 +3304,7 @@ mod tests {
     /// The unmapped ranges are merged as they arrive, so the sweep sees a
     /// handful of ranges however many times the title unmapped -- five
     /// thousand times a second while it loads.
+    #[cfg(windows)]
     #[test]
     fn unmapped_ranges_merge_whatever_order_they_arrive_in() {
         let mut r = Vec::new();
@@ -3262,6 +3335,7 @@ mod tests {
     /// every placed texture's source is gone, which is sound because a
     /// source that does not exist only ever adds a reason to let the host
     /// copy go, never a reason to keep it.
+    #[cfg(windows)]
     #[test]
     fn unmapped_ranges_fall_back_to_everything_past_the_cap() {
         let mut r = Vec::new();
@@ -3280,6 +3354,7 @@ mod tests {
     }
 
     /// Which textures the sweep treats as having lost their source.
+    #[cfg(windows)]
     #[test]
     fn a_texture_is_due_only_when_an_unmapped_range_covers_it() {
         let r = vec![(0x1000, 0x100), (0x2000, 0x100)];
