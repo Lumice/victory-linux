@@ -2670,10 +2670,15 @@ impl State {
                     );
                 }
             }
-            let mut partly = None;
+            let mut partly: Option<(u64, u64, bool)> = None;
             if let Some((View::Placed(false, resource, desc), _)) = &record {
                 let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-                let len = crate::resource::placed_bytes(resource).unwrap_or(1);
+                let retry_frames = crate::texture_retry::partial_retry();
+                let len = if retry_frames > 0 || crate::partial_minlod::enabled() {
+                    crate::resource::placed_retained_bytes(resource).unwrap_or(1)
+                } else {
+                    crate::resource::placed_bytes(resource).unwrap_or(1)
+                };
                 let mapped = crate::texture::mapped_bytes(address as *const u8, len as usize);
                 if mapped == 0 {
                     HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
@@ -2683,26 +2688,60 @@ impl State {
                     continue;
                 }
                 if mapped < len {
-                    let retry_frames = crate::texture_retry::partial_retry();
-                    if mapped <= host.texture_slot_mapped(index) {
-                        HEAP_TEXTURES_PARTLY[0].fetch_add(1, Ordering::Relaxed);
-                        let page0 = if retry_frames > 0 {
-                            crate::texture::committed(address as *const u8, 1)
+                    let prev_mapped = host.texture_slot_mapped(index);
+                    if mapped <= prev_mapped {
+                        let (looks, prev_print, part_reuploads) =
+                            host.texture_slot_partial_state(index);
+                        let content_changed = if prev_print != 0
+                            && crate::texture_retry::should_recheck_partial_content(
+                                looks,
+                                part_reuploads,
+                                retry_frames,
+                            ) {
+                            let now_print = current_print(address, len);
+                            (now_print != prev_print).then_some(now_print)
                         } else {
-                            true
+                            None
                         };
-                        let cap = crate::texture_retry::heap_partial_backoff_cap(
-                            most,
-                            page0,
-                            retry_frames,
-                        );
-                        host.texture_slot_later(index, write, frame, cap);
-                        continue;
+                        if let Some(new_print) = content_changed {
+                            crate::texture_retry::QUEUE_PARTIAL_REUPLOAD_SAME_MAPPED
+                                .fetch_add(1, Ordering::Relaxed);
+                            partly = Some((mapped, new_print, true));
+                        } else {
+                            HEAP_TEXTURES_PARTLY[0].fetch_add(1, Ordering::Relaxed);
+                            let page0 = if retry_frames > 0 {
+                                crate::texture::committed(address as *const u8, 1)
+                            } else {
+                                true
+                            };
+                            let decision = crate::texture_retry::queue_partial_retry_decision(
+                                looks,
+                                most,
+                                page0,
+                                retry_frames,
+                            );
+                            if decision.is_fast {
+                                crate::texture_retry::QUEUE_PARTIAL_FAST_RETRIES
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
+                            if decision.relaxed_now {
+                                crate::texture_retry::QUEUE_PARTIAL_RELAXED
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
+                            host.texture_slot_later_at(index, write, frame + decision.wait);
+                            continue;
+                        }
+                    } else {
+                        if !crate::texture::committed(address as *const u8, 1) {
+                            HEAP_TEXTURES_PARTLY[2].fetch_add(1, Ordering::Relaxed);
+                        }
+                        let print = if retry_frames > 0 {
+                            current_print(address, len)
+                        } else {
+                            0
+                        };
+                        partly = Some((mapped, print, false));
                     }
-                    if !crate::texture::committed(address as *const u8, 1) {
-                        HEAP_TEXTURES_PARTLY[2].fetch_add(1, Ordering::Relaxed);
-                    }
-                    partly = Some(mapped);
                 }
             }
             // A texture object the host renders to or writes holds the
@@ -2844,8 +2883,8 @@ impl State {
                 crate::texture_retry::partial_retry(),
             );
             let again = match partly {
-                Some(mapped) => Some((frame + 1, mapped)),
-                None => (!whole).then_some((frame + obj_retry, 0)),
+                Some((mapped, print, same_mapped)) => Some((frame + 1, mapped, print, same_mapped)),
+                None => (!whole).then_some((frame + obj_retry, 0, 0, false)),
             };
             if again.is_some() {
                 HEAP_TEXTURES_PARTLY[1].fetch_add(1, Ordering::Relaxed);
@@ -2864,7 +2903,7 @@ impl State {
                     let print = current_print(at, len);
                     host.texture_slot_recheck(index, write, frame + 1, (at, len), print, 0, frame);
                 } else {
-                    host.texture_slot_done(index, write, again);
+                    host.texture_slot_done_printed(index, write, again);
                 }
                 continue;
             }
@@ -2896,7 +2935,7 @@ impl State {
                     let print = current_print(at, len);
                     host.texture_slot_recheck(index, write, frame + again_in, (at, len), print, 0, frame);
                 }
-                None => host.texture_slot_done(index, write, again),
+                None => host.texture_slot_done_printed(index, write, again),
             }
         }
     }

@@ -700,6 +700,11 @@ struct Waiting {
     /// the fingerprint it had at the upload, how many looks found it
     /// unchanged, and the frame of the upload. A fingerprint of 0: none.
     checked: (u64, u64, u64, u8, u64),
+    /// Content fingerprint taken at the last partial upload (0 = none), and
+    /// how many same-mapped content-change reuploads have occurred since
+    /// `mapped` last grew (`VICTORY_TEXTURE_PARTIAL_RETRY > 0`).
+    part_print: u64,
+    part_reuploads: u8,
 }
 
 thread_local! {
@@ -731,7 +736,19 @@ impl TextureQueue {
         }
         self.writes += 1;
         let write = self.writes;
-        self.slots.insert(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
+        self.slots.insert(
+            index,
+            Waiting {
+                due,
+                written: frame,
+                write,
+                looks: 0,
+                mapped: 0,
+                checked: (0, 0, 0, 0, 0),
+                part_print: 0,
+                part_reuploads: 0,
+            },
+        );
     }
 
     fn remove(&mut self, index: u32) {
@@ -794,6 +811,15 @@ impl TextureQueue {
         }
     }
 
+    /// Nothing to upload at slot `index` now: looked at again at `due`,
+    /// advancing `looks` by one (`VICTORY_TEXTURE_PARTIAL_RETRY > 0`).
+    fn later_at(&mut self, index: u32, write: u64, due: u64) {
+        if let Some(w) = self.same(index, write) {
+            w.due = due;
+            w.looks = w.looks.saturating_add(1);
+        }
+    }
+
     /// The card has no room for the host copy slot `index` needs: it is
     /// not handed out again before frame `due`, or before the card has
     /// room again ([`TextureQueue::room`]). Nothing else of it changes: it
@@ -827,10 +853,38 @@ impl TextureQueue {
 
     /// Slot `index` was uploaded with `mapped` bytes of its memory there,
     /// not all of it: looked at again from frame `due`.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn partly(&mut self, index: u32, write: u64, due: u64, mapped: u64) {
+        self.partly_printed(index, write, due, mapped, 0, false);
+    }
+
+    /// Like [`Self::partly`], also recording a content fingerprint (`part_print`)
+    /// and bounded same-mapped reupload counter.
+    fn partly_printed(
+        &mut self,
+        index: u32,
+        write: u64,
+        due: u64,
+        mapped: u64,
+        part_print: u64,
+        same_mapped_reupload: bool,
+    ) {
         if let Some(w) = self.same(index, write) {
-            (w.due, w.looks, w.mapped) = (due, 0, mapped.max(1));
+            let new_mapped = mapped.max(1);
+            if same_mapped_reupload {
+                w.part_reuploads = w.part_reuploads.saturating_add(1);
+            } else if new_mapped > w.mapped {
+                w.part_reuploads = 0;
+            }
+            (w.due, w.looks, w.mapped, w.part_print) = (due, 0, new_mapped, part_print);
         }
+    }
+
+    /// Returns `(looks, part_print, part_reuploads)` for partial slot `index`.
+    fn partial_state(&self, index: u32) -> (u8, u64, u8) {
+        self.slots
+            .get(&index)
+            .map_or((0, 0, 0), |w| (w.looks, w.part_print, w.part_reuploads))
     }
 
     /// Slot `index` was uploaded whole from memory `at` (address, bytes)
@@ -840,7 +894,7 @@ impl TextureQueue {
     #[allow(clippy::too_many_arguments)]
     fn recheck(&mut self, index: u32, write: u64, due: u64, at: (u64, u64), print: u64, looks: u8, uploaded: u64) {
         if let Some(w) = self.same(index, write) {
-            (w.due, w.looks, w.mapped) = (due, 1, 0);
+            (w.due, w.looks, w.mapped, w.part_print, w.part_reuploads) = (due, 1, 0, 0, 0);
             w.checked = (at.0, at.1, print, looks, uploaded);
         }
     }
@@ -859,7 +913,19 @@ impl TextureQueue {
         self.writes += 1;
         let write = self.writes;
         let due = self.slots.get(&index).map_or(due, |w| w.due.min(due));
-        self.slots.insert(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
+        self.slots.insert(
+            index,
+            Waiting {
+                due,
+                written: frame,
+                write,
+                looks: 0,
+                mapped: 0,
+                checked: (0, 0, 0, 0, 0),
+                part_print: 0,
+                part_reuploads: 0,
+            },
+        );
     }
 
     /// Bytes of slot `index`'s memory that were mapped at its last upload
@@ -2000,9 +2066,22 @@ impl HostHeap {
     /// that many bytes of its memory there, not all), or not until the
     /// slot is written again.
     pub(crate) fn texture_slot_done(&self, index: u32, write: u64, again: Option<(u64, u64)>) {
+        self.texture_slot_done_printed(index, write, again.map(|(due, mapped)| (due, mapped, 0, false)));
+    }
+
+    /// Like [`Self::texture_slot_done`], carrying an optional partial-upload
+    /// content fingerprint and whether this upload was a same-mapped reupload.
+    pub(crate) fn texture_slot_done_printed(
+        &self,
+        index: u32,
+        write: u64,
+        again: Option<(u64, u64, u64, bool)>,
+    ) {
         let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
         match again {
-            Some((frame, mapped)) => textures.partly(index, write, frame, mapped),
+            Some((frame, mapped, print, same_mapped)) => {
+                textures.partly_printed(index, write, frame, mapped, print, same_mapped);
+            }
             None => textures.done(index, write),
         }
     }
@@ -2034,6 +2113,21 @@ impl HostHeap {
     pub(crate) fn texture_slot_later(&self, index: u32, write: u64, frame: u64, most: u64) {
         let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
         textures.later(index, write, frame, most);
+    }
+
+    /// Nothing to upload at title slot `index` now: looked at again at `due`
+    /// (`VICTORY_TEXTURE_PARTIAL_RETRY > 0`).
+    pub(crate) fn texture_slot_later_at(&self, index: u32, write: u64, due: u64) {
+        let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        textures.later_at(index, write, due);
+    }
+
+    /// Returns `(looks, part_print, part_reuploads)` for partial slot `index`.
+    pub(crate) fn texture_slot_partial_state(&self, index: u32) -> (u8, u64, u8) {
+        self.textures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .partial_state(index)
     }
 
     /// See [`TextureQueue::hold`]. When `VICTORY_KEEP_SHOWN > 0` and the slot

@@ -3137,6 +3137,38 @@ pub(crate) fn placed_bytes(desc: &[u32; 14]) -> Option<u64> {
     footprint(&d).map(|f| f.size)
 }
 
+/// The bytes of title memory that staging actually reads for a placed texture
+/// (`VICTORY_TEXTURE_DROP_MIPS` crops single-slice 2D textures to the prefix
+/// holding their retained host mips). Matches [`crate::texture::staging_layout`]
+/// so `TextureQueue` does not treat textures whose only unmapped pages lie in
+/// dropped mips as permanently `in_part`.
+#[cfg(windows)]
+pub(crate) fn placed_retained_bytes(desc: &[u32; 14]) -> Option<u64> {
+    // SAFETY: 56 bytes in the description's layout.
+    let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+    if d.dimension == BUFFER {
+        return None;
+    }
+    let drop = drop_levels(&d);
+    if drop > 0
+        && let Some(t) = texture_layout(&d)
+        && let [plane] = &t.planes[..]
+        && plane.layout.desc.dimension == texture::Dimension::Tex2d
+        && plane.layout.slices == 1
+        && let Some(last_dropped) = plane.layout.mips.get(drop as usize - 1)
+    {
+        let bytes = if last_dropped.tail.is_some() {
+            plane.layout.alignment
+        } else {
+            last_dropped.offset
+        };
+        if bytes > 0 {
+            return Some(bytes);
+        }
+    }
+    footprint(&d).map(|f| f.size)
+}
+
 /// Whether a placed resource description is a linear single-mip 2D `R8_UNORM` or
 /// `R8G8_UNORM` movie plane that Bink2 updates in place without rewriting descriptors.
 #[cfg(windows)]

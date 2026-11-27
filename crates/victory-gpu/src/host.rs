@@ -11665,10 +11665,18 @@ impl Meter {
                 let rescued = crate::texture_retry::NO_WAIT_FALLBACK[0].load(Ordering::Relaxed);
                 let still_zero = crate::texture_retry::NO_WAIT_FALLBACK[1].load(Ordering::Relaxed);
                 let fast_retries = crate::texture_retry::PARTIAL_FAST_RETRIES.load(Ordering::Relaxed);
-                if rescued + still_zero + fast_retries > 0 {
+                let queue_fast =
+                    crate::texture_retry::QUEUE_PARTIAL_FAST_RETRIES.load(Ordering::Relaxed);
+                let queue_same =
+                    crate::texture_retry::QUEUE_PARTIAL_REUPLOAD_SAME_MAPPED.load(Ordering::Relaxed);
+                let queue_relaxed =
+                    crate::texture_retry::QUEUE_PARTIAL_RELAXED.load(Ordering::Relaxed);
+                if rescued + still_zero + fast_retries + queue_fast + queue_same + queue_relaxed > 0 {
                     tracing::info!(
                         "partial texture recovery (VICTORY_TEXTURE_NO_WAIT_MAPPED={}, VICTORY_TEXTURE_PARTIAL_RETRY={}), since the start: \
-                         copy_mapped rescued {rescued} never-filled textures ({still_zero} still all-zero), {fast_retries} fast partial retries (<30f)",
+                         copy_mapped rescued {rescued} never-filled textures ({still_zero} still all-zero), \
+                         {fast_retries} staging fast retries (<30f), \
+                         {queue_fast} queue fast retries ({queue_same} same-mapped content reuploads, {queue_relaxed} relaxed to backoff)",
                         u8::from(crate::texture_retry::no_wait_mapped()),
                         crate::texture_retry::partial_retry(),
                     );
