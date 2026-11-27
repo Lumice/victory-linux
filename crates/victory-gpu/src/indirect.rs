@@ -484,7 +484,7 @@ fn clamp_into(
     spread: bool,
 ) -> bool {
     let before = list.indirect_state(dst);
-    let recorded = record_clamp_with(c, &list.list, (dst, before), budget, src, count, spec, ahead, spread);
+    let recorded = record_clamp_with(c, &list.list, Some(list), (dst, before), budget, src, count, spec, ahead, spread);
     if recorded {
         list.indirect_readable(dst);
     }
@@ -508,7 +508,7 @@ fn record_clamp_as(
     spec: (u32, u32, u32),
     ahead: bool,
 ) -> bool {
-    record_clamp_with(c, l, dst, budget, src, count, spec, ahead, false)
+    record_clamp_with(c, l, None, dst, budget, src, count, spec, ahead, false)
 }
 
 /// [`record_clamp_as`]; `spread`: dispatch records past 65,535 groups in x
@@ -518,6 +518,7 @@ fn record_clamp_as(
 fn record_clamp_with(
     c: &Clamp,
     l: &ID3D12GraphicsCommandList,
+    host: Option<&HostList>,
     (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
     budget: u64,
     (src, src_offset): (&ID3D12Resource, u64),
@@ -608,6 +609,10 @@ fn record_clamp_with(
         ),
     ];
     let skip = usize::from(!waits);
+    // The card meter's sample of clamps (`VICTORY_CARD_METER_CLAMPS`): a
+    // timestamp before the first barrier and one after the second, nothing
+    // else recorded differently.
+    let timed = crate::cardmeter::clamp_begin(l);
     unsafe {
         // Earlier shader writes (the title's argument and count passes) first.
         l.ResourceBarrier(&first[skip..]);
@@ -640,6 +645,10 @@ fn record_clamp_with(
             }
         }
         l.ResourceBarrier(&second[skip..]);
+    }
+    match host {
+        Some(list) => list.end_meter_deferred(timed),
+        None => crate::cardmeter::end(l, timed),
     }
     true
 }
@@ -1575,6 +1584,7 @@ void main() {
         assert!(record_clamp_with(
             &warp.clamp,
             &warp.list,
+            None,
             (&dst_buf, D3D12_RESOURCE_STATE_COMMON),
             budget_gpu,
             (&src_buf, 0),

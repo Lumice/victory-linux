@@ -484,6 +484,11 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[9] = most().to_bits();
     words[10] = air().to_bits();
     let l = &list.list;
+    // End any open per-pipeline card-meter span before replacing the PSO so
+    // ambient passes are timed only under `Kind::Ambient`, not charged to the
+    // title's preceding compute shader.
+    list.end_pipeline_meter();
+    let timed = crate::cardmeter::begin(l, crate::cardmeter::Kind::Ambient(role));
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
     // these views need; buffers the list keeps.
@@ -518,6 +523,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             }
         }
     }
+    list.end_meter_deferred(timed);
     true
 }
 

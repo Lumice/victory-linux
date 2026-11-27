@@ -855,6 +855,9 @@ pub(crate) struct HostList {
     /// With `crate::cardmeter::pipelines`: the pair of the pipeline bound
     /// last, open until the next one is bound or the list closes.
     pipeline_meter: AtomicU32,
+    /// Card-meter timestamp pairs ended on this list whose `ResolveQueryData`
+    /// is deferred until `HostList::close` (avoids mid-list render-pass breaks).
+    meter_resolves: Mutex<Vec<u32>>,
     /// The records its draws read from slots that its prelude fills
     /// (`crate::indirect::gather`).
     gather: Mutex<Gather>,
@@ -4069,6 +4072,7 @@ impl Host {
                 _alive: Counted::new(),
                 meter: AtomicU32::new(u32::MAX),
                 pipeline_meter: AtomicU32::new(u32::MAX),
+                meter_resolves: Mutex::default(),
                 gather: Mutex::default(),
                 #[cfg(feature = "diagnostics")]
                 notes: Mutex::default(),
@@ -6280,12 +6284,20 @@ impl HostList {
                 )]);
             }
         }
-        crate::cardmeter::end(&self.list, crate::cardmeter::Span::from_raw(self.pipeline_meter.swap(u32::MAX, Ordering::Relaxed)));
-        crate::cardmeter::end_named(
-            &self.list,
-            crate::cardmeter::Span::from_raw(self.meter.swap(u32::MAX, Ordering::Relaxed)),
-            &self.pipelines.lock().unwrap_or_else(|e| e.into_inner()),
-        );
+        self.end_pipeline_meter();
+        let list_span = crate::cardmeter::Span::from_raw(self.meter.swap(u32::MAX, Ordering::Relaxed));
+        if list_span.raw() != u32::MAX {
+            crate::cardmeter::end_named_only(
+                &self.list,
+                list_span,
+                &self.pipelines.lock().unwrap_or_else(|e| e.into_inner()),
+            );
+            self.defer_meter_resolve(list_span);
+        }
+        if crate::cardmeter::on() {
+            let mut resolves = self.meter_resolves.lock().unwrap_or_else(|e| e.into_inner());
+            crate::cardmeter::resolve_spans(&self.list, &mut resolves);
+        }
         #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
             let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
@@ -6344,6 +6356,10 @@ impl HostList {
         };
         if let Err(e) = reset {
             fail(format_args!("a host command list did not reset ({e})"));
+        }
+        self.pipeline_meter.store(u32::MAX, Ordering::Relaxed);
+        if crate::cardmeter::on() {
+            self.meter_resolves.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
         self.meter
             .store(crate::cardmeter::begin(&self.list, crate::cardmeter::Kind::Lists).raw(), Ordering::Relaxed);
@@ -6706,11 +6722,22 @@ impl HostList {
         else {
             fail(format_args!("no host list for a state prelude"));
         };
+        let mut prelude_flags = 0u8;
+        if gathered {
+            prelude_flags |= crate::cardmeter::PRELUDE_GATHERS;
+        }
+        if !aliases.is_empty() {
+            prelude_flags |= crate::cardmeter::PRELUDE_ALIASES;
+        }
+        if !syncs.is_empty() {
+            prelude_flags |= crate::cardmeter::PRELUDE_SYNCS;
+        }
         // SAFETY: the prelude is not executing (every submission is waited
         // for); the textures are live.
         let recorded = unsafe {
             allocator.Reset().and_then(|()| {
                 list.Reset(allocator, None)?;
+                let timed = crate::cardmeter::begin(list, crate::cardmeter::Kind::Prelude(prelude_flags));
                 if !to_copy.is_empty() {
                     list.ResourceBarrier(&to_copy);
                 }
@@ -6735,6 +6762,7 @@ impl HostList {
                 for (from, to, through) in &aliases {
                     crate::texture::record_alias(list, from, to, through);
                 }
+                crate::cardmeter::end(list, timed);
                 list.Close()
             })
         };
@@ -6878,6 +6906,32 @@ impl HostList {
             && self.twins.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
+    /// Queues a card-meter timestamp pair ended on this list to be resolved in
+    /// a coalesced batch at `HostList::close`.
+    fn defer_meter_resolve(&self, span: crate::cardmeter::Span) {
+        if span.raw() != u32::MAX {
+            self.meter_resolves.lock().unwrap_or_else(|e| e.into_inner()).push(span.raw());
+        }
+    }
+
+    /// Writes the closing timestamp for a card-meter sub-span on this list and
+    /// defers its `ResolveQueryData` until `HostList::close`.
+    pub(crate) fn end_meter_deferred(&self, span: crate::cardmeter::Span) {
+        if span.raw() != u32::MAX {
+            crate::cardmeter::end_only(&self.list, span);
+            self.defer_meter_resolve(span);
+        }
+    }
+
+    /// Closes any open per-pipeline card-meter span on this list (resolved at
+    /// `HostList::close`). Called on pipeline switches, list close, and before
+    /// `crate::ambient::after` replaces the bound PSO so ambient passes are not
+    /// billed to the preceding title shader.
+    pub(crate) fn end_pipeline_meter(&self) {
+        let prev = crate::cardmeter::Span::from_raw(self.pipeline_meter.swap(u32::MAX, Ordering::Relaxed));
+        self.end_meter_deferred(prev);
+    }
+
     /// Notes a pipeline the list binds; called where it is bound.
     pub(crate) fn used_pipeline(&self, name: &str) {
         {
@@ -6888,7 +6942,7 @@ impl HostList {
         }
         if crate::cardmeter::pipelines() {
             // The pipeline before it ends here on the card's clock.
-            crate::cardmeter::end(&self.list, crate::cardmeter::Span::from_raw(self.pipeline_meter.swap(u32::MAX, Ordering::Relaxed)));
+            self.end_pipeline_meter();
             self.pipeline_meter.store(crate::cardmeter::begin_named(&self.list, name).raw(), Ordering::Relaxed);
         }
     }
