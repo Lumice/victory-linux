@@ -17,9 +17,15 @@
 //!   bisect matching either a 32-hex pipeline key (or 16-hex prefix) or a
 //!   16-hex stage shader hash. `@n` skips only the 0-based `n`-th draw of that
 //!   rule within each frame.
+//! - `VICTORY_CULL_NONE=0|1|rectlist`: disables face culling on all graphics
+//!   and mesh pipelines (`1`/`all`), only console `RECTLIST` pipelines
+//!   (`rectlist`, PSO topology 19), or none (`0`/`off`, default).
 //! - `VICTORY_CULL_NONE_ONLY=<hash>,...` (or `none`): when set and non-empty,
-//!   overrides global `VICTORY_CULL_NONE` and forces `D3D12_CULL_MODE_NONE`
-//!   only on matching pipelines/shaders.
+//!   overrides `VICTORY_CULL_NONE` and forces `D3D12_CULL_MODE_NONE` only on
+//!   matching pipelines/shaders.
+//! - `VICTORY_FLIP_FRONT_FACE=0|1|mesh|vertex|<hash>,...`: opt-in winding
+//!   diagnostic that inverts `FrontCounterClockwise` on matching pipelines
+//!   (default off).
 //! - `VICTORY_SHADER_OVERRIDE_DIR=<dir>`: replaces translated DXIL bytecode
 //!   for any shader whose hash matches a file in `<dir>`
 //!   (`<hash>.<stage>.dxil`, `<hash>.dxil`, `<hash>.<stage>`, or `<hash>`)
@@ -313,8 +319,65 @@ pub(crate) fn check_skip(
 }
 
 // ---------------------------------------------------------------------------
-// 4. Selective CULL_NONE (`VICTORY_CULL_NONE_ONLY`)
+// 4. Scoped CULL_NONE (`VICTORY_CULL_NONE`, `VICTORY_CULL_NONE_ONLY`) and
+//    winding flip (`VICTORY_FLIP_FRONT_FACE`)
 // ---------------------------------------------------------------------------
+
+/// Console `D3D12_PRIMITIVE_TOPOLOGY_TYPE` value for Xbox `RECTLIST`
+/// (`DI_PT_RECTLIST`, lowered to triangles via `rect_list_gs` or CPU
+/// `expand_rects`). Console hardware never face-culls rect lists.
+pub(crate) const PSO_TOPOLOGY_RECTANGLES: i32 = 19;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CullNoneMode {
+    /// Keep the title's `RasterizerState.CullMode` on every pipeline.
+    Off,
+    /// Force `D3D12_CULL_MODE_NONE` only on console `RECTLIST` graphics
+    /// pipelines (`!is_mesh && pso_topology == 19`).
+    RectList,
+    /// Force `D3D12_CULL_MODE_NONE` on all graphics and mesh pipelines
+    /// (legacy `VICTORY_CULL_NONE=1`).
+    All,
+}
+
+impl CullNoneMode {
+    pub(crate) fn applies_to(self, is_mesh: bool, pso_topology: i32) -> bool {
+        match self {
+            Self::Off => false,
+            Self::RectList => !is_mesh && pso_topology == PSO_TOPOLOGY_RECTANGLES,
+            Self::All => true,
+        }
+    }
+}
+
+/// Parses `VICTORY_CULL_NONE`. Returns `Err(trimmed)` on unrecognized tokens.
+pub(crate) fn parse_cull_none_mode(raw: Option<&str>) -> Result<CullNoneMode, &str> {
+    let Some(s) = raw.map(str::trim) else {
+        return Ok(CullNoneMode::Off);
+    };
+    if s.is_empty()
+        || s == "0"
+        || s.eq_ignore_ascii_case("off")
+        || s.eq_ignore_ascii_case("false")
+        || s.eq_ignore_ascii_case("none")
+    {
+        return Ok(CullNoneMode::Off);
+    }
+    if s.eq_ignore_ascii_case("rectlist")
+        || s.eq_ignore_ascii_case("rect")
+        || s.eq_ignore_ascii_case("rects")
+    {
+        return Ok(CullNoneMode::RectList);
+    }
+    if s == "1"
+        || s.eq_ignore_ascii_case("all")
+        || s.eq_ignore_ascii_case("on")
+        || s.eq_ignore_ascii_case("true")
+    {
+        return Ok(CullNoneMode::All);
+    }
+    Err(s)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CullNonePolicy {
@@ -364,13 +427,9 @@ pub(crate) fn cull_none_applies_with(
     }
 }
 
-pub(crate) fn cull_none_applies(
-    global_cull_none: bool,
-    pipeline_key: &str,
-    stage_hashes: &[&str],
-) -> bool {
+pub(crate) fn cull_none_only_policy() -> &'static CullNonePolicy {
     static POLICY: OnceLock<CullNonePolicy> = OnceLock::new();
-    let policy = POLICY.get_or_init(|| {
+    POLICY.get_or_init(|| {
         let raw = std::env::var("VICTORY_CULL_NONE_ONLY").ok();
         let p = parse_cull_none_only(raw.as_deref());
         if let CullNonePolicy::Only(ref set) = p {
@@ -383,8 +442,155 @@ pub(crate) fn cull_none_applies(
             );
         }
         p
-    });
-    cull_none_applies_with(policy, global_cull_none, pipeline_key, stage_hashes)
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FlipFrontFacePolicy {
+    /// Default: keep the title's `FrontCounterClockwise`.
+    Off,
+    /// Invert `FrontCounterClockwise` on every graphics and mesh pipeline.
+    All,
+    /// Invert `FrontCounterClockwise` only on mesh (`MS` / `MS+PS`) pipelines.
+    Mesh,
+    /// Invert `FrontCounterClockwise` only on vertex (`VS` / `VS+PS`) pipelines.
+    Vertex,
+    /// Invert `FrontCounterClockwise` only on listed 16- or 32-hex hashes.
+    Only(HashSet<String>),
+}
+
+pub(crate) fn parse_flip_front_face(raw: Option<&str>) -> FlipFrontFacePolicy {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return FlipFrontFacePolicy::Off;
+    };
+    if s == "0"
+        || s.eq_ignore_ascii_case("off")
+        || s.eq_ignore_ascii_case("false")
+        || s.eq_ignore_ascii_case("none")
+    {
+        return FlipFrontFacePolicy::Off;
+    }
+    if s == "1"
+        || s.eq_ignore_ascii_case("all")
+        || s.eq_ignore_ascii_case("on")
+        || s.eq_ignore_ascii_case("true")
+    {
+        return FlipFrontFacePolicy::All;
+    }
+    if s.eq_ignore_ascii_case("mesh") || s.eq_ignore_ascii_case("ms") {
+        return FlipFrontFacePolicy::Mesh;
+    }
+    if s.eq_ignore_ascii_case("vertex") || s.eq_ignore_ascii_case("vs") {
+        return FlipFrontFacePolicy::Vertex;
+    }
+    let mut set = HashSet::new();
+    for token in s.split(|c: char| c.is_ascii_whitespace() || matches!(c, ',' | ';')) {
+        if token.is_empty() {
+            continue;
+        }
+        if let Some(h) = parse_hex_hash(token) {
+            set.insert(h);
+        } else {
+            tracing::warn!(
+                token,
+                "VICTORY_FLIP_FRONT_FACE expects 0|1|mesh|vertex or 16-/32-digit hex hashes"
+            );
+        }
+    }
+    if set.is_empty() {
+        FlipFrontFacePolicy::Off
+    } else {
+        FlipFrontFacePolicy::Only(set)
+    }
+}
+
+pub(crate) fn flip_front_face_applies_with(
+    policy: &FlipFrontFacePolicy,
+    is_mesh: bool,
+    pipeline_key: &str,
+    stage_hashes: &[&str],
+) -> bool {
+    match policy {
+        FlipFrontFacePolicy::Off => false,
+        FlipFrontFacePolicy::All => true,
+        FlipFrontFacePolicy::Mesh => is_mesh,
+        FlipFrontFacePolicy::Vertex => !is_mesh,
+        FlipFrontFacePolicy::Only(set) => set
+            .iter()
+            .any(|h| hash_matches(h, pipeline_key, stage_hashes)),
+    }
+}
+
+pub(crate) fn flip_front_face_policy() -> &'static FlipFrontFacePolicy {
+    static POLICY: OnceLock<FlipFrontFacePolicy> = OnceLock::new();
+    POLICY.get_or_init(|| {
+        let raw = std::env::var("VICTORY_FLIP_FRONT_FACE").ok();
+        let p = parse_flip_front_face(raw.as_deref());
+        if p != FlipFrontFacePolicy::Off {
+            tracing::info!(
+                policy = ?p,
+                "VICTORY_FLIP_FRONT_FACE active: inverting FrontCounterClockwise on matching pipelines"
+            );
+        }
+        p
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RasterOverrides {
+    pub(crate) disable_cull: bool,
+    pub(crate) flip_front_face: bool,
+}
+
+impl RasterOverrides {
+    /// Appends pipeline-library cache-key suffixes so overridden PSOs never
+    /// alias unmodified PSOs in `host-pipelines.bin`.
+    pub(crate) fn append_cache_suffix(self, state: &mut String) {
+        if self.disable_cull {
+            state.push_str("+cull0");
+        }
+        if self.flip_front_face {
+            state.push_str("+flipff");
+        }
+    }
+}
+
+pub(crate) fn resolve_raster_overrides(
+    cull_mode: CullNoneMode,
+    cull_only: &CullNonePolicy,
+    flip_policy: &FlipFrontFacePolicy,
+    is_mesh: bool,
+    pso_topology: i32,
+    pipeline_key: &str,
+    stage_hashes: &[&str],
+) -> RasterOverrides {
+    let default_disable_cull = cull_mode.applies_to(is_mesh, pso_topology);
+    let disable_cull =
+        cull_none_applies_with(cull_only, default_disable_cull, pipeline_key, stage_hashes);
+    let flip_front_face =
+        flip_front_face_applies_with(flip_policy, is_mesh, pipeline_key, stage_hashes);
+    RasterOverrides {
+        disable_cull,
+        flip_front_face,
+    }
+}
+
+pub(crate) fn raster_overrides(
+    cull_mode: CullNoneMode,
+    is_mesh: bool,
+    pso_topology: i32,
+    pipeline_key: &str,
+    stage_hashes: &[&str],
+) -> RasterOverrides {
+    resolve_raster_overrides(
+        cull_mode,
+        cull_none_only_policy(),
+        flip_front_face_policy(),
+        is_mesh,
+        pso_topology,
+        pipeline_key,
+        stage_hashes,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -530,7 +736,9 @@ pub(crate) struct RasterMeta {
     pub(crate) cull_mode: i32,
     pub(crate) effective_cull_mode: i32,
     pub(crate) front_ccw: bool,
+    pub(crate) effective_front_ccw: bool,
     pub(crate) cull_none_applied: bool,
+    pub(crate) front_face_flipped: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -914,8 +1122,8 @@ impl DrawRecord {
                 push_json_str(&mut s, cull_mode_name(r.effective_cull_mode));
                 let _ = write!(
                     s,
-                    ",\"front_ccw\":{},\"cull_none_applied\":{}}}",
-                    r.front_ccw, r.cull_none_applied
+                    ",\"front_ccw\":{},\"effective_front_ccw\":{},\"cull_none_applied\":{},\"front_face_flipped\":{}}}",
+                    r.front_ccw, r.effective_front_ccw, r.cull_none_applied, r.front_face_flipped
                 );
             }
         }
@@ -1003,6 +1211,14 @@ impl DrawRecord {
             (None, None) => "-".to_owned(),
         };
         let raster = match &self.raster {
+            Some(r) if r.front_face_flipped => format!(
+                "cull={}->{} ccw={}->{} ovr={} flip=true",
+                cull_mode_name(r.cull_mode),
+                cull_mode_name(r.effective_cull_mode),
+                r.front_ccw,
+                r.effective_front_ccw,
+                r.cull_none_applied
+            ),
             Some(r) => format!(
                 "cull={}->{} ccw={} ovr={}",
                 cull_mode_name(r.cull_mode),
@@ -2438,6 +2654,155 @@ mod tests {
     }
 
     #[test]
+    fn cull_none_mode_parses_off_rectlist_and_all() {
+        assert_eq!(parse_cull_none_mode(None), Ok(CullNoneMode::Off));
+        assert_eq!(parse_cull_none_mode(Some("")), Ok(CullNoneMode::Off));
+        assert_eq!(parse_cull_none_mode(Some("0")), Ok(CullNoneMode::Off));
+        assert_eq!(parse_cull_none_mode(Some("off")), Ok(CullNoneMode::Off));
+        assert_eq!(parse_cull_none_mode(Some("none")), Ok(CullNoneMode::Off));
+        assert_eq!(parse_cull_none_mode(Some("false")), Ok(CullNoneMode::Off));
+
+        assert_eq!(parse_cull_none_mode(Some("rectlist")), Ok(CullNoneMode::RectList));
+        assert_eq!(parse_cull_none_mode(Some(" RECTLIST ")), Ok(CullNoneMode::RectList));
+        assert_eq!(parse_cull_none_mode(Some("rect")), Ok(CullNoneMode::RectList));
+        assert_eq!(parse_cull_none_mode(Some("rects")), Ok(CullNoneMode::RectList));
+
+        assert_eq!(parse_cull_none_mode(Some("1")), Ok(CullNoneMode::All));
+        assert_eq!(parse_cull_none_mode(Some("all")), Ok(CullNoneMode::All));
+        assert_eq!(parse_cull_none_mode(Some("true")), Ok(CullNoneMode::All));
+        assert_eq!(parse_cull_none_mode(Some("on")), Ok(CullNoneMode::All));
+
+        assert_eq!(parse_cull_none_mode(Some("rectilst")), Err("rectilst"));
+    }
+
+    #[test]
+    fn cull_none_mode_scopes_rectlist_only_to_non_mesh_topology_19() {
+        const TRIANGLE: i32 = 3;
+        const QUADS: i32 = 32;
+        assert!(!CullNoneMode::Off.applies_to(false, PSO_TOPOLOGY_RECTANGLES));
+        assert!(!CullNoneMode::Off.applies_to(false, TRIANGLE));
+        assert!(!CullNoneMode::Off.applies_to(true, TRIANGLE));
+
+        // RectList applies exclusively to non-mesh RECTLIST (topology 19) PSOs.
+        assert!(CullNoneMode::RectList.applies_to(false, PSO_TOPOLOGY_RECTANGLES));
+        assert!(!CullNoneMode::RectList.applies_to(true, PSO_TOPOLOGY_RECTANGLES));
+        assert!(!CullNoneMode::RectList.applies_to(false, TRIANGLE));
+        assert!(!CullNoneMode::RectList.applies_to(true, TRIANGLE));
+        assert!(!CullNoneMode::RectList.applies_to(false, QUADS));
+
+        // Legacy All applies to every graphics and mesh PSO.
+        assert!(CullNoneMode::All.applies_to(false, PSO_TOPOLOGY_RECTANGLES));
+        assert!(CullNoneMode::All.applies_to(false, TRIANGLE));
+        assert!(CullNoneMode::All.applies_to(true, TRIANGLE));
+    }
+
+    #[test]
+    fn flip_front_face_and_raster_overrides_resolve_independently() {
+        assert_eq!(parse_flip_front_face(None), FlipFrontFacePolicy::Off);
+        assert_eq!(parse_flip_front_face(Some("0")), FlipFrontFacePolicy::Off);
+        assert_eq!(parse_flip_front_face(Some("off")), FlipFrontFacePolicy::Off);
+        assert_eq!(parse_flip_front_face(Some("1")), FlipFrontFacePolicy::All);
+        assert_eq!(parse_flip_front_face(Some("mesh")), FlipFrontFacePolicy::Mesh);
+        assert_eq!(parse_flip_front_face(Some("vertex")), FlipFrontFacePolicy::Vertex);
+        assert_eq!(parse_flip_front_face(Some("not-a-hash")), FlipFrontFacePolicy::Off);
+
+        let flip_hashes = parse_flip_front_face(Some("0123456789abcdef"));
+        let p_rect = "ad4724939f988a4e209fcf3e24eef61b";
+        let p_mesh = "0123456789abcdef9999999999999999";
+
+        // VICTORY_CULL_NONE=rectlist + VICTORY_FLIP_FRONT_FACE=0:
+        // RECTLIST gets disable_cull=true; MS TRIANGLE gets disable_cull=false.
+        let rect_ov = resolve_raster_overrides(
+            CullNoneMode::RectList,
+            &CullNonePolicy::Default,
+            &FlipFrontFacePolicy::Off,
+            false,
+            PSO_TOPOLOGY_RECTANGLES,
+            p_rect,
+            &["58d926085fca4999"],
+        );
+        assert_eq!(
+            rect_ov,
+            RasterOverrides {
+                disable_cull: true,
+                flip_front_face: false,
+            }
+        );
+        let mesh_ov = resolve_raster_overrides(
+            CullNoneMode::RectList,
+            &CullNonePolicy::Default,
+            &FlipFrontFacePolicy::Off,
+            true,
+            3,
+            p_mesh,
+            &["ef5409053e14aa82"],
+        );
+        assert_eq!(
+            mesh_ov,
+            RasterOverrides {
+                disable_cull: false,
+                flip_front_face: false,
+            }
+        );
+
+        // VICTORY_CULL_NONE_ONLY overrides VICTORY_CULL_NONE=rectlist while
+        // VICTORY_FLIP_FRONT_FACE acts independently on its own target set.
+        let only_none = parse_cull_none_only(Some("none"));
+        assert_eq!(
+            resolve_raster_overrides(
+                CullNoneMode::RectList,
+                &only_none,
+                &FlipFrontFacePolicy::Mesh,
+                false,
+                PSO_TOPOLOGY_RECTANGLES,
+                p_rect,
+                &["58d926085fca4999"],
+            ),
+            RasterOverrides {
+                disable_cull: false,
+                flip_front_face: false,
+            }
+        );
+        let both_ov = resolve_raster_overrides(
+            CullNoneMode::All,
+            &CullNonePolicy::Default,
+            &flip_hashes,
+            true,
+            3,
+            p_mesh,
+            &["ef5409053e14aa82"],
+        );
+        assert_eq!(
+            both_ov,
+            RasterOverrides {
+                disable_cull: true,
+                flip_front_face: true,
+            }
+        );
+
+        // Cache key suffixes differentiate every override combination.
+        let mut s_plain = "state".to_owned();
+        mesh_ov.append_cache_suffix(&mut s_plain);
+        assert_eq!(s_plain, "state");
+
+        let mut s_cull = "state".to_owned();
+        rect_ov.append_cache_suffix(&mut s_cull);
+        assert_eq!(s_cull, "state+cull0");
+
+        let mut s_flip = "state".to_owned();
+        RasterOverrides {
+            disable_cull: false,
+            flip_front_face: true,
+        }
+        .append_cache_suffix(&mut s_flip);
+        assert_eq!(s_flip, "state+flipff");
+
+        let mut s_both = "state".to_owned();
+        both_ov.append_cache_suffix(&mut s_both);
+        assert_eq!(s_both, "state+cull0+flipff");
+    }
+
+    #[test]
     fn shader_override_loader_prefers_stage_specific_dxil() {
         let dir = tempfile::tempdir().unwrap();
         let h = "0123456789abcdef";
@@ -2554,7 +2919,9 @@ mod tests {
                 cull_mode: 3,
                 effective_cull_mode: 1,
                 front_ccw: true,
+                effective_front_ccw: true,
                 cull_none_applied: true,
+                front_face_flipped: false,
             }),
             vertex_buffers: vec![VbRange {
                 slot: 0,

@@ -503,6 +503,7 @@ pub(crate) struct Input {
 /// The console's own primitive topology types.
 const RECTANGLES: i32 = 19;
 const QUADS: i32 = 32;
+const _: () = assert!(RECTANGLES == crate::drawdebug::PSO_TOPOLOGY_RECTANGLES);
 
 /// Whether the title's root SRVs are bound as one-view tables of the
 /// buffer's host copy, whose reads past its end return zeros, rather than
@@ -908,23 +909,29 @@ impl HostPipeline {
         } else {
             false
         };
-        let disable_cull =
-            crate::drawdebug::cull_none_applies(cull_none(), &pipeline_key, &stage_hashes);
+        let is_mesh = mesh.is_some();
+        let raster_overrides = crate::drawdebug::raster_overrides(
+            cull_none_mode(),
+            is_mesh,
+            g.topology.0,
+            &pipeline_key,
+            &stage_hashes,
+        );
         let mut state = g.describe();
-        if disable_cull {
-            state.push_str("+cull0");
-        }
+        raster_overrides.append_cache_suffix(&mut state);
         let rt_formats: Vec<i32> = g.targets.RTFormats
             [..g.targets.NumRenderTargets.min(8) as usize]
             .iter()
             .map(|f| f.0)
             .collect();
-        let effective_rasterizer = rasterizer_for(g.rasterizer, disable_cull);
+        let effective_rasterizer = rasterizer_for(g.rasterizer, raster_overrides);
         let raster_meta = crate::drawdebug::RasterMeta {
             cull_mode: g.rasterizer.CullMode.0,
             effective_cull_mode: effective_rasterizer.CullMode.0,
             front_ccw: g.rasterizer.FrontCounterClockwise.as_bool(),
-            cull_none_applied: disable_cull,
+            effective_front_ccw: effective_rasterizer.FrontCounterClockwise.as_bool(),
+            cull_none_applied: raster_overrides.disable_cull,
+            front_face_flipped: raster_overrides.flip_front_face,
         };
         if let Some(ms) = mesh {
             // A mesh program whose outputs pass D3D12's 32 KiB is linked with this pixel
@@ -960,7 +967,7 @@ impl HostPipeline {
                 ps_code,
                 g,
                 depth_bounds,
-                disable_cull,
+                effective_rasterizer,
                 &name,
             ) {
                 Ok(pso) => pso,
@@ -1013,9 +1020,9 @@ impl HostPipeline {
                 Err(e) => tracing::warn!(error = %e, ?shaders, "no rectangle geometry stage"),
             }
         }
-        // Diagnostic: make every pipeline (or those in `VICTORY_CULL_NONE_ONLY`)
-        // draw both faces (`VICTORY_CULL_NONE=1`), to tell a winding/cull loss
-        // (a whole mesh gone) from a shading one.
+        // Apply scoped CULL_NONE (`VICTORY_CULL_NONE=rectlist|1` or
+        // `VICTORY_CULL_NONE_ONLY`) and optional winding flip
+        // (`VICTORY_FLIP_FRONT_FACE`).
         let rasterizer = effective_rasterizer;
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             // SAFETY: a borrowed pointer the description never releases.
@@ -1313,30 +1320,51 @@ fn linked(
 /// "already exists"). The translation makes triangle mesh shaders only
 /// (`mesh_prologue` refuses others), and the debug layer wants the two to
 /// agree (1323).
-fn cull_none_from(value: Option<&std::ffi::OsStr>) -> bool {
-    value.is_some_and(|v| !v.is_empty() && v != "0")
+fn cull_none_mode_from(value: Option<&std::ffi::OsStr>) -> crate::drawdebug::CullNoneMode {
+    match crate::drawdebug::parse_cull_none_mode(value.and_then(|v| v.to_str())) {
+        Ok(mode) => mode,
+        Err(bad) => {
+            tracing::warn!(
+                value = bad,
+                "unrecognized VICTORY_CULL_NONE value (expected 0|1|rectlist); keeping title CullMode"
+            );
+            crate::drawdebug::CullNoneMode::Off
+        }
+    }
 }
 
-fn cull_none() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = cull_none_from(std::env::var_os("VICTORY_CULL_NONE").as_deref());
-        if on {
-            tracing::info!("VICTORY_CULL_NONE active: forcing D3D12_CULL_MODE_NONE on graphics and mesh pipelines");
+fn cull_none_mode() -> crate::drawdebug::CullNoneMode {
+    static MODE: std::sync::OnceLock<crate::drawdebug::CullNoneMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = cull_none_mode_from(std::env::var_os("VICTORY_CULL_NONE").as_deref());
+        match mode {
+            crate::drawdebug::CullNoneMode::Off => {}
+            crate::drawdebug::CullNoneMode::RectList => {
+                tracing::info!(
+                    "VICTORY_CULL_NONE=rectlist active: forcing D3D12_CULL_MODE_NONE only on RECTLIST pipelines (topology 19)"
+                );
+            }
+            crate::drawdebug::CullNoneMode::All => {
+                tracing::info!(
+                    "VICTORY_CULL_NONE active: forcing D3D12_CULL_MODE_NONE on graphics and mesh pipelines"
+                );
+            }
         }
-        on
+        mode
     })
 }
 
-fn rasterizer_for(rasterizer: D3D12_RASTERIZER_DESC, disable_cull: bool) -> D3D12_RASTERIZER_DESC {
-    if disable_cull {
-        D3D12_RASTERIZER_DESC {
-            CullMode: D3D12_CULL_MODE_NONE,
-            ..rasterizer
-        }
-    } else {
-        rasterizer
+fn rasterizer_for(
+    mut rasterizer: D3D12_RASTERIZER_DESC,
+    overrides: crate::drawdebug::RasterOverrides,
+) -> D3D12_RASTERIZER_DESC {
+    if overrides.disable_cull {
+        rasterizer.CullMode = D3D12_CULL_MODE_NONE;
     }
+    if overrides.flip_front_face {
+        rasterizer.FrontCounterClockwise = (!rasterizer.FrontCounterClockwise.as_bool()).into();
+    }
+    rasterizer
 }
 
 fn mesh_pipeline(
@@ -1346,7 +1374,7 @@ fn mesh_pipeline(
     ps: D3D12_SHADER_BYTECODE,
     g: &GraphicsState,
     depth_bounds: bool,
-    disable_cull: bool,
+    rasterizer: D3D12_RASTERIZER_DESC,
     name: &str,
 ) -> windows::core::Result<ID3D12PipelineState> {
     use windows::core::Interface;
@@ -1364,7 +1392,6 @@ fn mesh_pipeline(
         samples: Sub<DXGI_SAMPLE_DESC>,
         topology: Sub<D3D12_PRIMITIVE_TOPOLOGY_TYPE>,
     }
-    let rasterizer = rasterizer_for(g.rasterizer, disable_cull);
     let build = |depth: Sub<_>| {
         let mut stream = Stream {
             root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
@@ -1540,9 +1567,9 @@ mod tests {
         g.targets.NumRenderTargets = 1;
         g.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
         let name = super::super::library::name("mesh test", &root_blob, &[&ms, &ps], &g.describe());
-        mesh_pipeline(&host.device, &root, code(&ms), code(&ps), &g, false, false, &name).expect("made");
+        mesh_pipeline(&host.device, &root, code(&ms), code(&ps), &g, false, g.rasterizer, &name).expect("made");
         let loaded = super::super::library::LOADED.load(Ordering::Relaxed);
-        mesh_pipeline(&host.device, &root, code(&ms), code(&ps), &g, false, false, &name).expect("made again");
+        mesh_pipeline(&host.device, &root, code(&ms), code(&ps), &g, false, g.rasterizer, &name).expect("made again");
         assert!(
             super::super::library::LOADED.load(Ordering::Relaxed) > loaded,
             "the mesh pipeline was compiled again instead of loaded from the library"
@@ -1969,15 +1996,64 @@ mod tests {
     }
 
     #[test]
-    fn cull_none_parses_off_by_default_and_overrides_rasterizer() {
+    fn cull_none_parses_off_rectlist_all_and_overrides_rasterizer() {
+        use crate::drawdebug::{CullNoneMode, RasterOverrides};
         use std::ffi::OsStr;
-        assert!(!cull_none_from(None));
-        assert!(!cull_none_from(Some(OsStr::new(""))));
-        assert!(!cull_none_from(Some(OsStr::new("0"))));
-        assert!(cull_none_from(Some(OsStr::new("1"))));
-        let base = GraphicsState::default().rasterizer;
+        assert_eq!(cull_none_mode_from(None), CullNoneMode::Off);
+        assert_eq!(cull_none_mode_from(Some(OsStr::new(""))), CullNoneMode::Off);
+        assert_eq!(cull_none_mode_from(Some(OsStr::new("0"))), CullNoneMode::Off);
+        assert_eq!(
+            cull_none_mode_from(Some(OsStr::new("rectlist"))),
+            CullNoneMode::RectList
+        );
+        assert_eq!(cull_none_mode_from(Some(OsStr::new("1"))), CullNoneMode::All);
+        assert_eq!(
+            cull_none_mode_from(Some(OsStr::new("bogus"))),
+            CullNoneMode::Off
+        );
+
+        let mut base = GraphicsState::default().rasterizer;
+        base.FrontCounterClockwise = true.into();
         assert_eq!(base.CullMode, D3D12_CULL_MODE_BACK);
-        assert_eq!(rasterizer_for(base, false).CullMode, D3D12_CULL_MODE_BACK);
-        assert_eq!(rasterizer_for(base, true).CullMode, D3D12_CULL_MODE_NONE);
+
+        let plain = rasterizer_for(
+            base,
+            RasterOverrides {
+                disable_cull: false,
+                flip_front_face: false,
+            },
+        );
+        assert_eq!(plain.CullMode, D3D12_CULL_MODE_BACK);
+        assert!(plain.FrontCounterClockwise.as_bool());
+
+        let culled = rasterizer_for(
+            base,
+            RasterOverrides {
+                disable_cull: true,
+                flip_front_face: false,
+            },
+        );
+        assert_eq!(culled.CullMode, D3D12_CULL_MODE_NONE);
+        assert!(culled.FrontCounterClockwise.as_bool());
+
+        let flipped = rasterizer_for(
+            base,
+            RasterOverrides {
+                disable_cull: false,
+                flip_front_face: true,
+            },
+        );
+        assert_eq!(flipped.CullMode, D3D12_CULL_MODE_BACK);
+        assert!(!flipped.FrontCounterClockwise.as_bool());
+
+        let both = rasterizer_for(
+            base,
+            RasterOverrides {
+                disable_cull: true,
+                flip_front_face: true,
+            },
+        );
+        assert_eq!(both.CullMode, D3D12_CULL_MODE_NONE);
+        assert!(!both.FrontCounterClockwise.as_bool());
     }
 }
