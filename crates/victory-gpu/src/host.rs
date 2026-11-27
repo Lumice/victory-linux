@@ -2557,6 +2557,71 @@ const COPY_READER_ACCESS: D3D12_BARRIER_ACCESS = D3D12_BARRIER_ACCESS(
         | D3D12_BARRIER_ACCESS_COPY_DEST.0,
 );
 
+/// The global barrier before an `ExecuteIndirect` that reads a count buffer
+/// (`HostList::indirect_count_barrier`): every earlier unordered-access or
+/// copy write, then indirect argument reads. The count buffer is the title's
+/// own (a `Shadow::buffer` in `COMMON`, written by the title's count pass);
+/// nothing moved it to `INDIRECT_ARGUMENT`. `AccessBefore` names the writes
+/// rather than `COMMON`: the desktop runtime refuses `COMMON` before a named
+/// access (`Close` fails with `E_INVALIDARG`). Stream output and resolves
+/// never write a title count buffer here, and a compute list refuses them.
+/// TuxBox PR #298 / #337: on NVIDIA 620.70 + vkd3d-proton an indirect read
+/// ordered only by a UAV barrier, or a counted dispatch without a barrier
+/// that names indirect arguments, read the values from before the write.
+pub(crate) const INDIRECT_COUNT_BARRIER: D3D12_GLOBAL_BARRIER = D3D12_GLOBAL_BARRIER {
+    SyncBefore: D3D12_BARRIER_SYNC_ALL,
+    SyncAfter: D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+    AccessBefore: D3D12_BARRIER_ACCESS(
+        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 | D3D12_BARRIER_ACCESS_COPY_DEST.0,
+    ),
+    AccessAfter: D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+};
+
+/// Whether counted `ExecuteIndirect`s get [`INDIRECT_COUNT_BARRIER`] first
+/// (`VICTORY_INDIRECT_COUNT_BARRIER=0` leaves it out; on by default).
+pub(crate) fn indirect_count_barrier_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_indirect_count_barrier(std::env::var_os("VICTORY_INDIRECT_COUNT_BARRIER").as_deref()))
+}
+
+fn parse_indirect_count_barrier(v: Option<&std::ffi::OsStr>) -> bool {
+    v.is_none_or(|v| v != "0")
+}
+
+#[cfg(test)]
+mod indirect_count_barrier_tests {
+    use super::*;
+
+    /// On by default; only `0` turns it off.
+    #[test]
+    fn switch_defaults_on() {
+        use std::ffi::OsStr;
+        assert!(parse_indirect_count_barrier(None));
+        assert!(parse_indirect_count_barrier(Some(OsStr::new("1"))));
+        assert!(parse_indirect_count_barrier(Some(OsStr::new(""))));
+        assert!(!parse_indirect_count_barrier(Some(OsStr::new("0"))));
+    }
+
+    /// The pair the desktop runtime and vkd3d-proton both take (TuxBox PR
+    /// #337): named earlier writes, not `ACCESS_COMMON`, and indirect
+    /// argument reads at `EXECUTE_INDIRECT`, which vkd3d-proton takes as
+    /// naming indirect arguments (it then records a counted dispatch's
+    /// argument pass in the list rather than ahead of it).
+    #[test]
+    fn barrier_names_writes_and_indirect_reads() {
+        let b = INDIRECT_COUNT_BARRIER;
+        assert_ne!(b.AccessBefore, D3D12_BARRIER_ACCESS_COMMON);
+        assert_ne!(b.AccessBefore.0 & D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0, 0);
+        assert_ne!(b.AccessBefore.0 & D3D12_BARRIER_ACCESS_COPY_DEST.0, 0);
+        // Valid on a compute list too: no stream output or resolve writes.
+        assert_eq!(b.AccessBefore.0 & D3D12_BARRIER_ACCESS_STREAM_OUTPUT.0, 0);
+        assert_eq!(b.AccessBefore.0 & D3D12_BARRIER_ACCESS_RESOLVE_DEST.0, 0);
+        assert_eq!(b.SyncBefore, D3D12_BARRIER_SYNC_ALL);
+        assert_eq!(b.SyncAfter, D3D12_BARRIER_SYNC_EXECUTE_INDIRECT);
+        assert_eq!(b.AccessAfter, D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT);
+    }
+}
+
 /// Legacy fallback barrier when Enhanced Barriers are unavailable.
 ///
 /// # Safety
@@ -9404,6 +9469,41 @@ impl HostList {
         unsafe { emit_buffer_barriers(host, &self.list, &barriers) };
         crate::gpu_copy::BARRIER_STATS[4].fetch_add(1, Ordering::Relaxed);
         crate::gpu_copy::BARRIER_STATS[5].fetch_add(barriers.len() as u64, Ordering::Relaxed);
+    }
+
+    /// Before an `ExecuteIndirect` that reads the count buffer `count`: one
+    /// [`INDIRECT_COUNT_BARRIER`], so the count is read as an indirect
+    /// argument after every earlier write to it. Without Enhanced Barriers the
+    /// clamp's own `UNORDERED_ACCESS -> INDIRECT_ARGUMENT` transition on its
+    /// scratch buffer, just before, is what orders it (vkd3d-proton records
+    /// buffer transitions as global memory barriers). Counted (diagnostics:
+    /// `copystat` `IndirectCountBarrier`).
+    pub(crate) fn indirect_count_barrier(&self) {
+        if !indirect_count_barrier_on() {
+            return;
+        }
+        let Some(host) = host() else {
+            return;
+        };
+        if !enhanced_barriers_supported(host) {
+            return;
+        }
+        let Ok(list7) = self.list.cast::<ID3D12GraphicsCommandList7>() else {
+            return;
+        };
+        let barrier = [INDIRECT_COUNT_BARRIER];
+        // SAFETY: an open list; a global barrier names no resource.
+        unsafe {
+            list7.Barrier(&[D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_GLOBAL,
+                NumBarriers: 1,
+                Anonymous: D3D12_BARRIER_GROUP_0 {
+                    pGlobalBarriers: barrier.as_ptr(),
+                },
+            }]);
+        }
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::IndirectCountBarrier, 1);
     }
 
     /// Records a title buffer copy of `len` bytes from `src` to `dst` directly

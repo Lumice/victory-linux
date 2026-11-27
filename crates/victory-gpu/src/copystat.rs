@@ -127,6 +127,9 @@ pub(crate) enum C {
     WaitsForGroups,
     WaitsForBuffers,
     IndirectBounded,
+    /// Global barriers recorded before counted `ExecuteIndirect`s
+    /// (`HostList::indirect_count_barrier`, `VICTORY_INDIRECT_COUNT_BARRIER`).
+    IndirectCountBarrier,
     /// The guards of view memory (`crate::watch`): askings; of them the
     /// ones whose range was known as a view with no question to Windows,
     /// and the ones found all clean; blocks walked by the others;
@@ -146,7 +149,7 @@ pub(crate) enum C {
     /// already known to be guarded view memory (no kernel call).
     WatchKnownView,
 }
-const COUNTERS: usize = 80;
+const COUNTERS: usize = 96;
 static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 
 pub(crate) fn add(c: C, n: u64) {
@@ -1305,10 +1308,11 @@ pub(crate) fn log(frames: f64) {
     tracing::info!(
         "  waits for every earlier shader write, per frame: {:.0} for the title's barrier groups, {:.0} \
          for its barriers on buffers; {:.0} indirect commands bounded (a dispatch of ours between two \
-         such waits each); barrier experiment {}",
+         such waits each); {:.0} count-buffer barriers (VICTORY_INDIRECT_COUNT_BARRIER); barrier experiment {}",
         c[C::WaitsForGroups as usize],
         c[C::WaitsForBuffers as usize],
         c[C::IndirectBounded as usize],
+        c[C::IndirectCountBarrier as usize],
         barrier_test()
     );
     tracing::info!(
