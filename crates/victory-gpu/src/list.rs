@@ -880,7 +880,21 @@ fn buffer_range(buffer: This, offset: u64, len: u64) -> Option<*mut u8> {
     Some(unsafe { data.add(offset as usize) })
 }
 
-/// Buffer to buffer: both are host memory, copied at submission.
+/// Records a title buffer copy either on the GPU at its place in `list`
+/// (`VICTORY_GPU_COPIES=1`) or deferred to CPU submission (`defer_copy`).
+#[cfg(windows)]
+fn buffer_copy(list: &crate::host::HostList, to: *mut u8, from: *const u8, len: usize) {
+    if len == 0 {
+        return;
+    }
+    if list.gpu_copy(to as usize, from as usize, len) {
+        return;
+    }
+    list.defer_copy(to, from, len);
+}
+
+/// Buffer to buffer: executed on the GPU with `VICTORY_GPU_COPIES=1` when
+/// reachable, otherwise copied on the host at submission.
 extern "system" fn copy_buffer_region(
     this: This,
     dst: This,
@@ -895,7 +909,7 @@ extern "system" fn copy_buffer_region(
         && let Some(from) = buffer_range(src, src_offset, len)
     {
         list.gather_close_reason(crate::segment_hazard::CloseReason::CopyOrWrite);
-        list.defer_copy(to, from, len as usize);
+        buffer_copy(list, to, from, len as usize);
     }
     #[cfg(not(windows))]
     let _ = (this, dst, dst_offset, src, src_offset, len);
@@ -1000,7 +1014,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             crate::resource::buffer_bytes(src),
         ) {
             list.gather_close_reason(crate::segment_hazard::CloseReason::CopyOrWrite);
-            list.defer_copy(to, from, a.min(b) as usize);
+            buffer_copy(list, to, from, a.min(b) as usize);
         }
     }
     #[cfg(not(windows))]
@@ -1145,12 +1159,21 @@ extern "system" fn copy_texture_region(
             let Some(data) = buffer_range(src.resource, src.footprint.offset, bytes) else {
                 return;
             };
-            let Some((buffer, staging)) = list.upload(host, bytes) else {
-                return;
+            let buffer = match list.gpu_copy_source(data as usize, bytes as usize) {
+                // Source buffer has GPU-written bytes: copy directly from its
+                // host GPU buffer at this point in the list instead of staging
+                // from title RAM.
+                Some(buffer) => buffer,
+                None => {
+                    let Some((buffer, staging)) = list.upload(host, bytes) else {
+                        return;
+                    };
+                    // The list owns this mapped D3D12 upload buffer. Wine can report
+                    // its address as MEM_FREE, so use the host-upload path.
+                    list.defer_fill(staging, data, bytes as usize);
+                    buffer
+                }
             };
-            // The list owns this mapped D3D12 upload buffer. Wine can report
-            // its address as MEM_FREE, so use the host-upload path.
-            list.defer_fill(staging, data, bytes as usize);
             from.resource = buffer.as_raw().cast_const().cast();
             from.footprint.offset = 0;
             #[cfg(feature = "diagnostics")]
@@ -1500,15 +1523,20 @@ extern "system" fn clear_dsv(
 }
 
 /// `CopyMemoryToMemoryX(destination, source, size, flags)`: GPU addresses
-/// are title memory, copied at submission like buffer copies (if mapped).
+/// are title memory, executed on the GPU with `VICTORY_GPU_COPIES=1` when
+/// reachable, otherwise copied at submission like buffer copies (if mapped).
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
     #[cfg(windows)]
     if let Some(list) = host_list(this)
         && dst != 0
         && src != 0
+        && len > 0
     {
         list.gather_close_reason(crate::segment_hazard::CloseReason::CopyOrWrite);
         let len = len as usize;
+        if list.gpu_copy(dst as usize, src as usize, len) {
+            return;
+        }
         list.defer(move || {
             if crate::texture::committed(src as *const u8, len)
                 && crate::texture::committed(dst as *const u8, len)

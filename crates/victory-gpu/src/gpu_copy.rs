@@ -1,0 +1,1118 @@
+//! Pure bookkeeping, hazard classification, diagnostics, and correctness-check
+//! logic for GPU-side buffer copies (`VICTORY_GPU_COPIES=1`), optional
+//! comparison checks (`VICTORY_GPU_COPIES_CHECK=N`), and release-reachable
+//! blocked-copy logging (`VICTORY_BLOCKED_COPY_LOG=1`).
+//!
+//! Kept OS-independent so all decision, ordering, and verification logic is
+//! unit-tested directly on the Linux build host.
+
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock};
+
+/// Maximum byte length for a CPU-sourced upload-scratch GPU copy (8 MiB,
+/// matching `tuffn3ss` `host/place.rs`). Larger CPU-sourced copies are bulk
+/// streaming copies and fall back to CPU `Step::Copy`.
+pub(crate) const MAX_UPLOAD_COPY_BYTES: usize = 8 << 20;
+
+/// Maximum byte length for a GPU-to-GPU copy (16 MiB). Bounds the temporary
+/// `between` bounce buffer (for same-buffer copies) and the optional CPU mirror
+/// when no in-flight GPU writes overlap.
+pub(crate) const MAX_GPU_TO_GPU_COPY_BYTES: usize = 16 << 20;
+
+/// Maximum byte length of a registered title destination buffer that we may
+/// materialize via `shadow::find` on first GPU-to-GPU copy when `peek` found
+/// no shadow yet (4 MiB, fitting inside a single folded window or small shared
+/// buffer without risking large unused VRAM allocations).
+pub(crate) const MAX_AUTO_MATERIALIZE_DST_BYTES: u64 = 4 << 20;
+
+/// Maximum byte length of a single copy verified by `VICTORY_GPU_COPIES_CHECK`.
+pub(crate) const MAX_CHECK_COPY_BYTES: usize = 4 << 20;
+
+/// Parses `VICTORY_GPU_COPIES` (`"1"` enables; opt-in, default off).
+pub(crate) fn parse_enabled(val: Option<&str>) -> bool {
+    matches!(val.map(str::trim), Some("1"))
+}
+
+/// Whether GPU-side buffer copies are enabled (`VICTORY_GPU_COPIES=1`).
+pub(crate) fn enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_enabled(std::env::var("VICTORY_GPU_COPIES").ok().as_deref());
+        if on {
+            let check = check_every();
+            tracing::info!(
+                check_every = check,
+                "GPU-side buffer copies enabled (VICTORY_GPU_COPIES=1, VICTORY_GPU_COPIES_CHECK={check})"
+            );
+        }
+        on
+    })
+}
+
+/// Parses `VICTORY_GPU_COPIES_CHECK=N` (`0` or unset = off; `N >= 1` checks
+/// every Nth GPU copy).
+pub(crate) fn parse_check_every(val: Option<&str>) -> u64 {
+    val.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0)
+}
+
+/// Every Nth GPU copy is verified against a CPU reference copy (`0` = off).
+pub(crate) fn check_every() -> u64 {
+    static EVERY: OnceLock<u64> = OnceLock::new();
+    *EVERY.get_or_init(|| parse_check_every(std::env::var("VICTORY_GPU_COPIES_CHECK").ok().as_deref()))
+}
+
+/// Parses `VICTORY_BLOCKED_COPY_LOG` (`"1"` enables; opt-in, default off).
+pub(crate) fn parse_blocked_copy_log(val: Option<&str>) -> bool {
+    matches!(val.map(str::trim), Some("1"))
+}
+
+/// Whether detailed release-build blocked-copy diagnostics are enabled
+/// (`VICTORY_BLOCKED_COPY_LOG=1`).
+pub(crate) fn blocked_copy_log() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_blocked_copy_log(std::env::var("VICTORY_BLOCKED_COPY_LOG").ok().as_deref());
+        if on {
+            tracing::info!("release blocked-copy diagnostics enabled (VICTORY_BLOCKED_COPY_LOG=1)");
+        }
+        on
+    })
+}
+
+/// Lightweight metadata describing an existing `Shadow` for copy planning.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ShadowInfo {
+    /// Identity of the underlying host D3D12 buffer (e.g. `buffer.as_raw() as usize`).
+    pub(crate) resource_key: usize,
+    /// Whether this `Shadow` is an in-place title-memory heap (`place.is_some()`).
+    pub(crate) in_place: bool,
+    /// Whether shaders or earlier GPU copies have ever been declared to write it.
+    pub(crate) written: bool,
+    /// Whether the shadow's primary buffer lives in device-local VRAM (`card.is_some()`).
+    pub(crate) carded: bool,
+    /// Whether the requested `[addr, addr + len)` fits inside the shadow span.
+    pub(crate) fits: bool,
+}
+
+/// Why a buffer copy fell back to the CPU `Step::Copy` path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub(crate) enum FallbackReason {
+    NoDstShadow = 0,
+    InPlace = 1,
+    TooLarge = 2,
+    OutOfBounds = 3,
+    NoHostOrAlloc = 4,
+}
+
+impl FallbackReason {
+    pub(crate) const COUNT: usize = 5;
+}
+
+/// Planned execution strategy for a buffer copy `(dst, src, len)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CopyPlan {
+    Noop,
+    /// Copy directly between two GPU-reachable `Shadow` buffers.
+    GpuToGpu {
+        /// True when `src` and `dst` resolve to the same host `ID3D12Resource`,
+        /// requiring an intermediate `between` buffer to respect D3D12 state
+        /// and overlapping-copy rules.
+        same_buffer: bool,
+    },
+    /// Copy CPU title memory into per-list upload scratch at submit time, then
+    /// GPU-copy from scratch into the destination `Shadow` buffer in list order.
+    UploadToGpu,
+    /// Fall back to CPU `Step::Copy`.
+    Fallback(FallbackReason),
+}
+
+/// Pure strategy selection for a buffer copy.
+///
+/// We use GPU-to-GPU whenever `src` has an existing GPU-written `Shadow` (so
+/// `src`'s host buffer holds GPU-produced bytes in queue/list order). When
+/// `src` has no GPU-written `Shadow` (pure CPU/sysmem staging memory, or a
+/// read-only shadow that could be stale under `VICTORY_VIEW_GUARD=0`), we read
+/// `src` fresh from title memory into upload scratch and GPU-copy into `dst`
+/// (up to `MAX_UPLOAD_COPY_BYTES`).
+pub(crate) fn plan_copy(
+    len: usize,
+    dst: Option<ShadowInfo>,
+    src: Option<ShadowInfo>,
+) -> CopyPlan {
+    if len == 0 {
+        return CopyPlan::Noop;
+    }
+    let Some(to) = dst else {
+        return CopyPlan::Fallback(FallbackReason::NoDstShadow);
+    };
+    if to.in_place {
+        return CopyPlan::Fallback(FallbackReason::InPlace);
+    }
+    if !to.fits {
+        return CopyPlan::Fallback(FallbackReason::OutOfBounds);
+    }
+    if let Some(from) = src
+        && from.written
+        && !from.in_place
+    {
+        if !from.fits {
+            return CopyPlan::Fallback(FallbackReason::OutOfBounds);
+        }
+        if len > MAX_GPU_TO_GPU_COPY_BYTES {
+            return CopyPlan::Fallback(FallbackReason::TooLarge);
+        }
+        return CopyPlan::GpuToGpu {
+            same_buffer: from.resource_key == to.resource_key,
+        };
+    }
+    if len > MAX_UPLOAD_COPY_BYTES {
+        return CopyPlan::Fallback(FallbackReason::TooLarge);
+    }
+    CopyPlan::UploadToGpu
+}
+
+/// Whether `[from, to)` touches any range in `ranges` (sorted, merged).
+pub(crate) fn touches(ranges: &[(usize, usize)], from: usize, to: usize) -> bool {
+    if from >= to {
+        return false;
+    }
+    let at = ranges.partition_point(|r| r.1 <= from);
+    ranges.get(at).is_some_and(|r| r.0 < to)
+}
+
+/// Whether a GPU-placed copy must wait for in-flight submissions whose declared
+/// GPU writes are `written`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CopyWait {
+    /// Neither `src` nor `dst` overlaps `written`. The copy can mirror into
+    /// title memory and `Shadow::placed_copy` at submit time.
+    No,
+    /// `src` or `dst` overlaps `written`, and the GPU reads `src` on the GPU
+    /// (or `src` is untouched and only `dst` overlaps `written`). The copy
+    /// itself does NOT wait; it skips CPU mirroring at submit time, so only
+    /// subsequent CPU readers or aliased-shadow refreshes of `dst` must wait.
+    ForReaders,
+    /// `src` is read on the CPU into upload scratch (`needs_cpu_src == true`)
+    /// AND `src` overlaps `written`: must wait for the flights writing `src`.
+    Yes,
+}
+
+/// Pure wait classification for a GPU copy step against `LINE.written`.
+///
+/// When `src_wc_uncompared` is true (a GPU-to-GPU copy whose source is a WC
+/// card buffer whose shader writes are skipped from CPU copy-back under
+/// `VICTORY_SKIP_WC_COMPARE=1`), title RAM at `src` may hold stale encoded
+/// bytes while VRAM holds GPU-decoded streams. In that case we NEVER return
+/// `CopyWait::No`, ensuring the copy skips CPU mirroring (`free = false`) and
+/// leaves title RAM delivery to GPU landing.
+pub(crate) fn classify_wait(
+    written: &[(usize, usize)],
+    dst: usize,
+    src: usize,
+    len: usize,
+    needs_cpu_src: bool,
+    src_wc_uncompared: bool,
+) -> CopyWait {
+    let src_end = src.saturating_add(len);
+    let dst_end = dst.saturating_add(len);
+    let src_hit = touches(written, src, src_end);
+    if needs_cpu_src && src_hit {
+        return CopyWait::Yes;
+    }
+    if src_hit || touches(written, dst, dst_end) || (!needs_cpu_src && src_wc_uncompared) {
+        CopyWait::ForReaders
+    } else {
+        CopyWait::No
+    }
+}
+
+/// An unmirrored GPU-copy destination: `(shadow_ptr, from, to)`.
+///
+/// The bytes in `[from, to)` live in `shadow_ptr`'s GPU buffer (and will reach
+/// title memory on landing), NOT in title memory yet.
+pub(crate) type UnmirroredDst = (usize, usize, usize);
+
+/// Whether `[from, to)` overlaps any range in `unmirrored` (any shadow).
+pub(crate) fn touches_unmirrored(unmirrored: &[UnmirroredDst], from: usize, to: usize) -> bool {
+    from < to && unmirrored.iter().any(|&(_, a, b)| a < to && from < b)
+}
+
+/// Whether a refresh of `shadow_ptr` over `[from, to)` overlaps an unmirrored
+/// GPU copy targeting a *different* `Shadow` (multi-shadow aliasing hazard).
+pub(crate) fn touches_other_shadow(
+    unmirrored: &[UnmirroredDst],
+    shadow_ptr: usize,
+    from: usize,
+    to: usize,
+) -> bool {
+    from < to
+        && unmirrored
+            .iter()
+            .any(|&(dst_shadow, a, b)| dst_shadow != shadow_ptr && a < to && from < b)
+}
+
+/// Abstract step view for unit-testing `blocked_by` ordering rules without
+/// Windows D3D12 objects.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AbstractStep {
+    CpuCopy { dst: usize, src: usize, len: usize },
+    GpuCopy {
+        dst_shadow: usize,
+        dst: usize,
+        src: usize,
+        len: usize,
+        needs_cpu_src: bool,
+        src_wc_uncompared: bool,
+    },
+    Fill { src: usize, len: usize },
+    Texture { at: usize, len: usize },
+    Plane { at: usize, len: usize },
+    Refresh { shadow: usize, at: usize, len: usize },
+    Run,
+}
+
+/// Specific reason `evaluate_steps` blocked a submission (for unit tests and
+/// diagnostics).
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BlockOutcome {
+    CpuCopy,
+    GpuCopyCpuSrc,
+    GpuCopySameSubReader,
+    GpuCopySameSubAliasRefresh,
+    GpuCopyInflightFill,
+    GpuCopyInflightAliasRefresh,
+    Fill,
+    Texture,
+    Run,
+}
+
+/// Pure mirror of `host.rs::blocked_by` over `AbstractStep`s, used directly in
+/// host unit tests to verify every ordering and aliasing invariant.
+#[cfg(test)]
+pub(crate) fn evaluate_steps(
+    written: &[(usize, usize)],
+    inflight_unmirrored: &[UnmirroredDst],
+    steps: &[AbstractStep],
+    fill_ahead_allows: impl Fn(usize, usize) -> bool,
+) -> Option<BlockOutcome> {
+    if written.is_empty() && inflight_unmirrored.is_empty() {
+        return None;
+    }
+    let mut same_sub: Vec<UnmirroredDst> = Vec::new();
+    for &step in steps {
+        match step {
+            AbstractStep::CpuCopy { dst, src, len } => {
+                let src_end = src.saturating_add(len);
+                let dst_end = dst.saturating_add(len);
+                if touches_unmirrored(&same_sub, src, src_end)
+                    || touches_unmirrored(&same_sub, dst, dst_end)
+                    || touches_unmirrored(inflight_unmirrored, src, src_end)
+                    || touches_unmirrored(inflight_unmirrored, dst, dst_end)
+                {
+                    return Some(BlockOutcome::GpuCopySameSubReader);
+                }
+                if touches(written, src, src_end) || touches(written, dst, dst_end) {
+                    if !touches(written, dst, dst_end) && fill_ahead_allows(src, len) {
+                        continue;
+                    }
+                    return Some(BlockOutcome::CpuCopy);
+                }
+            }
+            AbstractStep::GpuCopy {
+                dst_shadow,
+                dst,
+                src,
+                len,
+                needs_cpu_src,
+                src_wc_uncompared,
+            } => {
+                let src_end = src.saturating_add(len);
+                let dst_end = dst.saturating_add(len);
+                if needs_cpu_src
+                    && (touches_unmirrored(&same_sub, src, src_end)
+                        || touches_unmirrored(inflight_unmirrored, src, src_end))
+                {
+                    return Some(BlockOutcome::GpuCopySameSubReader);
+                }
+                let wait = match classify_wait(
+                    written,
+                    dst,
+                    src,
+                    len,
+                    needs_cpu_src,
+                    src_wc_uncompared,
+                ) {
+                    CopyWait::Yes => CopyWait::Yes,
+                    CopyWait::ForReaders => CopyWait::ForReaders,
+                    CopyWait::No => {
+                        if touches_unmirrored(&same_sub, src, src_end)
+                            || touches_unmirrored(&same_sub, dst, dst_end)
+                            || touches_unmirrored(inflight_unmirrored, src, src_end)
+                            || touches_unmirrored(inflight_unmirrored, dst, dst_end)
+                        {
+                            CopyWait::ForReaders
+                        } else {
+                            CopyWait::No
+                        }
+                    }
+                };
+                match wait {
+                    CopyWait::Yes => return Some(BlockOutcome::GpuCopyCpuSrc),
+                    CopyWait::ForReaders => same_sub.push((dst_shadow, dst, dst_end)),
+                    CopyWait::No => {}
+                }
+            }
+            AbstractStep::Fill { src, len } => {
+                let src_end = src.saturating_add(len);
+                if touches_unmirrored(&same_sub, src, src_end) {
+                    return Some(BlockOutcome::GpuCopySameSubReader);
+                }
+                if touches_unmirrored(inflight_unmirrored, src, src_end) {
+                    return Some(BlockOutcome::GpuCopyInflightFill);
+                }
+                if touches(written, src, src_end) && !fill_ahead_allows(src, len) {
+                    return Some(BlockOutcome::Fill);
+                }
+            }
+            AbstractStep::Texture { at, len } | AbstractStep::Plane { at, len } => {
+                let end = at.saturating_add(len);
+                if touches_unmirrored(&same_sub, at, end)
+                    || touches_unmirrored(inflight_unmirrored, at, end)
+                {
+                    return Some(BlockOutcome::GpuCopySameSubReader);
+                }
+                if touches(written, at, end) {
+                    return Some(BlockOutcome::Texture);
+                }
+            }
+            AbstractStep::Refresh { shadow, at, len } => {
+                let end = at.saturating_add(len);
+                if touches_other_shadow(&same_sub, shadow, at, end) {
+                    return Some(BlockOutcome::GpuCopySameSubAliasRefresh);
+                }
+                if touches_other_shadow(inflight_unmirrored, shadow, at, end) {
+                    return Some(BlockOutcome::GpuCopyInflightAliasRefresh);
+                }
+            }
+            AbstractStep::Run => return Some(BlockOutcome::Run),
+        }
+    }
+    None
+}
+
+/// First differing offset and total differing byte count between two equal-len
+/// slices.
+pub(crate) fn diff_bytes(a: &[u8], b: &[u8]) -> Option<(usize, u8, u8, usize)> {
+    let n = a.len().min(b.len());
+    let mut first = None;
+    let mut count = 0usize;
+    for i in 0..n {
+        if a[i] != b[i] {
+            if first.is_none() {
+                first = Some((i, a[i], b[i]));
+            }
+            count += 1;
+        }
+    }
+    if a.len() != b.len() {
+        if first.is_none() {
+            first = Some((n, a.get(n).copied().unwrap_or(0), b.get(n).copied().unwrap_or(0)));
+        }
+        count += a.len().abs_diff(b.len());
+    }
+    first.map(|(off, x, y)| (off, x, y, count))
+}
+
+/// Verdict of a `VICTORY_GPU_COPIES_CHECK=N` sampled verification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CheckVerdict {
+    /// `gpu_dst` matched both `gpu_src` (when present) and the CPU reference copy.
+    ExactMatch,
+    /// `gpu_dst` matched `gpu_src` (GPU copy itself succeeded), and differed from
+    /// the pre-list CPU reference only because an in-flight or same-submission
+    /// GPU write touched `src` (the GPU copy observed fresher GPU-written bytes).
+    GpuFresher {
+        first_offset: usize,
+        diff_bytes: usize,
+    },
+    /// GPU-to-GPU readback mismatch (`verify_dst != verify_src`): indicates a
+    /// barrier, offset, or same-buffer overlap bug.
+    GpuCopyMismatch {
+        first_offset: usize,
+        got: u8,
+        expected: u8,
+        diff_bytes: usize,
+    },
+    /// Upload-scratch GPU copy mismatch (`verify_dst != cpu_src`): indicates an
+    /// upload or barrier bug.
+    UploadMismatch {
+        first_offset: usize,
+        got: u8,
+        expected: u8,
+        diff_bytes: usize,
+    },
+    /// GPU-to-GPU copy matched `verify_src`, but `verify_dst != cpu_src` even
+    /// though no in-flight or same-submission GPU write touched `src` (e.g.
+    /// `from.buffer` missed a CPU write to `src`).
+    CpuStaleMismatch {
+        first_offset: usize,
+        got: u8,
+        expected: u8,
+        diff_bytes: usize,
+    },
+}
+
+/// Pure verdict classification for `VICTORY_GPU_COPIES_CHECK`.
+pub(crate) fn classify_check(
+    gpu_dst: &[u8],
+    gpu_src: Option<&[u8]>,
+    cpu_src: &[u8],
+    from_scratch: bool,
+    src_gpu_written: bool,
+) -> CheckVerdict {
+    if let Some(gs) = gpu_src
+        && let Some((first_offset, got, expected, diff_bytes)) = diff_bytes(gpu_dst, gs)
+    {
+        return CheckVerdict::GpuCopyMismatch {
+            first_offset,
+            got,
+            expected,
+            diff_bytes,
+        };
+    }
+    let Some((first_offset, got, expected, diff_bytes)) = diff_bytes(gpu_dst, cpu_src) else {
+        return CheckVerdict::ExactMatch;
+    };
+    if from_scratch {
+        return CheckVerdict::UploadMismatch {
+            first_offset,
+            got,
+            expected,
+            diff_bytes,
+        };
+    }
+    if src_gpu_written {
+        return CheckVerdict::GpuFresher {
+            first_offset,
+            diff_bytes,
+        };
+    }
+    CheckVerdict::CpuStaleMismatch {
+        first_offset,
+        got,
+        expected,
+        diff_bytes,
+    }
+}
+
+/// Per-frame GPU-copy stats (swapped on each frame-rate log line):
+/// - 0: GPU copies recorded
+/// - 1: GPU copy bytes
+/// - 2: GPU-to-GPU copies
+/// - 3: upload-to-GPU copies
+/// - 4: same-buffer (`between`) bounces
+/// - 5: copies mirrored into title RAM at submit (`free == true`)
+/// - 6: copies deferred to GPU landing (`free == false`)
+/// - 7: texture copies out of GPU-written buffer (`gpu_copy_source`)
+/// - 8: small destination shadows materialized on demand
+/// - 9: submission waits triggered by unmirrored GPU-copy reader/alias hazards
+pub(crate) static STATS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+
+/// Per-frame CPU fallback counts by [`FallbackReason`].
+pub(crate) static FALLBACKS: [AtomicU64; FallbackReason::COUNT] =
+    [const { AtomicU64::new(0) }; FallbackReason::COUNT];
+
+/// Cumulative `VICTORY_GPU_COPIES_CHECK` counters:
+/// - 0: total checked
+/// - 1: exact matches
+/// - 2: GPU-fresher (in-flight / same-submission GPU write to `src`)
+/// - 3: GPU-copy mismatches (`verify_dst != verify_src`)
+/// - 4: upload mismatches (`verify_dst != cpu_src` on scratch path)
+/// - 5: CPU-stale mismatches (`verify_dst != cpu_src` with no GPU write to `src`)
+pub(crate) static CHECK_STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// Sequence counter for selecting every Nth GPU copy when checking.
+pub(crate) static CHECK_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Returns true if the next GPU copy of `len` bytes should be verified.
+pub(crate) fn should_check(len: usize) -> bool {
+    let every = check_every();
+    if every == 0 || len == 0 || len > MAX_CHECK_COPY_BYTES {
+        return false;
+    }
+    CHECK_SEQ.fetch_add(1, Relaxed) % every == 0
+}
+
+pub(crate) fn note_fallback(reason: FallbackReason) {
+    FALLBACKS[reason as usize].fetch_add(1, Relaxed);
+}
+
+/// Logs the per-frame GPU copy and check summary on the frame-rate line.
+pub(crate) fn log_frame_line(frames: f64) {
+    if !enabled() {
+        return;
+    }
+    let s: [f64; 10] = std::array::from_fn(|i| STATS[i].swap(0, Relaxed) as f64 / frames);
+    let f: [f64; FallbackReason::COUNT] =
+        std::array::from_fn(|i| FALLBACKS[i].swap(0, Relaxed) as f64 / frames);
+    let fb_total: f64 = f.iter().sum();
+    tracing::info!(
+        "GPU buffer copies per frame (VICTORY_GPU_COPIES=1): {:.1} ({:.1} KB; {:.1} gpu->gpu, {:.1} upload->gpu, \
+         {:.1} same-buf, {:.1} mirrored, {:.1} deferred-to-relay, {:.1} tex-src, {:.1} auto-dst, {:.1} reader-waits); \
+         CPU fallbacks {:.1} (no-dst-shadow {:.1}, in-place {:.1}, too-large {:.1}, oob {:.1}, alloc {:.1})",
+        s[0],
+        s[1] / 1024.0,
+        s[2],
+        s[3],
+        s[4],
+        s[5],
+        s[6],
+        s[7],
+        s[8],
+        s[9],
+        fb_total,
+        f[FallbackReason::NoDstShadow as usize],
+        f[FallbackReason::InPlace as usize],
+        f[FallbackReason::TooLarge as usize],
+        f[FallbackReason::OutOfBounds as usize],
+        f[FallbackReason::NoHostOrAlloc as usize],
+    );
+    let every = check_every();
+    if every > 0 {
+        let c: [u64; 6] = std::array::from_fn(|i| CHECK_STATS[i].load(Relaxed));
+        tracing::info!(
+            "GPU copy check since start (VICTORY_GPU_COPIES_CHECK={every}): {} checked, {} exact, {} gpu-fresher, \
+             {} mismatches (gpu-copy {}, upload {}, cpu-stale {})",
+            c[0],
+            c[1],
+            c[2],
+            c[3] + c[4] + c[5],
+            c[3],
+            c[4],
+            c[5],
+        );
+    }
+}
+
+/// Pure deduplicated tracker for `Step::Copy` blocks (Step 1 release
+/// diagnostics via `VICTORY_BLOCKED_COPY_LOG=1`, plus cheap counters always).
+#[derive(Default)]
+pub(crate) struct BlockedCopyTracker {
+    /// `(src_page, dst_page, len, count, by_src, by_dst)`
+    seen: Vec<(usize, usize, usize, u64, bool, bool)>,
+}
+
+impl BlockedCopyTracker {
+    /// Records one blocked `(src, dst, len)`. Returns `Some(distinct_index)`
+    /// (1-based, `<= 16`) when this distinct key should be logged immediately.
+    pub(crate) fn record(
+        &mut self,
+        src: usize,
+        dst: usize,
+        len: usize,
+        by_src: bool,
+        by_dst: bool,
+    ) -> Option<usize> {
+        let key = (src & !0xfff, dst & !0xfff, len);
+        if let Some(entry) = self.seen.iter_mut().find(|e| (e.0, e.1, e.2) == key) {
+            entry.3 += 1;
+            return None;
+        }
+        if self.seen.len() < 256 {
+            self.seen.push((key.0, key.1, key.2, 1, by_src, by_dst));
+            let n = self.seen.len();
+            if n <= 16 {
+                return Some(n);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn distinct_len(&self) -> usize {
+        self.seen.len()
+    }
+
+    /// Formats up to `limit` most frequent blocking `(src_page -> dst_page + len)` entries.
+    pub(crate) fn format_top(&self, limit: usize) -> String {
+        let mut most = self.seen.clone();
+        most.sort_unstable_by_key(|s| std::cmp::Reverse(s.3));
+        most.iter()
+            .take(limit)
+            .map(|s| {
+                let side = match (s.4, s.5) {
+                    (true, true) => "src+dst",
+                    (true, false) => "src",
+                    (false, true) => "dst",
+                    (false, false) => "other",
+                };
+                format!("{:#x}->{:#x}+{:#x}({side}) {}x", s.0, s.1, s.2, s.3)
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+/// Cheap cumulative counters for CPU `Step::Copy` blocks (always compiled,
+/// zero overhead on non-blocking copies):
+/// - 0: total blocked copies
+/// - 1: blocked by `src` only (i.e. `!by_dst` and `fill_ahead` refused `src`)
+/// - 2: blocked by `dst` only
+/// - 3: blocked by both `src` and `dst`
+/// - 4: `src` had a carded shadow
+/// - 5: `dst` had a carded shadow
+/// - 6: checked after wait (`VICTORY_BLOCKED_COPY_LOG=1`)
+/// - 7: source bytes changed after wait
+/// - 8: destination bytes changed after wait
+pub(crate) static BLOCKED_COPY_COUNTS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+
+static BLOCKED_SEEN: Mutex<Option<BlockedCopyTracker>> = Mutex::new(None);
+
+/// Records cheap blocked-copy classification counters and (when
+/// `VICTORY_BLOCKED_COPY_LOG=1`) tracks distinct blocking `(src, dst, len)`
+/// copies. Returns `true` when this distinct copy should be logged now.
+pub(crate) fn note_blocked_copy(
+    src: usize,
+    dst: usize,
+    len: usize,
+    by_src: bool,
+    by_dst: bool,
+    src_carded: bool,
+    dst_carded: bool,
+) -> bool {
+    BLOCKED_COPY_COUNTS[0].fetch_add(1, Relaxed);
+    match (by_src, by_dst) {
+        (true, false) => {
+            BLOCKED_COPY_COUNTS[1].fetch_add(1, Relaxed);
+        }
+        (false, true) => {
+            BLOCKED_COPY_COUNTS[2].fetch_add(1, Relaxed);
+        }
+        (true, true) => {
+            BLOCKED_COPY_COUNTS[3].fetch_add(1, Relaxed);
+        }
+        (false, false) => {}
+    }
+    if src_carded {
+        BLOCKED_COPY_COUNTS[4].fetch_add(1, Relaxed);
+    }
+    if dst_carded {
+        BLOCKED_COPY_COUNTS[5].fetch_add(1, Relaxed);
+    }
+    if !blocked_copy_log() {
+        return false;
+    }
+    let mut guard = BLOCKED_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .get_or_insert_with(BlockedCopyTracker::default)
+        .record(src, dst, len, by_src, by_dst)
+        .is_some()
+}
+
+/// Logs the release blocked-copy summary on the frame-rate line when either
+/// `VICTORY_BLOCKED_COPY_LOG=1` or any CPU `Step::Copy` blocked.
+pub(crate) fn log_blocked_copy_line() {
+    let total = BLOCKED_COPY_COUNTS[0].load(Relaxed);
+    let log_detail = blocked_copy_log();
+    if total == 0 && !log_detail {
+        return;
+    }
+    let src_only = BLOCKED_COPY_COUNTS[1].load(Relaxed);
+    let dst_only = BLOCKED_COPY_COUNTS[2].load(Relaxed);
+    let both = BLOCKED_COPY_COUNTS[3].load(Relaxed);
+    let src_carded = BLOCKED_COPY_COUNTS[4].load(Relaxed);
+    let dst_carded = BLOCKED_COPY_COUNTS[5].load(Relaxed);
+    if log_detail {
+        let checked = BLOCKED_COPY_COUNTS[6].load(Relaxed);
+        let src_changed = BLOCKED_COPY_COUNTS[7].load(Relaxed);
+        let dst_changed = BLOCKED_COPY_COUNTS[8].load(Relaxed);
+        let (distinct, top) = {
+            let guard = BLOCKED_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            match guard.as_ref() {
+                Some(t) => (t.distinct_len(), t.format_top(6)),
+                None => (0, String::new()),
+            }
+        };
+        tracing::info!(
+            "blocked CPU buffer copies since start (VICTORY_BLOCKED_COPY_LOG=1): {total} total \
+             (src-only {src_only}, dst-only {dst_only}, both {both}; carded src {src_carded}, dst {dst_carded}); \
+             {checked} checked after wait (src changed {src_changed}, dst changed {dst_changed}); \
+             {distinct} distinct, top: {top}"
+        );
+    } else if enabled() {
+        tracing::info!(
+            "blocked CPU buffer copies since start: {total} total (src-only {src_only}, dst-only {dst_only}, \
+             both {both}; carded src {src_carded}, dst {dst_carded})"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shadow(resource_key: usize, written: bool, carded: bool) -> ShadowInfo {
+        ShadowInfo {
+            resource_key,
+            in_place: false,
+            written,
+            carded,
+            fits: true,
+        }
+    }
+
+    #[test]
+    fn env_parsing_defaults_and_values() {
+        assert!(!parse_enabled(None));
+        assert!(!parse_enabled(Some("0")));
+        assert!(!parse_enabled(Some("true")));
+        assert!(parse_enabled(Some("1")));
+        assert!(parse_enabled(Some(" 1 ")));
+
+        assert_eq!(parse_check_every(None), 0);
+        assert_eq!(parse_check_every(Some("0")), 0);
+        assert_eq!(parse_check_every(Some("abc")), 0);
+        assert_eq!(parse_check_every(Some("64")), 64);
+        assert_eq!(parse_check_every(Some(" 128 ")), 128);
+
+        assert!(!parse_blocked_copy_log(None));
+        assert!(!parse_blocked_copy_log(Some("0")));
+        assert!(parse_blocked_copy_log(Some("1")));
+    }
+
+    #[test]
+    fn plan_copy_selects_gpu_upload_and_fallbacks() {
+        let heap = shadow(0x100, true, true);
+        let small_dst = shadow(0x200, false, false);
+        let ro_src = shadow(0x300, false, true);
+        let in_place = ShadowInfo { in_place: true, ..heap };
+        let oob = ShadowInfo { fits: false, ..heap };
+
+        assert_eq!(plan_copy(0, Some(heap), Some(heap)), CopyPlan::Noop);
+        assert_eq!(
+            plan_copy(4096, None, Some(heap)),
+            CopyPlan::Fallback(FallbackReason::NoDstShadow)
+        );
+        assert_eq!(
+            plan_copy(4096, Some(in_place), Some(heap)),
+            CopyPlan::Fallback(FallbackReason::InPlace)
+        );
+        assert_eq!(
+            plan_copy(4096, Some(oob), Some(heap)),
+            CopyPlan::Fallback(FallbackReason::OutOfBounds)
+        );
+        // GPU-to-GPU across distinct buffers.
+        assert_eq!(
+            plan_copy(20_480, Some(small_dst), Some(heap)),
+            CopyPlan::GpuToGpu { same_buffer: false }
+        );
+        // GPU-to-GPU within the same buffer requires `between` bounce.
+        assert_eq!(
+            plan_copy(20_480, Some(heap), Some(heap)),
+            CopyPlan::GpuToGpu { same_buffer: true }
+        );
+        // GPU-to-GPU above MAX_GPU_TO_GPU_COPY_BYTES falls back.
+        assert_eq!(
+            plan_copy(MAX_GPU_TO_GPU_COPY_BYTES + 1, Some(small_dst), Some(heap)),
+            CopyPlan::Fallback(FallbackReason::TooLarge)
+        );
+        // CPU-only source (no shadow or unwritten shadow) uses UploadToGpu up to 8 MiB.
+        assert_eq!(plan_copy(4096, Some(heap), None), CopyPlan::UploadToGpu);
+        assert_eq!(plan_copy(4096, Some(heap), Some(ro_src)), CopyPlan::UploadToGpu);
+        assert_eq!(
+            plan_copy(MAX_UPLOAD_COPY_BYTES + 1, Some(heap), None),
+            CopyPlan::Fallback(FallbackReason::TooLarge)
+        );
+    }
+
+    #[test]
+    fn classify_wait_distinguishes_gpu_src_and_cpu_src() {
+        let written = vec![(0x1000_0000, 0x1ae0_0000)]; // 174 MiB shared heap
+
+        // GPU-to-GPU copy inside the 174 MiB heap: never blocks on its own!
+        assert_eq!(
+            classify_wait(&written, 0x1010_0000, 0x1020_0000, 20_480, false, false),
+            CopyWait::ForReaders
+        );
+        // Upload-to-GPU copy FROM outside the heap INTO the 174 MiB heap: does NOT block!
+        assert_eq!(
+            classify_wait(&written, 0x1010_0000, 0x2000_0000, 4096, true, false),
+            CopyWait::ForReaders
+        );
+        // Upload-to-GPU copy whose CPU-read `src` IS in `written`: MUST wait.
+        assert_eq!(
+            classify_wait(&written, 0x2000_0000, 0x1020_0000, 4096, true, false),
+            CopyWait::Yes
+        );
+        // Completely disjoint copy: free to mirror at submit time.
+        assert_eq!(
+            classify_wait(&written, 0x3000_0000, 0x2000_0000, 4096, true, false),
+            CopyWait::No
+        );
+        // Disjoint GPU-to-GPU copy whose source is an uncompared WC card buffer
+        // (`VICTORY_SKIP_WC_COMPARE=1`): must NOT mirror stale title RAM (`ForReaders`).
+        assert_eq!(
+            classify_wait(&written, 0x3000_0000, 0x2000_0000, 4096, false, true),
+            CopyWait::ForReaders
+        );
+    }
+
+    #[test]
+    fn evaluate_steps_enforces_ordering_and_aliasing_without_spurious_blocks() {
+        let heap_written = vec![(0x1000_0000, 0x1ae0_0000)];
+        let allow_all = |_, _| true;
+
+        // 1. GPU-to-GPU copy inside the 174 MiB heap + refresh of SAME shadow: NO WAIT!
+        let steps = [
+            AbstractStep::Refresh { shadow: 1, at: 0x1010_0000, len: 4096 },
+            AbstractStep::GpuCopy {
+                dst_shadow: 1,
+                dst: 0x1010_0000,
+                src: 0x1020_0000,
+                len: 4096,
+                needs_cpu_src: false,
+                src_wc_uncompared: false,
+            },
+            AbstractStep::Refresh { shadow: 1, at: 0x1010_0000, len: 4096 },
+        ];
+        assert_eq!(evaluate_steps(&heap_written, &[], &steps, allow_all), None);
+
+        // 2. Fill BEFORE the GPU copy reads pre-copy bytes: NO WAIT!
+        let steps_before = [
+            AbstractStep::Fill { src: 0x1010_0000, len: 256 },
+            AbstractStep::GpuCopy {
+                dst_shadow: 1,
+                dst: 0x1010_0000,
+                src: 0x1020_0000,
+                len: 4096,
+                needs_cpu_src: false,
+                src_wc_uncompared: false,
+            },
+        ];
+        assert_eq!(evaluate_steps(&heap_written, &[], &steps_before, allow_all), None);
+
+        // 3. Fill AFTER an unmirrored GPU copy reading its destination: MUST WAIT!
+        let steps_after = [
+            AbstractStep::GpuCopy {
+                dst_shadow: 1,
+                dst: 0x1010_0000,
+                src: 0x1020_0000,
+                len: 4096,
+                needs_cpu_src: false,
+                src_wc_uncompared: false,
+            },
+            AbstractStep::Fill { src: 0x1010_0100, len: 256 },
+        ];
+        assert_eq!(
+            evaluate_steps(&heap_written, &[], &steps_after, allow_all),
+            Some(BlockOutcome::GpuCopySameSubReader)
+        );
+
+        // 4. Refresh of a DIFFERENT aliased shadow after unmirrored GPU copy: MUST WAIT!
+        let steps_alias = [
+            AbstractStep::GpuCopy {
+                dst_shadow: 1,
+                dst: 0x1010_0000,
+                src: 0x1020_0000,
+                len: 4096,
+                needs_cpu_src: false,
+                src_wc_uncompared: false,
+            },
+            AbstractStep::Refresh { shadow: 2, at: 0x1010_0000, len: 256 },
+        ];
+        assert_eq!(
+            evaluate_steps(&heap_written, &[], &steps_alias, allow_all),
+            Some(BlockOutcome::GpuCopySameSubAliasRefresh)
+        );
+
+        // 5. In-flight unmirrored GPU copy blocks a subsequent submission's Fill,
+        //    CpuCopy, Texture, Plane, and aliased-shadow Refresh, but does NOT block
+        //    unrelated Fills elsewhere in the 174 MiB heap or same-shadow Refresh!
+        let inflight = vec![(1usize, 0x1010_0000usize, 0x1010_1000usize)];
+        assert_eq!(
+            evaluate_steps(&heap_written, &inflight, &[AbstractStep::Fill { src: 0x1010_0200, len: 64 }], allow_all),
+            Some(BlockOutcome::GpuCopyInflightFill)
+        );
+        assert_eq!(
+            evaluate_steps(&heap_written, &inflight, &[AbstractStep::Fill { src: 0x1050_0000, len: 64 }], allow_all),
+            None
+        );
+        assert_eq!(
+            evaluate_steps(&[], &inflight, &[AbstractStep::CpuCopy { dst: 0x3000_0000, src: 0x1010_0200, len: 64 }], allow_all),
+            Some(BlockOutcome::GpuCopySameSubReader)
+        );
+        assert_eq!(
+            evaluate_steps(&[], &inflight, &[AbstractStep::Texture { at: 0x1010_0200, len: 64 }], allow_all),
+            Some(BlockOutcome::GpuCopySameSubReader)
+        );
+        assert_eq!(
+            evaluate_steps(&[], &inflight, &[AbstractStep::Plane { at: 0x1010_0200, len: 64 }], allow_all),
+            Some(BlockOutcome::GpuCopySameSubReader)
+        );
+        assert_eq!(
+            evaluate_steps(&heap_written, &inflight, &[AbstractStep::Refresh { shadow: 2, at: 0x1010_0000, len: 64 }], allow_all),
+            Some(BlockOutcome::GpuCopyInflightAliasRefresh)
+        );
+        assert_eq!(
+            evaluate_steps(&heap_written, &inflight, &[AbstractStep::Refresh { shadow: 1, at: 0x1010_0000, len: 64 }], allow_all),
+            None
+        );
+
+        // 6. CpuCopy, Texture, Plane, Run, and CpuCopy reading an unmirrored GpuCopy dst.
+        assert_eq!(
+            evaluate_steps(
+                &heap_written,
+                &[],
+                &[AbstractStep::CpuCopy { dst: 0x1010_0000, src: 0x2000_0000, len: 64 }],
+                allow_all,
+            ),
+            Some(BlockOutcome::CpuCopy)
+        );
+        assert_eq!(
+            evaluate_steps(
+                &heap_written,
+                &[],
+                &[
+                    AbstractStep::GpuCopy {
+                        dst_shadow: 1,
+                        dst: 0x1010_0000,
+                        src: 0x1020_0000,
+                        len: 4096,
+                        needs_cpu_src: false,
+                        src_wc_uncompared: false,
+                    },
+                    AbstractStep::CpuCopy { dst: 0x3000_0000, src: 0x1010_0000, len: 64 },
+                ],
+                allow_all,
+            ),
+            Some(BlockOutcome::GpuCopySameSubReader)
+        );
+        assert_eq!(
+            evaluate_steps(&heap_written, &[], &[AbstractStep::Texture { at: 0x1010_0000, len: 64 }], allow_all),
+            Some(BlockOutcome::Texture)
+        );
+        assert_eq!(
+            evaluate_steps(&heap_written, &[], &[AbstractStep::Plane { at: 0x1010_0000, len: 64 }], allow_all),
+            Some(BlockOutcome::Texture)
+        );
+        assert_eq!(
+            evaluate_steps(&heap_written, &[], &[AbstractStep::Run], allow_all),
+            Some(BlockOutcome::Run)
+        );
+
+        // 7. Chained GPU copies: heap -> B (outside heap) -> C (outside heap), followed by Fill(C) MUST WAIT!
+        let steps_chained = [
+            AbstractStep::GpuCopy {
+                dst_shadow: 2,
+                dst: 0x3000_0000,
+                src: 0x1020_0000, // in heap_written -> B is unmirrored
+                len: 4096,
+                needs_cpu_src: false,
+                src_wc_uncompared: false,
+            },
+            AbstractStep::GpuCopy {
+                dst_shadow: 3,
+                dst: 0x4000_0000,
+                src: 0x3000_0000, // reads unmirrored B -> C must also be unmirrored
+                len: 4096,
+                needs_cpu_src: false,
+                src_wc_uncompared: false,
+            },
+            AbstractStep::Fill { src: 0x4000_0100, len: 64 },
+        ];
+        assert_eq!(
+            evaluate_steps(&heap_written, &[], &steps_chained, allow_all),
+            Some(BlockOutcome::GpuCopySameSubReader)
+        );
+        // Same chain without the trailing Fill does NOT wait.
+        assert_eq!(
+            evaluate_steps(&heap_written, &[], &steps_chained[..2], allow_all),
+            None
+        );
+
+        // 8. Disjoint GPU copy from an uncompared WC card buffer marks dst unmirrored
+        //    so a subsequent same-sub reader waits while flights exist, yet still
+        //    terminates when written and inflight are empty.
+        let steps_wc = [
+            AbstractStep::GpuCopy {
+                dst_shadow: 4,
+                dst: 0x5000_0000,
+                src: 0x6000_0000,
+                len: 4096,
+                needs_cpu_src: false,
+                src_wc_uncompared: true,
+            },
+            AbstractStep::Fill { src: 0x5000_0100, len: 64 },
+        ];
+        assert_eq!(
+            evaluate_steps(&heap_written, &[], &steps_wc, allow_all),
+            Some(BlockOutcome::GpuCopySameSubReader)
+        );
+        assert_eq!(evaluate_steps(&[], &[], &steps_wc, allow_all), None);
+
+        // 9. Empty written + empty inflight ALWAYS returns None (termination guarantee for relay_wait).
+        assert_eq!(evaluate_steps(&[], &[], &steps_after, |_, _| false), None);
+    }
+
+    #[test]
+    fn classify_check_distinguishes_exact_fresher_and_real_mismatches() {
+        let a = [1u8, 2, 3, 4];
+        let b = [1u8, 2, 9, 4];
+
+        assert_eq!(classify_check(&a, Some(&a), &a, false, false), CheckVerdict::ExactMatch);
+        assert_eq!(classify_check(&a, None, &a, true, false), CheckVerdict::ExactMatch);
+        // GPU copy itself produced wrong bytes vs verify_src.
+        assert_eq!(
+            classify_check(&b, Some(&a), &a, false, true),
+            CheckVerdict::GpuCopyMismatch {
+                first_offset: 2,
+                got: 9,
+                expected: 3,
+                diff_bytes: 1,
+            }
+        );
+        // Upload scratch mismatch.
+        assert_eq!(
+            classify_check(&b, None, &a, true, false),
+            CheckVerdict::UploadMismatch {
+                first_offset: 2,
+                got: 9,
+                expected: 3,
+                diff_bytes: 1,
+            }
+        );
+        // GPU-to-GPU saw fresher GPU-written bytes while in-flight/same-sub wrote src.
+        assert_eq!(
+            classify_check(&b, Some(&b), &a, false, true),
+            CheckVerdict::GpuFresher {
+                first_offset: 2,
+                diff_bytes: 1,
+            }
+        );
+        // GPU-to-GPU differed from CPU without any GPU write to src -> stale src shadow!
+        assert_eq!(
+            classify_check(&b, Some(&b), &a, false, false),
+            CheckVerdict::CpuStaleMismatch {
+                first_offset: 2,
+                got: 9,
+                expected: 3,
+                diff_bytes: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn blocked_copy_tracker_deduplicates_and_ranks_top() {
+        let mut tracker = BlockedCopyTracker::default();
+        assert_eq!(tracker.record(0x1000_0040, 0x2000_0080, 2048, true, false), Some(1));
+        assert_eq!(tracker.record(0x1000_0f00, 0x2000_0010, 2048, true, false), None);
+        assert_eq!(tracker.record(0x3000_0000, 0x4000_0000, 20480, false, true), Some(2));
+        assert_eq!(tracker.record(0x3000_0000, 0x4000_0000, 20480, false, true), None);
+        assert_eq!(tracker.record(0x3000_0000, 0x4000_0000, 20480, false, true), None);
+        assert_eq!(tracker.distinct_len(), 2);
+        let top = tracker.format_top(2);
+        assert!(top.starts_with("0x30000000->0x40000000+0x5000(dst) 3x, 0x10000000->0x20000000+0x800(src) 2x"), "{top}");
+    }
+}

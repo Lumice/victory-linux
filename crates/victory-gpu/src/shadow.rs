@@ -77,6 +77,8 @@ pub(crate) struct Shadow {
     /// Asks for the copy that gave no length (root views: they read from
     /// their address to the copy's end, whatever lies there).
     unsized_asks: AtomicU64,
+    /// Whether shaders or GPU-side copies were ever declared to write it.
+    written: std::sync::atomic::AtomicBool,
     /// A number no other copy has had. Its address is no name for a copy:
     /// one let go and another made may share it.
     id: u64,
@@ -2765,6 +2767,7 @@ impl Shadow {
             used: AtomicU64::new(crate::host::moment()),
             asked: [AtomicU64::new(u64::MAX), AtomicU64::new(0)],
             unsized_asks: AtomicU64::new(0),
+            written: std::sync::atomic::AtomicBool::new(false),
             id: {
                 static NEXT: AtomicU64 = AtomicU64::new(1);
                 NEXT.fetch_add(1, Ordering::Relaxed)
@@ -2800,8 +2803,54 @@ impl Shadow {
         if self.place.is_some() {
             return;
         }
+        self.written.store(true, Ordering::Relaxed);
         let len = len.min(self.left(address));
         list.defer_gpu_write(self, address as usize, len as usize);
+    }
+
+    /// Whether shaders or GPU-side copies were ever declared to write this copy.
+    pub(crate) fn written(&self) -> bool {
+        self.written.load(Ordering::Relaxed)
+    }
+
+    /// Whether this copy is mapped in place over title memory (`VICTORY_INPLACE`).
+    pub(crate) fn in_place(&self) -> bool {
+        self.place.is_some()
+    }
+
+    /// Updates the copy's reference side (`Card::staging` for card-resident
+    /// copies, or `before` snapshot for shared copies) after a GPU-side copy
+    /// mirrored `bytes` into title memory at `address` with no conflicting
+    /// flights in the air. Called after `Host::card_before` and `take_snapshots`
+    /// without marking `Card::dirty`, so landing compares only subsequent GPU
+    /// mutations against `bytes`.
+    pub(crate) fn placed_copy(&self, address: usize, bytes: &[u8]) {
+        let (from, to) = self.inside(address, bytes.len());
+        if from >= to || self.place.is_some() {
+            return;
+        }
+        let slice = &bytes[self.start as usize + from - address..][..to - from];
+        let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
+        if self.card.is_some() {
+            // SAFETY: `[from, to)` lies inside `self.len`, which `self.data`
+            // maps. Holding `self.before` excludes `card_merge_relay` on
+            // `victory-relay`, and `[address, address + bytes.len())` is in
+            // `self.pending`, so no refresh writes these offsets.
+            unsafe {
+                std::ptr::copy_nonoverlapping(slice.as_ptr(), self.data.add(from), slice.len());
+            }
+        } else if let Some(snapshot) = before.as_mut() {
+            // SAFETY: `snapshot` holds `self.len` bytes (`writing`).
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    slice.as_ptr(),
+                    snapshot.as_mut_ptr().add(from),
+                    slice.len(),
+                );
+            }
+        }
+        drop(before);
+        self.changed(from, to);
     }
 
     /// At submission, after the range's refresh: a submitted list's shaders
@@ -4121,6 +4170,85 @@ pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
 /// (a root view: the caller reads on to the copy's end).
 pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
     lookup(address, len, false, None).map(|(shadow, _)| shadow)
+}
+
+/// The existing host copy covering `[address, address + len)`, if one was
+/// already created (checks registered title buffers first, then existing
+/// `LOOSE` windows when not in a registered buffer or when a small registered
+/// buffer qualifies for `VICTORY_FOLD_BUFFERS`, without allocating).
+pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    let end = address.checked_add(len.max(1))?;
+    let loose_range: Option<(u64, u64)> = {
+        let map = buffers_shared();
+        match map
+            .range(..=(address, usize::MAX))
+            .rev()
+            .take(64)
+            .find(|(_, e)| e.end >= end)
+        {
+            Some((_, Entry { shadow: Some(shadow), .. })) => return Some(shadow.clone()),
+            Some((k, e)) => {
+                let buf_len = e.end.saturating_sub(k.0);
+                let size = buf_len.next_multiple_of(1 << 16);
+                let big = cards() && size >= card_limits().0;
+                (!big && fold_buffers() && size <= window()).then_some((k.0, e.end))
+            }
+            None => Some((address, end)),
+        }
+    };
+    let (loose_start, loose_end) = loose_range?;
+    let named = window_of(loose_start, loose_end, window());
+    let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+    if let Some(shadow) = map.get(&named) {
+        return Some(shadow.clone());
+    }
+    let ask_named = window_of(address, end, window());
+    if ask_named != named
+        && let Some(shadow) = map.get(&ask_named)
+    {
+        return Some(shadow.clone());
+    }
+    let there = map
+        .range(..=(address, u64::MAX))
+        .rev()
+        .take(64)
+        .map(|(key, _)| *key);
+    if let Some(key) = holder(there, address, end) {
+        return map.get(&key).cloned();
+    }
+    None
+}
+
+/// Materializes a destination `Shadow` via [`find`] only when `[address,
+/// address + len)` lies inside a standalone registered title buffer of at most
+/// `max_buf_len` bytes that has no already-shadowed enclosing buffer. Avoids
+/// allocating large unused shadows for staging buffers and prevents creating
+/// overlapping shadows inside an already-shadowed heap, while allowing small
+/// standalone destinations of GPU-to-GPU copies to stay on the GPU on their
+/// very first copy.
+pub(crate) fn find_small_registered(address: u64, len: u64, max_buf_len: u64) -> Option<Arc<Shadow>> {
+    let end = address.checked_add(len.max(1))?;
+    let small = {
+        let map = buffers_shared();
+        let mut covering = map
+            .range(..=(address, usize::MAX))
+            .rev()
+            .take(64)
+            .filter(|(_, e)| e.end >= end);
+        let Some((k, e)) = covering.next() else {
+            return None;
+        };
+        if e.shadow.is_some() || e.end.saturating_sub(k.0) > max_buf_len {
+            return None;
+        }
+        // Refuse if an enclosing registered buffer (e.g. the 174 MiB shared
+        // heap) already owns a host shadow over this address range.
+        !covering.any(|(_, outer)| outer.shadow.is_some())
+    };
+    if !small {
+        return None;
+    }
+    find(address, len)
 }
 
 /// As [`find`], for an ask that is done with the copy when its list has
