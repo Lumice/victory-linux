@@ -11738,9 +11738,15 @@ impl Meter {
                 let pf = crate::descriptor_fence::PLACEMENT_AVOIDED_NULL
                     .each_ref()
                     .map(|c| c.load(Ordering::Relaxed));
+                let pr = crate::descriptor_fence::PLACEMENT_RETRY_STATS
+                    .each_ref()
+                    .map(|c| c.load(Ordering::Relaxed));
                 tracing::info!(
-                    "slot keep-shown (VICTORY_KEEP_SHOWN={}), since the start: {} moved, {} sized, {} other, {} incompatible -> {} kept old; {} neutral stand-ins; placement-failure null avoided: {} kept old, {} neutral",
+                    "slot keep-shown (VICTORY_KEEP_SHOWN={}, VICTORY_PLACE_RETRY_FRAMES={}), since the start: \
+                     {} moved, {} sized, {} other, {} incompatible -> {} kept old; {} neutral stand-ins; \
+                     placement-failure null avoided: {} kept old, {} neutral (retries skipped {}, retried {}, failed again reused {})",
                     crate::descriptor_fence::keep_shown(),
+                    crate::descriptor_fence::place_retry_frames(),
                     r[0],
                     r[1],
                     r[2],
@@ -11749,6 +11755,9 @@ impl Meter {
                     neutral,
                     pf[0],
                     pf[1],
+                    pr[0],
+                    pr[1],
+                    pr[2],
                 );
             }
             if crate::descriptor_fence::show_new_later() {

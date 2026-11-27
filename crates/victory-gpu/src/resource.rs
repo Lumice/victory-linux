@@ -2073,6 +2073,7 @@ pub(crate) fn let_go_idle() {
         idle_bytes,
     );
     if went > 0 {
+        crate::descriptor_fence::bump_room_epoch();
         crate::host::trail(|| {
             format!(
                 "sweep: {went} host copies of textures the title fills let go ({} KiB), each held by its title texture alone (no list, no slot); the first: title texture {:#x}",
@@ -2418,6 +2419,9 @@ impl Drop for HostTexture {
         }
         if self.partial_clamp_active.swap(false, Relaxed) {
             crate::partial_minlod::STATS[8].fetch_sub(1, Relaxed);
+        }
+        if self.bytes > 0 {
+            crate::descriptor_fence::bump_room_epoch();
         }
     }
 }

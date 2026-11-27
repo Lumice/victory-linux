@@ -139,6 +139,61 @@ impl KeptSlots {
     }
 }
 
+/// Sharded table of slots whose last placement attempt failed under
+/// `VICTORY_KEEP_SHOWN > 0` (`VICTORY_PLACE_RETRY_FRAMES`), avoiding per-frame
+/// neutral stand-in rewrites until VRAM headroom changes or `N` frames elapse.
+struct FailedPlaceSlots {
+    count: std::sync::atomic::AtomicU32,
+    shards: [Mutex<std::collections::HashMap<u32, crate::descriptor_fence::FailedPlacement>>; Self::SHARDS],
+}
+
+impl FailedPlaceSlots {
+    const SHARDS: usize = 512;
+
+    fn new() -> Self {
+        FailedPlaceSlots {
+            count: std::sync::atomic::AtomicU32::new(0),
+            shards: std::array::from_fn(|_| Mutex::new(std::collections::HashMap::new())),
+        }
+    }
+
+    fn has_any(&self) -> bool {
+        self.count.load(std::sync::atomic::Ordering::Acquire) > 0
+    }
+
+    fn get(&self, index: u32) -> Option<crate::descriptor_fence::FailedPlacement> {
+        if !self.has_any() {
+            return None;
+        }
+        self.shards[index as usize % Self::SHARDS]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&index)
+            .copied()
+    }
+
+    fn set(&self, index: u32, entry: crate::descriptor_fence::FailedPlacement) {
+        let mut shard = self.shards[index as usize % Self::SHARDS]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if shard.insert(index, entry).is_none() {
+            self.count.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    fn clear(&self, index: u32) {
+        if !self.has_any() {
+            return;
+        }
+        let mut shard = self.shards[index as usize % Self::SHARDS]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if shard.remove(&index).is_some() {
+            self.count.fetch_sub(1, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
 pub(crate) struct HostHeap {
     /// Unique monotonic identifier for this host heap (avoids raw-pointer ABA
     /// in deferred descriptor queues).
@@ -178,6 +233,8 @@ pub(crate) struct HostHeap {
     /// released the resource may still be read, and a freed host resource
     /// read there is a GPU page fault (the console reads stale memory).
     kept: KeptSlots,
+    /// Placement-failure retry throttle per title slot (`VICTORY_PLACE_RETRY_FRAMES`).
+    failed_place: FailedPlaceSlots,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, Vec<bool>)>,
@@ -1626,6 +1683,7 @@ impl HostHeap {
             copied: Mutex::new(Vec::new()),
             copied_bytes: Mutex::new(Vec::new()),
             kept: KeptSlots::new((count + extra) as usize),
+            failed_place: FailedPlaceSlots::new(),
             next: Mutex::new((0, vec![false; extra as usize])),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
@@ -1753,7 +1811,29 @@ impl HostHeap {
                 return;
             }
         }
-        if crate::descriptor_fence::keep_shown() > 0
+        let keep_level = crate::descriptor_fence::keep_shown();
+        let retry_frames = if !self.sampler && keep_level > 0 {
+            crate::descriptor_fence::place_retry_frames()
+        } else {
+            0
+        };
+        if retry_frames > 0
+            && self.failed_place.has_any()
+            && let Some(failed) = self.failed_place.get(index)
+            && !crate::descriptor_fence::should_retry_placement(
+                failed,
+                key,
+                crate::frame::current(),
+                crate::descriptor_fence::room_epoch(),
+                crate::resource::room_lately(),
+                retry_frames,
+            )
+        {
+            crate::descriptor_fence::PLACEMENT_RETRY_STATS[0]
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
+        if keep_level > 0
             && !self.sampler
             && self.made.get(index) == Some(0)
             && let Some(view) = view_at(i, generation)
@@ -2406,6 +2486,7 @@ impl HostHeap {
     /// instead of null so no shader reading the slot ever flashes solid black.
     /// Caller holds `self.made.lock(index)`.
     fn unmake(&self, index: u32) {
+        self.failed_place.clear(index);
         let Some(key) = self.made.get(index).filter(|&key| key != 0) else {
             return;
         };
@@ -3057,10 +3138,39 @@ impl HostHeap {
                 return Some(view);
             }
         }
+        let keep_level = crate::descriptor_fence::keep_shown();
+        let retry_frames = if !self.sampler && keep_level > 0 {
+            crate::descriptor_fence::place_retry_frames()
+        } else {
+            0
+        };
+        if for_draw
+            && !force_now
+            && !PUBLISHING.get()
+            && retry_frames > 0
+            && tag == VIEW_TAG
+            && key != 0
+            && self.failed_place.has_any()
+            && let Some(failed) = self.failed_place.get(index)
+            && !crate::descriptor_fence::should_retry_placement(
+                failed,
+                key,
+                crate::frame::current(),
+                crate::descriptor_fence::room_epoch(),
+                crate::resource::room_lately(),
+                retry_frames,
+            )
+            && let Some(view) = view_at(i, generation)
+        {
+            crate::descriptor_fence::PLACEMENT_RETRY_STATS[0]
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Some(view);
+        }
         let held = self.made.lock(index);
         let shown = self.made.get(index).unwrap_or(0);
         let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
         let Some(view) = view else {
+            self.failed_place.clear(index);
             // Not a view of ours (never written, or of a resource the
             // title released): nothing to read.
             if shown != 0 {
@@ -3115,7 +3225,6 @@ impl HostHeap {
             // one and uploads what it shows. Made null here, the texture
             // read as nothing for as long as it waited in the queue, every
             // time it got sharper.
-            let keep_level = crate::descriptor_fence::keep_shown();
             let old_view = (shown != 0)
                 .then(|| view_at(shown as u32, (shown >> 32) as u32))
                 .flatten();
@@ -3125,6 +3234,7 @@ impl HostHeap {
             {
                 let relation = kin(old, &view);
                 if relation == crate::descriptor_fence::Kin::Same {
+                    self.failed_place.clear(index);
                     KEPT_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     drop(held);
                     self.unmake_stale(index, stale);
@@ -3134,6 +3244,7 @@ impl HostHeap {
                     let kept = relation.kept(keep_level);
                     crate::descriptor_fence::note_rewritten(relation, kept);
                     if kept {
+                        self.failed_place.clear(index);
                         drop(held);
                         self.unmake_stale(index, stale);
                         return Some(view);
@@ -3144,6 +3255,7 @@ impl HostHeap {
             // had no compatible previous texture, install a 1x1 neutral gray
             // stand-in instead of null (all-zero black) until uploaded.
             if later && keep_level > 0 && !self.sampler && is_texture_view(&view) {
+                self.failed_place.clear(index);
                 self.made.set_clamp(index, 0);
                 self.made.set(index, 0);
                 let kept = neutral_for(&view, self.cpu(index));
@@ -3164,6 +3276,7 @@ impl HostHeap {
                 && let Some(after) = new_texture_created_fence(&view)
                 && after > crate::host::fence_completed()
             {
+                self.failed_place.clear(index);
                 if shown == 0 && keep_level > 0 && !self.kept.has(index) {
                     let kept = neutral_for(&view, self.cpu(index));
                     self.keep(index, kept);
@@ -3206,6 +3319,16 @@ impl HostHeap {
                 self.unmake_stale(index, stale);
                 return Some(view);
             }
+            let prev_failed = if !later && retry_frames > 0 {
+                self.failed_place.get(index)
+            } else {
+                None
+            };
+            let retrying_same = prev_failed.is_some_and(|f| f.key == key);
+            if retrying_same {
+                crate::descriptor_fence::PLACEMENT_RETRY_STATS[1]
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             let new_key = if later { 0 } else { key };
             // Clear published key while creating the descriptor so concurrent
             // lock-free readers wait on `self.made.lock(index)`.
@@ -3221,11 +3344,21 @@ impl HostHeap {
             if kept.is_none() && !later && keep_level > 0 && !self.sampler && is_texture_view(&view) {
                 // Placement/creation failed: never replace a compatible live
                 // texture with null, and leave `made` at `0` (not `key`) so
-                // future attempts retry once VRAM headroom recovers.
+                // future attempts retry when VRAM headroom changes or
+                // `VICTORY_PLACE_RETRY_FRAMES` elapse — without rewriting the
+                // stand-in every frame.
                 let keep_old = old_view
                     .as_ref()
                     .is_some_and(|old| kin(old, &view).kept(keep_level));
-                if keep_old {
+                let already_stood_in =
+                    retrying_same && prev_failed.is_some_and(|f| f.standin_written);
+                if already_stood_in {
+                    if keep_old {
+                        self.made.set(index, shown);
+                    }
+                    crate::descriptor_fence::PLACEMENT_RETRY_STATS[2]
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                } else if keep_old {
                     self.made.set(index, shown);
                     crate::descriptor_fence::PLACEMENT_AVOIDED_NULL[0]
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3236,10 +3369,24 @@ impl HostHeap {
                     crate::descriptor_fence::PLACEMENT_AVOIDED_NULL[1]
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
+                if retry_frames > 0 {
+                    let frame = crate::frame::current();
+                    self.failed_place.set(
+                        index,
+                        crate::descriptor_fence::FailedPlacement {
+                            key,
+                            retry_frame: frame.saturating_add(retry_frames),
+                            room_epoch: crate::descriptor_fence::room_epoch(),
+                            room_was_ok: crate::resource::room_lately(),
+                            standin_written: true,
+                        },
+                    );
+                }
                 drop(held);
                 self.unmake_stale(index, stale);
                 return Some(view);
             }
+            self.failed_place.clear(index);
             if kept.is_none() && !self.sampler {
                 null_for(&view, self.cpu(index));
             }
