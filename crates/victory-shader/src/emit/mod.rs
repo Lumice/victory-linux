@@ -521,6 +521,55 @@ pub(crate) fn with_shader_code_table<R>(on: bool, f: impl FnOnce() -> R) -> R {
     r
 }
 
+/// Wave64-on-wave32 barrier reductions (`VICTORY_SHADER_WAVE64`, default `0` = off):
+/// - `0` / unset: legacy output (unchanged).
+/// - `barrier` (or `1`): provably exact wave64-on-wave32 barrier reductions:
+///   1) coalesce back-to-back 2-dword `exchange_halves` pairs in
+///      `v_readfirstlane_b32` (`has` + `mine`) and `float64::sum64` (`lo` + `hi`)
+///      into one 4-dword exchange;
+///   2) double-buffer (ping-pong) inline `exchange_halves`,
+///      `exchange_halves_pair`, and `v_readlane_b32` slots across two 4-dword
+///      banks per console wave (when within the 8192-dword TGSM limit),
+///      eliminating the trailing `group_sync` of every inline exchange;
+///   3) forward CFG dataflow for `split_lds` pre-`ds_*` barriers, omitting
+///      barriers when LDS is `Clean`, on Read-After-Read (`ds_read*`), on
+///      consecutive writes proven single-thread (`WritesSingleThread(t)`), and
+///      on consecutive writes proven cross-thread dword-disjoint over the
+///      threadgroup (`WritesDisjoint`).
+///
+/// Part of the translation: `build.rs` hashes `VICTORY_SHADER_WAVE64` into
+/// [`translation_fingerprint`].
+pub fn shader_wave64() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = TEST_WAVE64.get() {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        match std::env::var("VICTORY_SHADER_WAVE64")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+        {
+            Some("1") | Some("barrier") => 1,
+            _ => 0,
+        }
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_WAVE64: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_shader_wave64<R>(mode: u8, f: impl FnOnce() -> R) -> R {
+    let prev = TEST_WAVE64.replace(Some(mode));
+    let r = f();
+    TEST_WAVE64.set(prev);
+    r
+}
+
 /// Everything a translation depends on besides the container: the
 /// translator's own source (hashed at build time), the value of every
 /// `VICTORY_*` switch it reads, the host facts the device hands it (widest
