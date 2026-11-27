@@ -17,6 +17,8 @@
 
 #[cfg(windows)]
 mod ambient;
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) mod bake_sources;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 #[cfg(windows)]
@@ -25,6 +27,8 @@ pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
 pub mod descriptor;
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) mod descriptor_fence;
 pub mod device;
 #[cfg(windows)]
 mod drvwatch;
@@ -94,6 +98,10 @@ mod tiles;
 pub mod signature;
 #[cfg(windows)]
 mod texture;
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) mod texture_retry;
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) mod vram_sweep;
 #[cfg(windows)]
 mod watch;
 #[cfg(windows)]

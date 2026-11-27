@@ -1133,6 +1133,14 @@ pub(crate) struct HostTexture {
     /// Whether its contents come from title memory ([`fills`]): counted in
     /// [`KINDS`] while it lives.
     filled: bool,
+    /// Highest direct-queue fence value signalled when this filled host
+    /// texture was created (`VICTORY_SHOW_NEW_LATER=1`); `0` for host-written
+    /// targets/depth/UAV textures.
+    pub(crate) created_fence: u64,
+    /// BLAKE3 hash of the last fully-committed, non-zero title-memory staging
+    /// upload recorded for this host copy (`VICTORY_BAKE_SOURCES=1`). `None`
+    /// while never uploaded or if the last upload was partial/all-zero.
+    pub(crate) uploaded_hash: std::sync::Mutex<Option<blake3::Hash>>,
     /// Made without memory of its own (`crate::tiles`): the tiles its
     /// levels have been given. Its `bytes` are 0: what it holds of the card
     /// is counted there.
@@ -1194,9 +1202,17 @@ fn textures() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize
     TEXTURES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// A title texture held alive ([`hold`]).
+/// A title texture held alive ([`hold`], [`alias_of`]).
 #[cfg(windows)]
 pub(crate) struct Held(This);
+
+#[cfg(windows)]
+impl Held {
+    /// The texture the handle keeps alive.
+    pub(crate) fn get(&self) -> This {
+        self.0
+    }
+}
 
 #[cfg(windows)]
 impl Drop for Held {
@@ -1243,7 +1259,7 @@ static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
 /// `VICTORY_ALIAS_COPY=0`: none is found, as before; `=1`: only textures
 /// of one level and one layer, as at first.
 #[cfg(windows)]
-pub(crate) fn alias_of(this: This) -> Option<This> {
+pub(crate) fn alias_of(this: This) -> Option<Held> {
     use std::sync::atomic::Ordering::Relaxed;
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if this.is_null()
@@ -1280,7 +1296,61 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
         && o.desc.flags & DEPTH == 0
         && target_format(o.desc.format) == o.desc.format
         && element(o.desc.format).is_some_and(|e| e.1 == 1 && Some(e) == element(r.desc.format));
-    same.then_some(other)
+    // Pinned under the lock: once it is let go, the title can drop its last
+    // reference, and the caller's alias copy still needs the texture
+    // (fxceless `a463dcb1` / #1336).
+    if !same || !crate::object::add_ref_alive(other) {
+        return None;
+    }
+    Some(Held(other))
+}
+
+/// Logs (once per shape pair, up to 64 lines) when a placed texture lies
+/// strictly inside the memory of a host-written target/UAV texture (not at
+/// its start, where [`alias_of`] matches): such a view reads from title
+/// memory that host GPU writes never reach (`victory-nvidia b3d49db3`).
+#[cfg(windows)]
+fn placed_inside_target(address: u64, this: This) {
+    let hit = {
+        let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+        targets
+            .range(..address)
+            .next_back()
+            .map(|(&start, &other)| (start, other))
+    };
+    let Some((start, other)) = hit else {
+        return;
+    };
+    let (r, o) = (resource(this), resource(other as This));
+    let Some(size) = footprint(&o.desc).map(|f| f.size) else {
+        return;
+    };
+    if address >= start.saturating_add(size) {
+        return;
+    }
+    static SAID: std::sync::Mutex<std::collections::BTreeSet<[u32; 8]>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let pair = [
+        r.desc.width as u32,
+        r.desc.height,
+        r.desc.format,
+        u32::from(r.desc.mip_levels),
+        o.desc.width as u32,
+        o.desc.height,
+        o.desc.format,
+        u32::from(o.desc.mip_levels),
+    ];
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if said.len() < 64 && said.insert(pair) {
+        tracing::warn!(
+            view = ?this,
+            texture = ?other,
+            offset = format_args!("{:#x}", address - start),
+            target_bytes = size,
+            target_flags = format_args!("{:#x}", o.desc.flags),
+            "a placed texture lies inside the memory of a texture the host writes, not at its start: it is filled from title memory, which the host's writes never reach (width, height, format, levels of each): {pair:?}"
+        );
+    }
 }
 
 /// Whether host copies are made on first use. On by default;
@@ -1503,6 +1573,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         };
         host.filled = fills(&r.desc);
         if host.filled {
+            host.created_fence = crate::host::fence_signalled();
             KINDS[0].fetch_add(1, Relaxed);
             KINDS[1].fetch_add(host.bytes, Relaxed);
         }
@@ -1905,14 +1976,29 @@ pub(crate) fn let_go_idle() {
     if !sweeping() {
         return;
     }
-    let idle_ms = crate::host::vram_idle_ms(crate::host::host().and_then(|h| h.video_memory()));
+    let video_memory = crate::host::host().and_then(|h| h.video_memory());
+    let policy = if crate::vram_sweep::enabled() {
+        let reserved = crate::shadow::card_room_kept().saturating_add(targets_room_kept());
+        crate::vram_sweep::decide(video_memory, room_percent(), reserved)
+    } else {
+        crate::vram_sweep::SweepPolicy::IdleMs(crate::host::vram_idle_ms(video_memory))
+    };
+    let completed_fence = crate::host::fence_completed();
     // What the title unmapped since the last sweep ([`note_unmapped`]): a
     // placed texture filled from there has lost its source and goes now
     // rather than after the idle time.
     let unmapped = take_unmapped();
+    if policy == crate::vram_sweep::SweepPolicy::UnmappedOnly
+        && !unmapped.all
+        && unmapped.ranges.is_empty()
+    {
+        crate::vram_sweep::record_sweep(true, 0, 0, 0);
+        return;
+    }
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
+    let (mut unmapped_went, mut idle_went, mut idle_bytes) = (0u64, 0u64, 0u64);
     let all = textures();
     for &at in all.iter() {
         // SAFETY: a texture leaves the table before it is freed, under the
@@ -1937,8 +2023,14 @@ pub(crate) fn let_go_idle() {
         let gone = {
             let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
             let idle = made.as_ref().is_some_and(|(host, _)| {
-                (source_gone
-                    || crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES))
+                let idle_due = match policy {
+                    crate::vram_sweep::SweepPolicy::UnmappedOnly => false,
+                    crate::vram_sweep::SweepPolicy::IdleMs(idle_ms) => {
+                        crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
+                    }
+                };
+                (source_gone || idle_due)
+                    && host.created_fence <= completed_fence
                     && std::sync::Arc::strong_count(host) == 1
                     && crate::host::references(&host.texture) == 1
             });
@@ -1957,12 +2049,24 @@ pub(crate) fn let_go_idle() {
             KINDS[3].fetch_add(host.bytes, Relaxed);
             went += 1;
             bytes += host.bytes;
+            if source_gone {
+                unmapped_went += 1;
+            } else {
+                idle_went += 1;
+                idle_bytes += host.bytes;
+            }
             if first.is_none() {
                 first = Some(at);
             }
             crate::host::retire(host);
         }
     }
+    crate::vram_sweep::record_sweep(
+        policy == crate::vram_sweep::SweepPolicy::UnmappedOnly,
+        unmapped_went,
+        idle_went,
+        idle_bytes,
+    );
     if went > 0 {
         crate::host::trail(|| {
             format!(
@@ -2228,6 +2332,8 @@ impl HostTexture {
             state: std::sync::atomic::AtomicU32::new(state),
             bytes,
             filled: false,
+            created_fence: 0,
+            uploaded_hash: std::sync::Mutex::new(None),
             tiled: None,
         }
     }
@@ -2245,6 +2351,8 @@ impl HostTexture {
             state: std::sync::atomic::AtomicU32::new(state),
             bytes: 0,
             filled: false,
+            created_fence: 0,
+            uploaded_hash: std::sync::Mutex::new(None),
             tiled: Some(tiled),
         }
     }
@@ -2301,6 +2409,15 @@ pub(crate) fn host_resource<'a>(
     Some(unsafe { &*std::ptr::from_ref(&host.texture) })
 }
 
+/// A title texture's host copy if it already exists (does not allocate one).
+#[cfg(windows)]
+pub(crate) fn made_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
+    if this.is_null() {
+        return None;
+    }
+    hosted(this, false).map(|made| made.0)
+}
+
 /// A title texture's host copy, shared, for a list to hold.
 #[cfg(windows)]
 pub(crate) fn host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
@@ -2308,6 +2425,16 @@ pub(crate) fn host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
         return None;
     }
     hosted(this, true).map(|made| made.0)
+}
+
+/// If `this` is a title-filled texture, ensures its host copy exists and
+/// returns the direct-queue fence value signalled when that host copy was
+/// created (`VICTORY_SHOW_NEW_LATER=1`). Returns `None` for buffers and
+/// host-written targets/depth/UAV textures.
+#[cfg(windows)]
+pub(crate) fn filled_created_fence(this: This) -> Option<u64> {
+    let copy = host_copy(this)?;
+    copy.filled.then_some(copy.created_fence)
 }
 
 /// A host texture like the title's: same description, in GPU memory,
@@ -3044,6 +3171,7 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     }
     map.insert((address, *desc), out as usize);
     crate::texture::placed_in_host_written(address, desc);
+    placed_inside_target(address, out);
     resource(out)
         .host
         .placed
