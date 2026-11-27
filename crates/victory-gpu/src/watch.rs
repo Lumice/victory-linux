@@ -120,7 +120,14 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     // triippywhale d0581a55). `VICTORY_VIEW_ASK=1` asks as before.
     #[cfg(feature = "diagnostics")]
     let all = pieces.len();
-    pieces.retain(|&(first, _)| !known_view(first * PAGE));
+    let known_views = known_views_on();
+    pieces.retain(|&(first, last)| {
+        if known_views {
+            !known_view_range(first * PAGE, last.saturating_mul(PAGE))
+        } else {
+            !known_view(first * PAGE)
+        }
+    });
     #[cfg(feature = "diagnostics")]
     AHEAD_VIEWS.fetch_add((all - pieces.len()) as u64, std::sync::atomic::Ordering::Relaxed);
     j.asked += 1;
@@ -227,6 +234,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     // such range asked again at each of its 70 flushes (run 76: 2,300
     // askings a frame with the switch on, as without it). They are asked
     // here, once; what is not write-watched stays with `writes`.
+    let known_views = known_views_on();
     for &(start, end) in ranges {
         if start >= end {
             continue;
@@ -234,8 +242,14 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
         // View memory the guards hold is not asked about: the asking can
         // only fail there, one failed kernel call for each such copy at
         // every submission, and `writes` answers it from the guards
-        // (after triippywhale cc368c7c).
-        if known_view(start) {
+        // (after triippywhale cc368c7c). With `VICTORY_KNOWN_VIEWS=1`,
+        // mapped physical-page views are skipped too (`known_view_range`).
+        let skip = if known_views {
+            known_view_range(start, end)
+        } else {
+            known_view(start)
+        };
+        if skip {
             #[cfg(feature = "diagnostics")]
             AHEAD_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             continue;
@@ -400,10 +414,28 @@ pub(crate) fn writes_into(
     guarded: bool,
     written: &mut Vec<(usize, u64)>,
 ) -> Option<u64> {
+    writes_into_with(start, end, guarded, known_views_on(), written)
+}
+
+fn writes_into_with(
+    start: usize,
+    end: usize,
+    guarded: bool,
+    known_views: bool,
+    written: &mut Vec<(usize, u64)>,
+) -> Option<u64> {
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
     written.clear();
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    // With `VICTORY_KNOWN_VIEWS=1`, unguarded checks (such as
+    // `texture::Staging::refresh_timed` and `refresh_ahead`) bail before
+    // locking `JOURNAL` or calling a doomed `GetWriteWatch` on known view memory.
+    if !guarded && known_views && known_view_range(first * PAGE, last.saturating_mul(PAGE)) {
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::WatchKnownView, 1);
+        return None;
+    }
     let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
     let j = &mut *j;
     // Asked ahead with the submission's other ranges: the journal has it.
@@ -416,7 +448,11 @@ pub(crate) fn writes_into(
     // View memory the guards already hold cannot be write-watched: the
     // kernel asking would only fail. Copies of it are flushed many times a
     // frame, each time paying that failed call before the guards answer.
-    let view = guarded && known_view(first * PAGE);
+    let view = if known_views {
+        known_view_range(first * PAGE, last.saturating_mul(PAGE))
+    } else {
+        guarded && known_view(first * PAGE)
+    };
     let mut count = 0;
     let failed = view || {
         count = (last - first) * PAGE / KERNEL_PAGE;
@@ -554,23 +590,63 @@ impl Tracked {
 /// Guarded blocks of view memory.
 const BLOCK: usize = PAGE;
 
+fn parse_known_views(val: Option<&str>) -> bool {
+    matches!(val.map(str::trim), Some("1"))
+}
+
+/// Whether [`known_view_range`] skips `GetWriteWatch` for guarded blocks and
+/// mapped `xmem` views, including unguarded (`guarded == false`) texture checks
+/// (`VICTORY_KNOWN_VIEWS=1`; opt-in, off when unset).
+fn known_views_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_known_views(std::env::var("VICTORY_KNOWN_VIEWS").ok().as_deref());
+        if on {
+            tracing::info!(
+                "known view ranges skip GetWriteWatch including unguarded texture checks \
+                 and mapped xmem views (VICTORY_KNOWN_VIEWS=1)"
+            );
+        }
+        on
+    })
+}
+
+/// Whether `VICTORY_VIEW_ASK=1` (or `VICTORY_GUARD_ASK=1`) asks the kernel
+/// anyway instead of skipping known view memory.
+fn view_ask() -> bool {
+    static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASK.get_or_init(|| {
+        ["VICTORY_VIEW_ASK", "VICTORY_GUARD_ASK"]
+            .iter()
+            .any(|n| std::env::var_os(n).is_some_and(|v| v == "1"))
+    })
+}
+
 /// Whether the block holding `start` is view memory the guards already
 /// hold (read-only by our hand, or noted absent): asking the kernel's write
 /// watch about it can only fail. `VICTORY_VIEW_ASK=1` (or
 /// `VICTORY_GUARD_ASK=1`) asks the kernel anyway, as before.
 fn known_view(start: usize) -> bool {
-    static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let ask = *ASK.get_or_init(|| {
-        ["VICTORY_VIEW_ASK", "VICTORY_GUARD_ASK"]
-            .iter()
-            .any(|n| std::env::var_os(n).is_some_and(|v| v == "1"))
-    });
-    if ask {
+    if view_ask() {
         return false;
     }
     let g = guards();
     let first = start / BLOCK;
     g.protected.contains(&first) || g.absent.contains(first) || (view_known() && g.viewed.contains(&first))
+}
+
+/// Whether `[start, end)` is already known to be view memory (guarded on its
+/// first block, or overlapping a mapped view in `crate::inplace::has_view_in`).
+/// Lock order: `GUARDS` is dropped inside `known_view` before `has_view_in`
+/// locks `VIEWS`.
+fn known_view_range(start: usize, end: usize) -> bool {
+    if view_ask() || start >= end {
+        return false;
+    }
+    if known_view(start) {
+        return true;
+    }
+    crate::inplace::has_view_in(start, end)
 }
 
 /// A set of blocks, a bit each, 64 to a word, the words by their number.
@@ -2367,6 +2443,89 @@ mod tests {
         let top = usize::MAX - 16;
         writing(top, PAGE);
         title_memory_remapped(top, usize::MAX);
+    }
+
+    #[test]
+    fn known_views_switch_is_opt_in() {
+        assert!(!parse_known_views(None));
+        assert!(!parse_known_views(Some("")));
+        assert!(!parse_known_views(Some("0")));
+        assert!(!parse_known_views(Some("true")));
+        assert!(parse_known_views(Some("1")));
+        assert!(parse_known_views(Some(" 1 ")));
+    }
+
+    /// `known_view_range` detects both guarded/absent blocks and mapped views
+    /// tracked by `inplace::title_memory_view`, and when `known_views` is
+    /// enabled `writes_into_with(..., false, true, ...)` skips `GetWriteWatch`
+    /// without breaking write-watched private allocations.
+    #[test]
+    fn known_view_range_skips_unguarded_writes_for_views_only() {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_ALL_ACCESS, MapViewOfFile, UnmapViewOfFile,
+        };
+        // 1. Write-watched private allocation: unguarded writes succeed until
+        //    the block is marked known-view, proving GetWriteWatch is skipped.
+        // SAFETY: private write-watched allocation freed below.
+        let watched = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                BLOCK,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        } as usize;
+        assert_ne!(watched, 0);
+        let mut out = Vec::new();
+        assert!(!known_view_range(watched, watched + BLOCK));
+        assert!(writes_into_with(watched, watched + BLOCK, false, true, &mut out).is_some());
+        let wb = watched / BLOCK;
+        {
+            let mut g = guards();
+            g.absent.insert(wb);
+        }
+        assert!(known_view(watched));
+        assert!(known_view_range(watched, watched + BLOCK));
+        assert!(writes_into_with(watched, watched + BLOCK, false, false, &mut out).is_some());
+        assert!(writes_into_with(watched, watched + BLOCK, false, true, &mut out).is_none());
+        {
+            let mut g = guards();
+            g.absent.remove(wb);
+        }
+        // SAFETY: release our allocation.
+        unsafe { VirtualFree(watched as *mut _, 0, MEM_RELEASE) };
+
+        // 2. Real mapped section view registered via `title_memory_view`:
+        //    `known_view_range` detects it even before any guard exists.
+        // SAFETY: private 64 KiB section view cleaned up below.
+        let (section, view, base) = unsafe {
+            let section = CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                BLOCK as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            let view = MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, BLOCK);
+            assert!(!view.Value.is_null());
+            (section, view, view.Value as usize)
+        };
+        assert!(!known_view(base));
+        assert!(!known_view_range(base, base + BLOCK));
+        crate::inplace::title_memory_view(base, BLOCK, section as usize, 0);
+        assert!(!known_view(base));
+        assert!(known_view_range(base, base + BLOCK));
+        assert!(writes_into_with(base, base + BLOCK, false, true, &mut out).is_none());
+        assert!(writes_into_with(base, base + BLOCK, true, true, &mut out).is_some());
+        title_memory_remapped(base, BLOCK);
+        // SAFETY: clean up the test section view.
+        unsafe {
+            UnmapViewOfFile(view);
+            CloseHandle(section);
+        }
     }
 }
 

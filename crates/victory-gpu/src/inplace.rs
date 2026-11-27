@@ -388,6 +388,20 @@ pub(crate) fn views_between(start: usize, end: usize) -> Vec<(usize, usize)> {
     out
 }
 
+/// Whether any title view overlaps `[start, end)` without allocating.
+pub(crate) fn has_view_in(start: usize, end: usize) -> bool {
+    if start >= end {
+        return false;
+    }
+    let v = views();
+    if let Some((&base, &(bytes, _, _))) = v.views.range(..=start).next_back()
+        && base.saturating_add(bytes) > start
+    {
+        return true;
+    }
+    v.views.range(start.saturating_add(1)..end).next().is_some()
+}
+
 /// The address of the 64 KiB page shown at `page` in every title view that
 /// shows it, `page`'s own address included; empty if `page` is not a view.
 pub(crate) fn pages_of(page: usize) -> Vec<usize> {
@@ -1463,6 +1477,22 @@ mod tests {
         assert!(!skip_own_view_commit(false, true));
         assert!(!skip_own_view_commit(true, false));
         assert!(skip_own_view_commit(true, true));
+    }
+
+    #[test]
+    fn has_view_in_matches_overlapping_views() {
+        let base = 0x7_6000_0000usize;
+        assert!(!has_view_in(base, base + 4 * K64));
+        assert!(!has_view_in(base, base));
+        title_memory_view(base + K64, 2 * K64, 91, 0);
+        assert!(!has_view_in(base, base + K64));
+        assert!(has_view_in(base, base + K64 + 1));
+        assert!(has_view_in(base + K64, base + 2 * K64));
+        assert!(has_view_in(base + 2 * K64, base + 4 * K64));
+        assert!(has_view_in(base, base + 4 * K64));
+        assert!(!has_view_in(base + 3 * K64, base + 4 * K64));
+        views_gone(base + K64, 2 * K64);
+        assert!(!has_view_in(base, base + 4 * K64));
     }
 
     /// Writing through our own view onto a `SEC_COMMIT` section with
