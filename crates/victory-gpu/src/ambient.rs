@@ -33,6 +33,14 @@
 //! stand-in's light coming back to it ([`once`]).
 //! `VICTORY_AMBIENT_SCRUB_VIOLET=1`: drop magenta/violet leftover probe memory
 //! before `raise` (`victory-nvidia 826ba150`).
+//! `VICTORY_AMBIENT_CLEAN=1`: per-channel `clear_air` NaN/Inf scrub, smooth
+//! crease-AO distance fade, NaN/zero-div guards, `most <= 1.0` exact probe
+//! replacement, and per-channel probe cap (`Victory-NV-Lite f84e6bb2`).
+//! `VICTORY_AMBIENT_SHOULDER=<luma>`: soft luminance shoulder in `keep`
+//! (`c / (1 + luma / shoulder)`, e.g. `4.0`, from `Victory-NV-Lite f84e6bb2`).
+//! `VICTORY_AMBIENT_TRUE_DEPTH=1`: exclude stencil-plane views when picking
+//! `Role::Resolve`'s depth SRV (`Victory-NV-Lite f84e6bb2` + `victory-nvidia`
+//! `d226814d`/`bda6e597` + `vi-br-port 783b2e11`).
 //!
 //! The air of a room is lit by the same probes: without rays they hold the
 //! sky's light indoors too, a brown veil at sunset. `VICTORY_AMBIENT_AIR`
@@ -85,6 +93,9 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
 /// visible surfaces: root parameter and place in its table, in dwords.
 pub(crate) const LIGHT: (u8, u32) = (1, 176);
 pub(crate) const DEPTH: (u8, u32) = (0, 464);
+/// In `CS_ScreenProbes_TemporalResolve_ReflectiveCaustics` (`34fb51b8a0312e82`),
+/// `(0, 464)` names the stencil plane while the real depth SRV sits at `(0, 688)`.
+pub(crate) const TRUE_DEPTH: (u8, u32) = (0, 688);
 pub(crate) const RADIANCE: (u8, u32) = (1, 16);
 /// Where the light the air scatters is.
 pub(crate) const AIR: (u8, u32) = (1, 32);
@@ -167,6 +178,99 @@ fn is_violet_probe_garbage([r, g, b]: [f32; 3]) -> bool {
     magenta || blue_violet
 }
 
+/// `VICTORY_AMBIENT_CLEAN=1`: enables per-channel `clear_air` NaN/Inf clamping,
+/// smooth AO fade, zero-div/NaN guards, `most <= 1.0` clean probe replacement,
+/// and per-channel probe clamping (`Victory-NV-Lite f84e6bb2`).
+fn clean() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_CLEAN").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_AMBIENT_SHOULDER=<luma>`: soft luminance shoulder in `keep`
+/// (`c / (1 + luma / shoulder)`, e.g. `4.0`, from `Victory-NV-Lite f84e6bb2`).
+/// Unset or `0`: classic hard cap `c / max(1, luma / 20)`.
+fn shoulder() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| parse_positive(&std::env::var("VICTORY_AMBIENT_SHOULDER").unwrap_or_default(), 0.0))
+}
+
+/// `VICTORY_AMBIENT_TRUE_DEPTH=1`: exclude stencil-plane SRVs when binding
+/// depth for `Role::Resolve` (`Victory-NV-Lite f84e6bb2`, `victory-nvidia`
+/// `d226814d`/`bda6e597`, `vi-br-port 783b2e11`).
+pub(crate) fn true_depth() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_TRUE_DEPTH").is_some_and(|v| v == "1"))
+}
+
+/// Whether a 10-dword `D3D12_SHADER_RESOURCE_VIEW_DESC` names a depth-stencil
+/// texture's stencil plane: `X32_TYPELESS_G8X24_UINT` (22),
+/// `X24_TYPELESS_G8_UINT` (47, console 120), or a 2D view (`d[1] == 4`) with
+/// `Texture2D.PlaneSlice == 1` (`d[6] == 1`; `d[5]` is `MipLevels`, fixed in
+/// `victory-nvidia bda6e597`).
+pub(crate) fn is_stencil_srv_desc(d: &[u32; 10]) -> bool {
+    matches!(crate::resource::pc_format(d[0]), 22 | 47) || (d[1] == 4 && d[6] == 1)
+}
+
+const LUMA: [f32; 3] = [0.2126, 0.7152, 0.0722];
+
+fn luma([r, g, b]: [f32; 3]) -> f32 {
+    r * LUMA[0] + g * LUMA[1] + b * LUMA[2]
+}
+
+/// Pure model of `keep`'s luminance compression: soft shoulder when
+/// `shoulder > 0`, else linear clamp above `lamps`.
+fn compress_radiance([r, g, b]: [f32; 3], shoulder_luma: f32, lamps: f32) -> [f32; 3] {
+    let r = if r.is_finite() { r.max(0.0) } else { 0.0 };
+    let g = if g.is_finite() { g.max(0.0) } else { 0.0 };
+    let b = if b.is_finite() { b.max(0.0) } else { 0.0 };
+    let l = luma([r, g, b]);
+    let div = if shoulder_luma > 0.0 {
+        1.0 + l / shoulder_luma
+    } else {
+        (l / lamps).max(1.0)
+    };
+    [r / div, g / div, b / div]
+}
+
+/// Pure model of `f84e6bb2`'s per-channel `clear_air` NaN/Inf scrub + cap.
+/// Returns `(output_rgb, should_write)`.
+fn clean_air_voxel(raw: [f32; 3], cap: f32) -> ([f32; 3], bool) {
+    let cap = if cap.is_finite() && cap >= 0.0 { cap } else { 0.0 };
+    let bad = raw.iter().any(|v| !v.is_finite());
+    let c = [
+        if raw[0].is_nan() { 0.0 } else { raw[0].clamp(0.0, 65024.0) },
+        if raw[1].is_nan() { 0.0 } else { raw[1].clamp(0.0, 65024.0) },
+        if raw[2].is_nan() { 0.0 } else { raw[2].clamp(0.0, 65024.0) },
+    ];
+    let has = luma(c);
+    if has > cap && has > 0.0 {
+        let s = cap / has;
+        ([c[0] * s, c[1] * s, c[2] * s], true)
+    } else if bad {
+        (c, true)
+    } else {
+        (raw, false)
+    }
+}
+
+/// Pure model of `raise`'s `most` cap (`clean=true` matches `f84e6bb2`: exact
+/// replacement at `most <= 1.0` and per-channel `min(was, found * most)` above).
+fn apply_most_cap(was: [f32; 3], found: [f32; 3], most: f32, clean_mode: bool) -> [f32; 3] {
+    if clean_mode && most <= 1.0 {
+        return found;
+    }
+    let top = (luma(found) * most).max(1e-6);
+    let has = luma(was);
+    let scale = (top / has.max(1e-6)).min(1.0);
+    let mut capped = [was[0] * scale, was[1] * scale, was[2] * scale];
+    if clean_mode {
+        for i in 0..3 {
+            capped[i] = capped[i].min(found[i] * most);
+        }
+    }
+    [capped[0].max(found[0]), capped[1].max(found[1]), capped[2].max(found[2])]
+}
+
 /// The most the air scatters, as a multiple of the light around
 /// (`VICTORY_AMBIENT_AIR=<multiple>`; unset or 0: what the title has).
 fn air() -> f32 {
@@ -190,7 +294,7 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=13, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=15, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -200,7 +304,7 @@ cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
     float follow; float most; float air; float once;
-    float scrub_violet;
+    float scrub_violet; float clean; float shoulder;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
@@ -233,7 +337,12 @@ void keep(uint3 at : SV_DispatchThreadID) {
         float3 c = max(radiance[p], 0.0);
         c = any(isnan(c)) || any(isinf(c)) ? 0.0 : c;
         // Lamps and glints count, but not for everything.
-        c /= max(1.0, dot(c, LUMA) / 20.0);
+        float c_luma = dot(c, LUMA);
+        if (shoulder > 0.0) {
+            c /= (1.0 + c_luma / shoulder);
+        } else {
+            c /= max(1.0, c_luma / 20.0);
+        }
         // Not the stand-in's own light, reflected (`once`).
         float4 share = cells[SHARES + (at.y * CX + at.x) * 25 + y * 5 + x];
         sum += once > 0.0 && share.y > 0.0 ? c * saturate(share.x) : c;
@@ -310,6 +419,26 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
     float far = float(at.z) / float(d);
     float cap = air * lerp(dot(cells[CELLS].rgb, LUMA), dot(seen_there, LUMA), far);
+    if (clean > 0.0) {
+        if (isnan(cap) || isinf(cap) || cap < 0.0) cap = 0.0;
+        float3 raw = scattered[at];
+        bool bad = any(isnan(raw)) || any(isinf(raw));
+        // Clamp non-finite texels per channel before computing luminance so
+        // +Inf * (cap / +Inf) never yields NaN inside the scattering volume
+        // (`Victory-NV-Lite f84e6bb2`).
+        float3 c = float3(
+            isnan(raw.r) ? 0.0 : clamp(raw.r, 0.0, 65024.0),
+            isnan(raw.g) ? 0.0 : clamp(raw.g, 0.0, 65024.0),
+            isnan(raw.b) ? 0.0 : clamp(raw.b, 0.0, 65024.0)
+        );
+        float has = dot(c, LUMA);
+        if (has > cap && has > 0.0) {
+            scattered[at] = c * (cap / has);
+        } else if (bad) {
+            scattered[at] = c;
+        }
+        return;
+    }
     float3 c = scattered[at];
     // A NaN or infinity in the air is summed along every view ray through
     // it: black or white patches floating in the room.
@@ -348,7 +477,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
     if (dot(n, c) > 0.0) n = -n;
     // How open it is (as in beloooo's cd9f78ce).
     float open = 1.0;
-    float px = min(radius * size.y / (2.0 * tan_y * c.z), 128.0);
+    float px = min(radius * size.y / (2.0 * tan_y * max(c.z, 1e-6)), 128.0);
     float noise = frac(52.9829189 * frac(dot(float2(p), float2(0.06711056, 0.00583715))));
     if (strength > 0.0 && px >= 1.5 && c.z < 400.0) {
         float sum = 0.0;
@@ -361,7 +490,10 @@ void raise(uint3 at : SV_DispatchThreadID) {
             float over = dot(v, n) - 0.004 * c.z - 0.005;
             sum += max(over, 0.0) / sqrt(vv + 1e-6) * saturate(1.0 - vv / (radius * radius));
         }
-        open = saturate(1.0 - strength * 2.0 * sum / N);
+        float fade = clean > 0.0
+            ? smoothstep(1.5, 3.0, px) * (1.0 - smoothstep(350.0, 400.0, c.z))
+            : 1.0;
+        open = saturate(1.0 - strength * 2.0 * sum / N * fade);
     }
     float3 found;
     if (constant > 0.0) {
@@ -380,17 +512,21 @@ void raise(uint3 at : SV_DispatchThreadID) {
         int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX, PY) - 1);
         float z = seen(int2((float2(q) + 0.5) * size / float2(PX, PY)), size).z;
         float2 b = float2(k & 1 ? f.x : 1 - f.x, k >> 1 ? f.y : 1 - f.y);
-        float w = (b.x * b.y + 1e-3) / (0.02 + abs(z - c.z) / c.z);
+        float w = (b.x * b.y + 1e-3) / (0.02 + abs(z - c.z) / max(c.z, 1e-6));
         uint at0 = (q.y * PX + q.x) * 3;
         sr += w * points[at0];
         sg += w * points[at0 + 1];
         sb += w * points[at0 + 2];
         sum += w;
     }
+    sum = max(sum, 1e-8);
     float3 all = float3(sr.w, sg.w, sb.w) / sum;
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
+    if (clean > 0.0) {
+        found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
+    }
     float3 was = unpack(light[p]);
     if (scrub_violet > 0.0) {
         // Magenta/violet garbage the probes' memory held (green far under red and
@@ -400,12 +536,20 @@ void raise(uint3 at : SV_DispatchThreadID) {
         // green above 0.4x blue and sunsets keep blue low, so neither is touched.
         if (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
     }
-    // What the program left counts as far as it can be true: the sky's light
-    // outdoors, not the blocks of other memory.
-    float top = max(dot(found, LUMA) * most, 1e-6);
-    float has = dot(was, LUMA);
-    was *= min(1.0, top / max(has, 1e-6));
-    float3 now = max(was, found);
+    float3 now;
+    if (clean > 0.0 && most <= 1.0) {
+        now = found;
+    } else {
+        // What the program left counts as far as it can be true: the sky's light
+        // outdoors, not the blocks of other memory.
+        float top = max(dot(found, LUMA) * most, 1e-6);
+        float has = dot(was, LUMA);
+        was *= min(1.0, top / max(has, 1e-6));
+        if (clean > 0.0) {
+            was = min(was, found * most);
+        }
+        now = max(was, found);
+    }
     light[p] = pack(now);
     if (once > 0.0) {
         // At the places the next keep reads, the share of the light that is
@@ -429,7 +573,7 @@ const CELLS: u64 = 64 * 36;
 #[cfg(windows)]
 const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS) * 16;
 #[cfg(windows)]
-const WORDS: usize = 13;
+const WORDS: usize = 15;
 #[cfg(windows)]
 const POINT_BYTES: u64 = 160 * 90 * 48;
 
@@ -569,6 +713,8 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[10] = air().to_bits();
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
     words[12] = if scrub_violet() { 1.0f32 } else { 0.0 }.to_bits();
+    words[13] = if clean() { 1.0f32 } else { 0.0 }.to_bits();
+    words[14] = shoulder().to_bits();
     let l = &list.list;
     // End any open per-pipeline card-meter span before replacing the PSO so
     // ambient passes are timed only under `Kind::Ambient`, not charged to the
@@ -693,6 +839,91 @@ mod tests {
         assert!(!is_violet_probe_garbage([0.5, 0.5, 0.5]));
         // Tiny sub-threshold noise is left alone
         assert!(!is_violet_probe_garbage([0.015, 0.001, 0.019]));
+    }
+
+    #[test]
+    fn stencil_srv_desc_uses_plane_word_6_not_mip_levels_word_5() {
+        // X32_TYPELESS_G8X24_UINT (22), X24_TYPELESS_G8_UINT (47), console 120 -> 47
+        for fmt in [22u32, 47, 120] {
+            let mut d = [0u32; 10];
+            d[0] = fmt;
+            assert!(is_stencil_srv_desc(&d), "fmt={fmt} must be stencil");
+        }
+        // Normal 1-mip 2D depth SRV: d[1]=TEXTURE2D(4), d[5]=MipLevels(1), d[6]=PlaneSlice(0)
+        let mut depth_1mip = [0u32; 10];
+        depth_1mip[0] = 41; // R32_FLOAT
+        depth_1mip[1] = 4;
+        depth_1mip[5] = 1;
+        depth_1mip[6] = 0;
+        assert!(!is_stencil_srv_desc(&depth_1mip));
+        // 2D view of stencil plane 1: d[6]=PlaneSlice(1)
+        let mut plane1 = depth_1mip;
+        plane1[6] = 1;
+        assert!(is_stencil_srv_desc(&plane1));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn d3d12_srv_desc_plane_slice_is_word_6() {
+        let mut words = [0u32; 10];
+        words[1] = 4; // D3D12_SRV_DIMENSION_TEXTURE2D
+        words[5] = 7; // MipLevels
+        words[6] = 1; // PlaneSlice
+        // SAFETY: 40 bytes in the host's D3D12_SHADER_RESOURCE_VIEW_DESC layout.
+        let desc = unsafe {
+            std::ptr::from_ref(&words)
+                .cast::<D3D12_SHADER_RESOURCE_VIEW_DESC>()
+                .read_unaligned()
+        };
+        // SAFETY: Texture2D union arm matches ViewDimension == 4.
+        unsafe {
+            assert_eq!(desc.Anonymous.Texture2D.MipLevels, 7);
+            assert_eq!(desc.Anonymous.Texture2D.PlaneSlice, 1);
+        }
+    }
+
+    #[test]
+    fn clean_air_voxel_scrubs_nan_and_inf_per_channel() {
+        // +Inf on one channel does not poison valid channels or produce NaN via Inf/Inf
+        let (out, wrote) = clean_air_voxel([f32::INFINITY, 0.2, 0.1], 1.0);
+        assert!(wrote);
+        assert!(out.iter().all(|v| v.is_finite() && *v >= 0.0));
+        assert!((luma(out) - 1.0).abs() < 1e-4);
+
+        // NaN channel becomes 0 while finite channels survive when under cap
+        let (out, wrote) = clean_air_voxel([f32::NAN, 0.3, 0.2], 1.0);
+        assert!(wrote);
+        assert_eq!(out, [0.0, 0.3, 0.2]);
+
+        // NaN cap degrades cleanly to 0 without producing NaN
+        let (out, wrote) = clean_air_voxel([0.5, 0.5, 0.5], f32::NAN);
+        assert!(wrote);
+        assert_eq!(out, [0.0, 0.0, 0.0]);
+
+        // Clean finite voxel under cap is untouched
+        let (out, wrote) = clean_air_voxel([0.2, 0.3, 0.1], 1.0);
+        assert!(!wrote);
+        assert_eq!(out, [0.2, 0.3, 0.1]);
+    }
+
+    #[test]
+    fn soft_shoulder_and_most_cap_behave_as_specified() {
+        // Dark indoor bounce (~0.2 luma) keeps ~95% under shoulder=4.0
+        let dark = compress_radiance([0.2, 0.2, 0.2], 4.0, 20.0);
+        assert!((dark[0] / 0.2 - 1.0 / 1.05).abs() < 1e-4);
+        // Blazing sunset (luma 40) rolls off below 4.0 instead of hard-clamping at 20.0
+        let sun = compress_radiance([40.0, 40.0, 40.0], 4.0, 20.0);
+        assert!(luma(sun) < 4.0);
+        let hard = compress_radiance([40.0, 40.0, 40.0], 0.0, 20.0);
+        assert!((luma(hard) - 20.0).abs() < 1e-4);
+
+        // clean + most <= 1.0 replaces stale probe color cleanly with found
+        let found = [0.2, 0.2, 0.2];
+        let stale = [0.0, 0.0, 2.0]; // high blue, lower luma = 0.144
+        assert_eq!(apply_most_cap(stale, found, 1.0, true), found);
+        // clean + most > 1.0 also bounds each channel to found * most
+        let capped = apply_most_cap(stale, found, 1.5, true);
+        assert!(capped[2] <= found[2] * 1.5 + 1e-6);
     }
 
     /// The passes compile with the system's compiler and the host takes them.

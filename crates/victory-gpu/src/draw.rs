@@ -2889,9 +2889,11 @@ impl State {
     /// Runs the ambient stand-in (`crate::ambient`) after a compute dispatch
     /// whose program matches `role`. Only `Role::Resolve` binds the depth SRV
     /// (requiring a matching SRV view and matching dimensions, per
-    /// victory-nvidia c05b44b3).
+    /// victory-nvidia c05b44b3; with `VICTORY_AMBIENT_TRUE_DEPTH=1`, stencil
+    /// views are excluded per `Victory-NV-Lite f84e6bb2` and `victory-nvidia`
+    /// `d226814d`/`bda6e597`).
     fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
-        use crate::ambient::{AIR, DEPTH, LIGHT, RADIANCE, Role, Views};
+        use crate::ambient::{AIR, DEPTH, LIGHT, RADIANCE, Role, TRUE_DEPTH, Views};
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
         };
@@ -2901,14 +2903,23 @@ impl State {
         else {
             return false;
         };
+        let resolve_placed = crate::ambient::true_depth();
+        let view_at = |(slot, offset): (u8, u32)| {
+            let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
+                return None;
+            };
+            let view = crate::descriptor::view(table + u64::from(offset) * 4)?;
+            Some(if resolve_placed {
+                crate::descriptor::host::placed_texture(&view).unwrap_or(view)
+            } else {
+                view
+            })
+        };
         let entry = |kind: ResourceType, (slot, offset): (u8, u32)| {
             t.used.iter().find(|u| {
                 u.kind == kind && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == (slot, offset)
             })?;
-            let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
-                return None;
-            };
-            let resource = match (kind, crate::descriptor::view(table + u64::from(offset) * 4)?) {
+            let resource = match (kind, view_at((slot, offset))?) {
                 (ResourceType::Srv, View::Shader(r, _))
                 | (ResourceType::Uav, View::Unordered(r, ..)) => r,
                 _ => return None,
@@ -2922,6 +2933,26 @@ impl State {
             let desc = unsafe { host.GetDesc() };
             Some((desc, heap.gpu_handle((start + offset * 4) / 32)))
         };
+        let stencil_at = |at: (u8, u32)| match view_at(at) {
+            Some(View::Shader(_, Some(d))) => crate::ambient::is_stencil_srv_desc(&d),
+            _ => false,
+        };
+        let depth_like = |d: &D3D12_RESOURCE_DESC| {
+            use windows::Win32::Graphics::Dxgi::Common::{
+                DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+                DXGI_FORMAT_R24G8_TYPELESS, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32G8X24_TYPELESS,
+            };
+            d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                && matches!(
+                    d.Format,
+                    DXGI_FORMAT_R32_TYPELESS
+                        | DXGI_FORMAT_D32_FLOAT
+                        | DXGI_FORMAT_R32G8X24_TYPELESS
+                        | DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+                        | DXGI_FORMAT_R24G8_TYPELESS
+                        | DXGI_FORMAT_D24_UNORM_S8_UINT
+                )
+        };
         let at = match role {
             Role::Resolve => LIGHT,
             Role::Radiance => RADIANCE,
@@ -2933,7 +2964,40 @@ impl State {
         };
         let depth = match role {
             Role::Resolve => {
-                let Some((seen, depth)) = entry(ResourceType::Srv, DEPTH) else {
+                let found = if crate::ambient::true_depth() {
+                    let usual = if stencil_at(DEPTH) {
+                        static STENCIL: AtomicU64 = AtomicU64::new(0);
+                        if STENCIL.fetch_add(1, Ordering::Relaxed) == 0 {
+                            tracing::info!(
+                                ?role,
+                                at = ?DEPTH,
+                                "stand-in: the depth place names a stencil plane; another depth view of the tables is taken (counted once)"
+                            );
+                        }
+                        None
+                    } else {
+                        entry(ResourceType::Srv, DEPTH)
+                    };
+                    usual
+                        .filter(|(d, _)| depth_like(d) && (d.Width, d.Height) == (of.Width, of.Height))
+                        .or_else(|| {
+                            (!stencil_at(TRUE_DEPTH))
+                                .then(|| entry(ResourceType::Srv, TRUE_DEPTH))
+                                .flatten()
+                                .filter(|(d, _)| depth_like(d) && (d.Width, d.Height) == (of.Width, of.Height))
+                        })
+                        .or_else(|| {
+                            t.used
+                                .iter()
+                                .filter(|u| u.kind == ResourceType::Srv && u.root == RootType::Table)
+                                .filter(|u| !stencil_at((u.slot, u.table_offset_dwords)))
+                                .filter_map(|u| entry(ResourceType::Srv, (u.slot, u.table_offset_dwords)))
+                                .find(|(d, _)| depth_like(d) && (d.Width, d.Height) == (of.Width, of.Height))
+                        })
+                } else {
+                    entry(ResourceType::Srv, DEPTH)
+                };
+                let Some((seen, depth)) = found else {
                     once!(?role, "no stand-in for the indirect light: missing depth SRV");
                     return false;
                 };
