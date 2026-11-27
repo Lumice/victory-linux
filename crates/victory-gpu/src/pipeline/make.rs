@@ -15,7 +15,7 @@
 //! The default budget is half a second per title frame. A pass the title
 //! runs only once and whose pipeline takes longer is lost.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -112,57 +112,114 @@ fn warm_worker_count(processors: usize) -> usize {
     processors.saturating_sub(2).clamp(normal, 12)
 }
 
-/// Parses comma-separated 16-hex shader container hashes (`Shader::hash`) for
-/// `VICTORY_DENY_PIPELINES`.
-fn parse_deny_hashes(value: &str) -> Vec<String> {
-    let mut list: Vec<String> = value
-        .split(',')
-        .map(str::trim)
-        .filter(|h| !h.is_empty())
-        .filter_map(|h| {
-            if h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()) {
-                Some(h.to_ascii_lowercase())
-            } else {
+/// Inserts valid 16-hex shader container hashes (`Shader::hash`) from `value`
+/// into `set`, stripping `#` comments and splitting on whitespace, `,`, or `;`.
+/// Returns how many unique hashes were parsed from `value` itself.
+fn collect_deny_hashes(value: &str, set: &mut HashSet<String>, warn_invalid: bool) -> usize {
+    let mut local = HashSet::new();
+    for line in value.lines() {
+        let line = line.split('#').next().unwrap_or("");
+        for token in line.split(|c: char| c.is_ascii_whitespace() || matches!(c, ',' | ';')) {
+            if token.is_empty() {
+                continue;
+            }
+            if token.len() == 16 && token.bytes().all(|b| b.is_ascii_hexdigit()) {
+                local.insert(token.to_ascii_lowercase());
+            } else if warn_invalid {
                 tracing::warn!(
-                    hash = h,
+                    hash = token,
                     "VICTORY_DENY_PIPELINES expects 16-digit shader hashes"
                 );
-                None
             }
-        })
-        .collect();
-    list.sort_unstable();
-    list.dedup();
-    list
+        }
+    }
+    let count = local.len();
+    set.extend(local);
+    count
 }
 
-fn match_denied<'a>(shaders: &'a [Arc<Shader>], list: &[String]) -> Option<&'a str> {
+/// Parses 16-hex shader container hashes (`Shader::hash`) for
+/// `VICTORY_DENY_PIPELINES`.
+#[cfg(test)]
+fn parse_deny_hashes(value: &str) -> HashSet<String> {
+    let mut set = HashSet::new();
+    collect_deny_hashes(value, &mut set, true);
+    set
+}
+
+/// Loads and merges hashes from `VICTORY_DENY_PIPELINES` and an optional
+/// `VICTORY_DENY_PIPELINES_FILE` path into one deduplicated set, returning
+/// `(merged_set, from_env, from_file)`.
+fn load_deny_set(
+    env_value: Option<&str>,
+    file_path: Option<&std::ffi::OsStr>,
+) -> (HashSet<String>, usize, usize) {
+    let mut set = HashSet::new();
+    let from_env = env_value.map_or(0, |v| collect_deny_hashes(v, &mut set, true));
+    let from_file = match file_path.filter(|p| !p.is_empty()) {
+        Some(path) => match std::fs::read_to_string(path) {
+            Ok(contents) => collect_deny_hashes(&contents, &mut set, false),
+            Err(error) => {
+                tracing::warn!(
+                    path = %path.to_string_lossy(),
+                    %error,
+                    "could not read VICTORY_DENY_PIPELINES_FILE"
+                );
+                0
+            }
+        },
+        None => 0,
+    };
+    (set, from_env, from_file)
+}
+
+fn match_denied<'a>(shaders: &'a [Arc<Shader>], list: &HashSet<String>) -> Option<&'a str> {
     if list.is_empty() {
         return None;
     }
     shaders
         .iter()
-        .find(|s| list.binary_search(&s.hash).is_ok())
+        .find(|s| list.contains(&s.hash))
         .map(|s| s.hash.as_str())
 }
 
-/// `VICTORY_DENY_PIPELINES=<16-hex shader hash>,...` (off unless set):
-/// release-build deny list matching any stage's 16-hex shader container hash
+/// `VICTORY_DENY_PIPELINES=<16-hex shader hash>,...` and/or
+/// `VICTORY_DENY_PIPELINES_FILE=<path>` (both off unless set):
+/// release-build deny set matching any stage's 16-hex shader container hash
 /// (`Shader::hash`, as logged in `"first bind"` / `"shader translated"`).
 /// Matching pipelines are never queued, translated, or compiled; draws and
 /// dispatches needing them are dropped and counted in `DROPS` as
 /// `"denied shader <hash>"`.
 fn denied(shaders: &[Arc<Shader>]) -> Option<&str> {
-    static LIST: OnceLock<Vec<String>> = OnceLock::new();
+    static LIST: OnceLock<HashSet<String>> = OnceLock::new();
     let list = LIST.get_or_init(|| {
-        let value = std::env::var("VICTORY_DENY_PIPELINES").unwrap_or_default();
-        let list = parse_deny_hashes(&value);
-        if !list.is_empty() {
+        let env_value = std::env::var("VICTORY_DENY_PIPELINES").ok();
+        let file_path = std::env::var_os("VICTORY_DENY_PIPELINES_FILE").filter(|p| !p.is_empty());
+        let (list, from_env, from_file) =
+            load_deny_set(env_value.as_deref(), file_path.as_deref());
+        if let Some(ref path) = file_path {
             tracing::info!(
                 count = list.len(),
-                hashes = ?list,
-                "pipeline deny list active (VICTORY_DENY_PIPELINES)"
+                from_env,
+                from_file,
+                file = %path.to_string_lossy(),
+                "pipeline deny list active (VICTORY_DENY_PIPELINES / _FILE)"
             );
+        } else if !list.is_empty() {
+            let mut sorted: Vec<&str> = list.iter().map(String::as_str).collect();
+            sorted.sort_unstable();
+            if sorted.len() <= 16 {
+                tracing::info!(
+                    count = sorted.len(),
+                    hashes = ?sorted,
+                    "pipeline deny list active (VICTORY_DENY_PIPELINES)"
+                );
+            } else {
+                tracing::info!(
+                    count = sorted.len(),
+                    "pipeline deny list active (VICTORY_DENY_PIPELINES)"
+                );
+            }
         }
         list
     });
@@ -1994,8 +2051,10 @@ mod tests {
             " FDD56D97A806BCCA, a1b20bc47e3c9597, e8c962358d862e3f, 559d9f0184e15fe3, \
              fdd56d97a806bcca, short1234, d48e9d846f068fb47c251acb6478bd42, zzzzzzzzzzzzzzzz",
         );
+        let mut sorted: Vec<&str> = parsed.iter().map(String::as_str).collect();
+        sorted.sort_unstable();
         assert_eq!(
-            parsed,
+            sorted,
             [
                 "559d9f0184e15fe3",
                 "a1b20bc47e3c9597",
@@ -2009,6 +2068,42 @@ mod tests {
         assert_eq!(match_denied(&[sh.clone()], &parsed), None);
         let list = parse_deny_hashes(&sh.hash.to_ascii_uppercase());
         assert_eq!(match_denied(&[sh.clone()], &list), Some(sh.hash.as_str()));
+    }
+
+    #[test]
+    fn deny_file_merges_and_deduplicates_with_env() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("deny.txt");
+        std::fs::write(
+            &file,
+            "# CS_RaytracingResolve list\r\n\
+             002f8eb4802deb36\r\n\
+             FDD56D97A806BCCA # duplicate of env\n\
+             008f3e09ac72b1e0, 009411de14bdaf7c\n\
+             not_a_hash 1234\n",
+        )
+        .expect("write deny file");
+
+        let (set, from_env, from_file) = load_deny_set(
+            Some("fdd56d97a806bcca,a1b20bc47e3c9597"),
+            Some(file.as_os_str()),
+        );
+        assert_eq!(from_env, 2);
+        assert_eq!(from_file, 4);
+        assert_eq!(set.len(), 5, "overlapping hash must deduplicate cleanly");
+        assert!(set.contains("fdd56d97a806bcca"));
+        assert!(set.contains("a1b20bc47e3c9597"));
+        assert!(set.contains("002f8eb4802deb36"));
+        assert!(set.contains("008f3e09ac72b1e0"));
+        assert!(set.contains("009411de14bdaf7c"));
+
+        let missing = dir.path().join("does-not-exist.txt");
+        let (fallback, from_env, from_file) =
+            load_deny_set(Some("a1b20bc47e3c9597"), Some(missing.as_os_str()));
+        assert_eq!(from_env, 1);
+        assert_eq!(from_file, 0);
+        assert_eq!(fallback.len(), 1);
+        assert!(fallback.contains("a1b20bc47e3c9597"));
     }
 
     #[test]
