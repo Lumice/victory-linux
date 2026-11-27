@@ -155,9 +155,125 @@ pub(crate) const AIR: (u8, u32) = (1, 32);
 /// and reads full-res 32-bit scene depth (`victory-nvidia 2db59d48`).
 pub(crate) const MISS_LIGHT: (u8, u32) = (1, 104);
 pub(crate) const MISS_DEPTH: (u8, u32) = (0, 1000);
+/// Half-res linear view-space depth in metres (`R32_FLOAT`) read by
+/// `CS_RayMiss_de6b91a6` at `Srv(1, 96)` when `MISS_DEPTH` `(0, 1000)` is a
+/// `1x1` dummy (Series S, scale 0.667, `ge-meeyao-ambient-walk-r1`). The title's
+/// ISA: `@0398 image_load` from table 1 byte `0x180` (dword 96), then
+/// `@04e8..@04f0` multiplies it straight into the per-pixel view ray (no
+/// `near / d`), and `@08c4..@08ec` fades the result past `|pos| - 100` metres.
+/// `CS_RayPrePass_Opaque_SSR` (`7168dd781ca7efb9`) makes such a value as
+/// `c0 / (c1 + 1 - d)` (`@08b0..@08f0`) and stores it at `@2fac`.
+pub(crate) const MISS_HALF_DEPTH: (u8, u32) = (1, 96);
 /// `CS_RayMiss`'s first root constant: surface layer (0 opaque, 1 alpha, 2 water).
 pub(crate) const MISS_OPAQUE: u32 = 0;
 pub(crate) const MISS_ALPHA: u32 = 1;
+
+/// Encoding of the depth texture bound at `t0` for [`after`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum DepthEncoding {
+    /// Hardware reverse-Z depth (`d` in `(0, 1]`, `0` = sky):
+    /// `z = min(near / max(d, 1e-7), 1000)`.
+    ReverseZ,
+    /// Linear view-space depth in metres, as stored in `CS_RayMiss`'s half-res
+    /// `Srv(1, 96)` (`R32_FLOAT`). The sign convention is not visible in the
+    /// title's code (it only scales a view ray by it), so `|d|` is used:
+    /// `|d| <= 1e-6`, `>= 1000`, NaN or Inf counts as sky.
+    LinearMeters,
+}
+
+/// Texture descriptor summary for selecting `Role::Miss`'s depth SRV.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct MissDepthCandidate {
+    pub(crate) slot: u8,
+    pub(crate) offset_dwords: u32,
+    pub(crate) width: u64,
+    pub(crate) height: u32,
+    pub(crate) format: u32,
+    pub(crate) is_tex2d: bool,
+    pub(crate) is_stencil: bool,
+}
+
+/// DXGI 32-bit depth/float formats accepted for `Role::Miss` depth matching:
+/// `R32G8X24_TYPELESS` (19), `D32_FLOAT_S8X24_UINT` (20), `R32_TYPELESS` (39),
+/// `D32_FLOAT` (40), `R32_FLOAT` (41).
+pub(crate) fn is_miss_depth_format(format: u32) -> bool {
+    matches!(format, 19 | 20 | 39 | 40 | 41)
+}
+
+fn is_miss_hw_depth_format(format: u32) -> bool {
+    matches!(format, 19 | 20 | 39 | 40)
+}
+
+fn is_miss_2x_size(width: u64, height: u32, (w, h): (u64, u32)) -> bool {
+    width.abs_diff(w * 2) <= 1 && u64::from(height).abs_diff(u64::from(h) * 2) <= 1
+}
+
+fn is_miss_1x_size(width: u64, height: u32, (w, h): (u64, u32)) -> bool {
+    width.abs_diff(w) <= 1 && u64::from(height).abs_diff(u64::from(h)) <= 1
+}
+
+/// Selects the best non-stencil depth SRV for `Role::Miss` given the half-res
+/// miss UAV dimensions `(w, h)`.
+///
+/// Prefers full-res (`2x`) hardware reverse-Z depth (`MISS_DEPTH` `(0, 1000)`
+/// first, then any `2x` depth SRV) and falls back to half-res (`1x`) depth
+/// (`MISS_HALF_DEPTH` `(1, 96)` first, then any `1x` depth SRV). Half-res
+/// `R32_FLOAT` (`41`) uses [`DepthEncoding::LinearMeters`] (see
+/// [`MISS_HALF_DEPTH`]), whereas `2x` and hardware-depth formats use
+/// [`DepthEncoding::ReverseZ`] as before.
+pub(crate) fn select_miss_depth(
+    candidates: &[MissDepthCandidate],
+    half: (u64, u32),
+) -> Option<(usize, DepthEncoding)> {
+    let valid = |c: &MissDepthCandidate| c.is_tex2d && !c.is_stencil && is_miss_depth_format(c.format);
+    let find = |pred: &dyn Fn(&MissDepthCandidate) -> bool| {
+        candidates.iter().position(|c| valid(c) && pred(c))
+    };
+    if let Some(i) = find(&|c| (c.slot, c.offset_dwords) == MISS_DEPTH && is_miss_2x_size(c.width, c.height, half)) {
+        return Some((i, DepthEncoding::ReverseZ));
+    }
+    if let Some(i) = find(&|c| is_miss_hw_depth_format(c.format) && is_miss_2x_size(c.width, c.height, half)) {
+        return Some((i, DepthEncoding::ReverseZ));
+    }
+    if let Some(i) = find(&|c| is_miss_2x_size(c.width, c.height, half)) {
+        return Some((i, DepthEncoding::ReverseZ));
+    }
+    if let Some(i) = find(&|c| {
+        (c.slot, c.offset_dwords) == MISS_HALF_DEPTH && is_miss_1x_size(c.width, c.height, half)
+    }) {
+        let enc = if candidates[i].format == 41 {
+            DepthEncoding::LinearMeters
+        } else {
+            DepthEncoding::ReverseZ
+        };
+        return Some((i, enc));
+    }
+    if let Some(i) = find(&|c| is_miss_1x_size(c.width, c.height, half)) {
+        let enc = if candidates[i].format == 41 {
+            DepthEncoding::LinearMeters
+        } else {
+            DepthEncoding::ReverseZ
+        };
+        return Some((i, enc));
+    }
+    None
+}
+
+/// Pure model of HLSL `seen()`'s depth-to-metres conversion (sky = `1000.0`,
+/// skipped by `c.z >= 999.0` in `reflect_light`).
+#[cfg(test)]
+fn decode_depth_z(d: f32, near: f32, encoding: DepthEncoding) -> f32 {
+    match encoding {
+        DepthEncoding::ReverseZ => (near / d.max(1e-7)).min(1000.0),
+        DepthEncoding::LinearMeters => {
+            if !d.is_finite() || d.abs() <= 1e-6 {
+                1000.0
+            } else {
+                d.abs().min(1000.0)
+            }
+        }
+    }
+}
 /// Where `CS_UpdateHistory` writes denoised reflections (R9G9B9E5 packed as
 /// R32_UINT, `vi-br-port 561b6fe9`).
 pub(crate) const REFLECTIONS: (u8, u32) = (1, 40);
@@ -964,9 +1080,15 @@ float sample_room_mask(float2 uv) {
 }
 
 // The point seen at a texel, in metres from the eye (x right, y up, z away).
+// `near > 0`: hardware reverse-Z depth (`z = min(near / max(d, 1e-7), 1000)`).
+// `near <= 0`: linear view-space depth in metres (e.g. `CS_RayMiss`'s half-res
+// `Srv(1, 96)` `R32_FLOAT`); the sign is not known, so `|d|`, with
+// `|d| <= 1e-6`, NaN or Inf as sky/empty.
 float3 seen(int2 p, float2 size) {
     float d = depth.Load(int3(clamp(p, int2(0, 0), int2(size) - 1), 0));
-    float z = min(near / max(d, 1e-7), 1000.0);
+    float z = near > 0.0
+        ? min(near / max(d, 1e-7), 1000.0)
+        : ((isnan(d) || isinf(d) || abs(d) <= 1e-6) ? 1000.0 : min(abs(d), 1000.0));
     float2 ndc = (float2(p) + 0.5) / size * 2.0 - 1.0;
     return float3(ndc.x * tan_y * size.x / size.y * z, -ndc.y * tan_y * z, z);
 }
@@ -1650,17 +1772,60 @@ pub(crate) struct Views {
     /// The size of the image, and how many slices it has.
     pub(crate) size: [u32; 2],
     pub(crate) slices: u32,
-    /// The size of the depth image (matches `size` except for [`Role::Miss`]).
+    /// The size of the depth image (matches `size` except for [`Role::Miss`]
+    /// when a full-res 2x depth SRV is bound).
     pub(crate) depth_size: [u32; 2],
+    /// Encoding of `depth`: hardware reverse-Z or linear view-space metres.
+    pub(crate) depth_encoding: DepthEncoding,
 }
 
-/// For the 10-second summary line of `VICTORY_AMBIENT_SPECULAR` (`victory-nvidia 2db59d48`).
+/// Counters for the 10-second summary line of `VICTORY_AMBIENT_SPECULAR`
+/// (`victory-nvidia 2db59d48`, split so missing depth/image do not hide under
+/// `not_ready`).
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+struct MissSummary {
+    frames: u64,
+    ran: u64,
+    layers: u64,
+    water: u64,
+    not_ready: u64,
+    missing_depth: u64,
+    missing_image: u64,
+}
+
+fn format_miss_summary(spec: Specular, secs: f32, s: MissSummary) -> String {
+    let named: Vec<&str> = [(1, "opaque"), (2, "alpha"), (4, "water"), (8, "other")]
+        .iter()
+        .filter(|(bit, _)| s.layers & bit != 0)
+        .map(|(_, name)| *name)
+        .collect();
+    format!(
+        "a stand-in for reflections (VICTORY_AMBIENT_SPECULAR={},{}{}) in the last {:.0} s: \
+         {} frames, {} dispatches of CS_RayMiss followed (surfaces: {}), each by an estimate along \
+         the reflected direction put in right after it (before CS_ResolveScreenSpace); {} of water or the alpha layer, \
+         {} before a frame's light was kept, {} missing depth, and {} missing image left as the title had them",
+        spec.share,
+        spec.sky,
+        if spec.room { ",room" } else { "" },
+        secs,
+        s.frames,
+        s.ran,
+        if named.is_empty() { "none".to_owned() } else { named.join(", ") },
+        s.water,
+        s.not_ready,
+        s.missing_depth,
+        s.missing_image,
+    )
+}
+
 #[cfg(windows)]
 struct SaidMiss {
     ran: AtomicU64,
     frames: AtomicU64,
     water: AtomicU64,
     not_ready: AtomicU64,
+    missing_depth: AtomicU64,
+    missing_image: AtomicU64,
     last_frame: AtomicU64,
     layers: AtomicU64,
 }
@@ -1671,16 +1836,19 @@ static SAID_MISS: SaidMiss = SaidMiss {
     frames: AtomicU64::new(0),
     water: AtomicU64::new(0),
     not_ready: AtomicU64::new(0),
+    missing_depth: AtomicU64::new(0),
+    missing_image: AtomicU64::new(0),
     last_frame: AtomicU64::new(u64::MAX),
     layers: AtomicU64::new(0),
 };
 
-#[cfg(windows)]
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum MissNote {
     Ran(u32),
     Water,
     NotReady,
+    MissingDepth,
+    MissingImage,
 }
 
 #[cfg(windows)]
@@ -1705,6 +1873,12 @@ pub(crate) fn note_miss(note: MissNote) {
         MissNote::NotReady => {
             s.not_ready.fetch_add(1, Relaxed);
         }
+        MissNote::MissingDepth => {
+            s.missing_depth.fetch_add(1, Relaxed);
+        }
+        MissNote::MissingImage => {
+            s.missing_image.fetch_add(1, Relaxed);
+        }
     }
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
@@ -1717,27 +1891,16 @@ pub(crate) fn note_miss(note: MissNote) {
         return;
     }
     *last = Some(now);
-    let layers = s.layers.swap(0, Relaxed);
-    let named: Vec<&str> = [(1, "opaque"), (2, "alpha"), (4, "water"), (8, "other")]
-        .iter()
-        .filter(|(bit, _)| layers & bit != 0)
-        .map(|(_, name)| *name)
-        .collect();
-    tracing::info!(
-        "a stand-in for reflections (VICTORY_AMBIENT_SPECULAR={},{}{}) in the last {:.0} s: \
-         {} frames, {} dispatches of CS_RayMiss followed (surfaces: {}), each by an estimate along \
-         the reflected direction put in right after it (before CS_ResolveScreenSpace); {} of water or the alpha layer \
-         and {} before a frame's light was kept left as the title had them",
-        spec.share,
-        spec.sky,
-        if spec.room { ",room" } else { "" },
-        now.duration_since(since).as_secs_f32(),
-        s.frames.swap(0, Relaxed),
-        s.ran.swap(0, Relaxed),
-        if named.is_empty() { "none".to_owned() } else { named.join(", ") },
-        s.water.swap(0, Relaxed),
-        s.not_ready.swap(0, Relaxed),
-    );
+    let snap = MissSummary {
+        frames: s.frames.swap(0, Relaxed),
+        ran: s.ran.swap(0, Relaxed),
+        layers: s.layers.swap(0, Relaxed),
+        water: s.water.swap(0, Relaxed),
+        not_ready: s.not_ready.swap(0, Relaxed),
+        missing_depth: s.missing_depth.swap(0, Relaxed),
+        missing_image: s.missing_image.swap(0, Relaxed),
+    };
+    tracing::info!("{}", format_miss_summary(spec, now.duration_since(since).as_secs_f32(), snap));
 }
 
 /// After the title's program of that role, in `list` with the program's view
@@ -1793,15 +1956,18 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     let outdoors = role == Role::Resolve && outside_level > 0.0 && views.stencil.is_some();
     let measure_rooms =
         ((kc.key > 0.0 && kc.words.room) || outdoors || hold > 0.0 || need_room_mask) && views.stencil.is_some();
-    static SAID: Mutex<u32> = Mutex::new(0);
+    static SAID: Mutex<(u32, u8)> = Mutex::new((0, 0));
     {
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-        if *said < 8 {
-            *said += 1;
+        let role_bit = 1u8 << (role as u8);
+        if said.0 < 8 || (said.1 & role_bit) == 0 {
+            said.0 += 1;
+            said.1 |= role_bit;
             tracing::info!(
                 ?role,
                 size = ?views.size,
                 depth_size = ?views.depth_size,
+                depth_encoding = ?views.depth_encoding,
                 level,
                 constant,
                 least,
@@ -1816,7 +1982,11 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     list.keep(&pass.cells);
     list.keep(&pass.points);
     let [strength, radius] = shade();
-    let floats = [level, constant, strength, radius, 0.1, 0.45];
+    let near = match views.depth_encoding {
+        DepthEncoding::ReverseZ => 0.1f32,
+        DepthEncoding::LinearMeters => -1.0f32,
+    };
+    let floats = [level, constant, strength, radius, near, 0.45];
     let mut words = [0u32; WORDS];
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
@@ -2422,6 +2592,119 @@ mod tests {
         // clean + most > 1.0 also bounds each channel to found * most
         let capped = apply_most_cap(stale, found, 1.5, true);
         assert!(capped[2] <= found[2] * 1.5 + 1e-6);
+    }
+
+    #[test]
+    fn miss_depth_selects_2x_reverse_z_or_1x_linear_and_rejects_dummies() {
+        let cand = |slot, offset_dwords, width, height, format| MissDepthCandidate {
+            slot,
+            offset_dwords,
+            width,
+            height,
+            format,
+            is_tex2d: true,
+            is_stencil: false,
+        };
+
+        // Exact Series S scale 0.667 CS_RayMiss_de6b91a6 table (`ge-meeyao-ambient-walk-r1`):
+        // Srv(0,1000) is a 1x1 f28 dummy; Srv(1,88) is 640x360 f42 (packed normal);
+        // Srv(1,96) is 640x360 f41 (half-res linear depth in metres).
+        let series_s = [
+            cand(0, 608, 1, 1, 28),
+            cand(0, 1000, 1, 1, 28),
+            cand(1, 88, 640, 360, 42),
+            cand(1, 96, 640, 360, 41),
+        ];
+        assert_eq!(
+            select_miss_depth(&series_s, (640, 360)),
+            Some((3, DepthEncoding::LinearMeters))
+        );
+
+        // Series X / water where full-res 2x depth is bound alongside half-res Srv(1,96):
+        // prefers 2x MISS_DEPTH (0,1000) as hardware reverse-Z (tolerates +/-1 odd width).
+        let series_x = [
+            cand(0, 1000, 1281, 720, 40),
+            cand(1, 96, 640, 360, 41),
+        ];
+        assert_eq!(
+            select_miss_depth(&series_x, (640, 360)),
+            Some((0, DepthEncoding::ReverseZ))
+        );
+
+        // Stencil plane at MISS_DEPTH is skipped in favor of 1x half-res linear depth.
+        let mut stencil_2x = cand(0, 1000, 1280, 720, 19);
+        stencil_2x.is_stencil = true;
+        let fallback = [stencil_2x, cand(1, 96, 640, 360, 41)];
+        assert_eq!(
+            select_miss_depth(&fallback, (640, 360)),
+            Some((1, DepthEncoding::LinearMeters))
+        );
+
+        // 1x hardware depth format (D32_FLOAT / R32_TYPELESS) stays ReverseZ.
+        let hw_1x = [cand(1, 96, 640, 360, 39)];
+        assert_eq!(
+            select_miss_depth(&hw_1x, (640, 360)),
+            Some((0, DepthEncoding::ReverseZ))
+        );
+
+        // Non-Texture2D, wrong format, or wrong dimensions are rejected.
+        let mut tex1d = cand(1, 96, 640, 360, 41);
+        tex1d.is_tex2d = false;
+        let bad = [
+            tex1d,
+            cand(0, 1000, 1, 1, 41),
+            cand(0, 500, 320, 180, 41),
+            cand(1, 88, 640, 360, 42),
+            cand(1, 96, 640, 360, 28),
+        ];
+        assert_eq!(select_miss_depth(&bad, (640, 360)), None);
+    }
+
+    #[test]
+    fn depth_decoding_matches_reverse_z_and_linear_meters_sky_test() {
+        // Reverse-Z: smaller hardware d is farther; d=0 is sky (>=999.0).
+        let near_rz = decode_depth_z(0.05, 0.1, DepthEncoding::ReverseZ);
+        let far_rz = decode_depth_z(0.005, 0.1, DepthEncoding::ReverseZ);
+        assert!((near_rz - 2.0).abs() < 1e-4);
+        assert!((far_rz - 20.0).abs() < 1e-4);
+        assert!(far_rz > near_rz);
+        assert!(decode_depth_z(0.0, 0.1, DepthEncoding::ReverseZ) >= 999.0);
+
+        // Linear metres (`CS_RayMiss` Srv(1,96)): larger |d| is farther, either sign;
+        // ~0 (incl. the 0x0000ffff denormal), >=1000, NaN/Inf are sky.
+        let near_lin = decode_depth_z(2.0, -1.0, DepthEncoding::LinearMeters);
+        let far_lin = decode_depth_z(20.0, -1.0, DepthEncoding::LinearMeters);
+        assert_eq!(near_lin, 2.0);
+        assert_eq!(far_lin, 20.0);
+        assert!(far_lin > near_lin);
+        assert_eq!(decode_depth_z(-20.0, -1.0, DepthEncoding::LinearMeters), 20.0);
+        for sky in [0.0f32, -0.0, f32::from_bits(0xffff), 1000.0, -1e7, 1e7, f32::NAN, f32::INFINITY] {
+            assert!(
+                decode_depth_z(sky, -1.0, DepthEncoding::LinearMeters) >= 999.0,
+                "linear sky={sky} must trigger sky skip"
+            );
+        }
+    }
+
+    #[test]
+    fn miss_summary_splits_missing_depth_and_image_from_not_ready() {
+        let spec = Specular { share: 1.0, sky: 0.0, room: true };
+        let line = format_miss_summary(
+            spec,
+            10.0,
+            MissSummary {
+                frames: 95,
+                ran: 190,
+                layers: 1,
+                water: 4,
+                not_ready: 2,
+                missing_depth: 7,
+                missing_image: 3,
+            },
+        );
+        assert!(line.contains("VICTORY_AMBIENT_SPECULAR=1,0,room"), "{line}");
+        assert!(line.contains("95 frames, 190 dispatches of CS_RayMiss followed (surfaces: opaque)"), "{line}");
+        assert!(line.contains("4 of water or the alpha layer, 2 before a frame's light was kept, 7 missing depth, and 3 missing image"), "{line}");
     }
 
     /// The passes compile with the system's compiler and the host takes them.

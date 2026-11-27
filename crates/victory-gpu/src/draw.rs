@@ -2894,8 +2894,8 @@ impl State {
     /// `d226814d`/`bda6e597`).
     fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
         use crate::ambient::{
-            AIR, DEPTH, LIGHT, MISS_ALPHA, MISS_DEPTH, MISS_LIGHT, MISS_OPAQUE, MissNote, RADIANCE,
-            REFLECTIONS, Role, STENCIL, TRUE_DEPTH, Views,
+            AIR, DEPTH, DepthEncoding, LIGHT, MISS_ALPHA, MISS_LIGHT, MISS_OPAQUE,
+            MissDepthCandidate, MissNote, RADIANCE, REFLECTIONS, Role, STENCIL, TRUE_DEPTH, Views,
         };
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
@@ -2984,23 +2984,6 @@ impl State {
                         | DXGI_FORMAT_D24_UNORM_S8_UINT
                 )
         };
-        let miss_depth_like = |d: &D3D12_RESOURCE_DESC, (w, h): (u64, u32)| {
-            use windows::Win32::Graphics::Dxgi::Common::{
-                DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_R32_FLOAT,
-                DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32G8X24_TYPELESS,
-            };
-            d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
-                && matches!(
-                    d.Format,
-                    DXGI_FORMAT_R32_TYPELESS
-                        | DXGI_FORMAT_R32_FLOAT
-                        | DXGI_FORMAT_D32_FLOAT
-                        | DXGI_FORMAT_R32G8X24_TYPELESS
-                        | DXGI_FORMAT_D32_FLOAT_S8X24_UINT
-                )
-                && d.Width.abs_diff(w * 2) <= 1
-                && u64::from(d.Height).abs_diff(u64::from(h) * 2) <= 1
-        };
         let scan = |kind: ResourceType, fits: &dyn Fn(&D3D12_RESOURCE_DESC) -> bool| {
             t.used
                 .iter()
@@ -3029,8 +3012,8 @@ impl State {
             }),
             _ => entry(ResourceType::Uav, at),
         };
-        let log_missing_miss = || {
-            crate::ambient::note_miss(MissNote::NotReady);
+        let log_missing_miss = |note: MissNote| {
+            crate::ambient::note_miss(note);
             static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
             let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
             if seen.len() < 16 && !seen.contains(&p.name) {
@@ -3058,6 +3041,7 @@ impl State {
                     .collect();
                 tracing::info!(
                     program = %p.name,
+                    reason = ?note,
                     tables = %held.join("; "),
                     "reflections stand-in: a miss program whose rays' image or depth was not found"
                 );
@@ -3066,11 +3050,11 @@ impl State {
         let Some((of, image)) = image else {
             once!(?role, "no stand-in for the indirect light: missing image UAV");
             if role == Role::Miss {
-                log_missing_miss();
+                log_missing_miss(MissNote::MissingImage);
             }
             return false;
         };
-        let (depth, depth_size) = match role {
+        let (depth, depth_size, depth_encoding) = match role {
             Role::Resolve => {
                 let found = if crate::ambient::true_depth() {
                     let usual = if stencil_at(DEPTH) {
@@ -3106,23 +3090,38 @@ impl State {
                     once!(?role, "no stand-in for the indirect light: depth dimensions differ");
                     return false;
                 }
-                (Some(depth), [seen.Width as u32, seen.Height])
+                (Some(depth), [seen.Width as u32, seen.Height], DepthEncoding::ReverseZ)
             }
             Role::Miss => {
                 let half = (of.Width, of.Height);
-                let found = (!stencil_at(MISS_DEPTH))
-                    .then(|| entry(ResourceType::Srv, MISS_DEPTH))
-                    .flatten()
-                    .filter(|(d, _)| miss_depth_like(d, half))
-                    .or_else(|| scan(ResourceType::Srv, &|d| miss_depth_like(d, half)));
-                let Some((seen, depth)) = found else {
+                let mut candidates = Vec::new();
+                let mut handles = Vec::new();
+                for u in t.used.iter().filter(|u| u.kind == ResourceType::Srv && u.root == RootType::Table) {
+                    let at = (u.slot, u.table_offset_dwords);
+                    if let Some((d, handle)) = entry(ResourceType::Srv, at) {
+                        candidates.push(MissDepthCandidate {
+                            slot: u.slot,
+                            offset_dwords: u.table_offset_dwords,
+                            width: d.Width,
+                            height: d.Height,
+                            format: d.Format.0 as u32,
+                            is_tex2d: d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                            is_stencil: stencil_at(at),
+                        });
+                        handles.push((d, handle));
+                    }
+                }
+                let Some((idx, encoding)) = crate::ambient::select_miss_depth(&candidates, half) else {
                     once!(?role, "no stand-in for the indirect light: missing miss depth SRV");
-                    log_missing_miss();
+                    log_missing_miss(MissNote::MissingDepth);
                     return false;
                 };
-                (Some(depth), [seen.Width as u32, seen.Height])
+                let (seen, depth) = handles[idx];
+                (Some(depth), [seen.Width as u32, seen.Height], encoding)
             }
-            Role::Radiance | Role::Air | Role::History => (None, [of.Width as u32, of.Height]),
+            Role::Radiance | Role::Air | Role::History => {
+                (None, [of.Width as u32, of.Height], DepthEncoding::ReverseZ)
+            }
         };
         let stencil = match role {
             Role::Resolve if crate::ambient::needs_stencil() => {
@@ -3157,7 +3156,7 @@ impl State {
         if of.Format.0 != format || volume != (role == Role::Air) {
             once!(?role, format = of.Format.0, "no stand-in for the indirect light: another image");
             if role == Role::Miss {
-                log_missing_miss();
+                log_missing_miss(MissNote::MissingImage);
             }
             return false;
         }
@@ -3171,6 +3170,7 @@ impl State {
                 size: [of.Width as u32, of.Height],
                 slices: u32::from(of.DepthOrArraySize),
                 depth_size,
+                depth_encoding,
             },
         );
         if ran && role == Role::Miss {
