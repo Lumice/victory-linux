@@ -832,8 +832,9 @@ pub(crate) struct HostList {
     /// The list that runs those transitions just before this one, made
     /// when the list first has such transitions ([`lazy_prelude`]).
     prelude: OnceLock<Option<Prelude>>,
-    /// The pipelines the list binds, for reports of slow submissions.
-    pipelines: Mutex<std::collections::BTreeSet<String>>,
+    /// The pipelines the list binds (and draw/dispatch counts when the card
+    /// meter is on), for reports of slow submissions and list labels.
+    pipelines: Mutex<std::collections::BTreeMap<String, u32>>,
     /// The work its indirect executions may still do (`indirect`): a
     /// shader-writable word, zeroed when the list is submitted, and after
     /// it what the clamp notes about mesh records. In memory the CPU maps.
@@ -5875,7 +5876,7 @@ impl Host {
         crate::copystat::card_waited(gpu.as_micros() as u64, || {
             let pipelines: std::collections::BTreeSet<String> = runs
                 .iter()
-                .flat_map(|l| l.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone())
+                .flat_map(|l| l.pipelines.lock().unwrap_or_else(|e| e.into_inner()).keys().cloned().collect::<Vec<_>>())
                 .collect();
             let text = format!("{} lists, pipelines {pipelines:?}", runs.len());
             text.chars().take(1200).collect()
@@ -5884,7 +5885,7 @@ impl Host {
         if gpu > std::time::Duration::from_millis(250) {
             let pipelines: std::collections::BTreeSet<String> = runs
                 .iter()
-                .flat_map(|l| l.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone())
+                .flat_map(|l| l.pipelines.lock().unwrap_or_else(|e| e.into_inner()).keys().cloned().collect::<Vec<_>>())
                 .collect();
             tracing::warn!(ms = gpu.as_millis(), lists = runs.len(), ?pipelines, "slow host submission");
         }
@@ -6932,19 +6933,30 @@ impl HostList {
         self.end_meter_deferred(prev);
     }
 
+    fn record_pipeline_use(&self, name: &str) {
+        let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = pipelines.get_mut(name) {
+            *count = count.saturating_add(1);
+        } else {
+            pipelines.insert(name.to_owned(), 1);
+        }
+    }
+
     /// Notes a pipeline the list binds; called where it is bound.
     pub(crate) fn used_pipeline(&self, name: &str) {
-        {
-            let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
-            if !pipelines.contains(name) {
-                pipelines.insert(name.to_owned());
-            }
-        }
+        self.record_pipeline_use(name);
         if crate::cardmeter::pipelines() {
             // The pipeline before it ends here on the card's clock.
             self.end_pipeline_meter();
             self.pipeline_meter.store(crate::cardmeter::begin_named(&self.list, name).raw(), Ordering::Relaxed);
         }
+    }
+
+    /// Notes another draw or dispatch with the already-bound pipeline (only
+    /// called when `crate::cardmeter::on()` is true) so `cardmeter::name_of`
+    /// ranks a list's heaviest pipelines by draw/dispatch count.
+    pub(crate) fn used_pipeline_again(&self, name: &str) {
+        self.record_pipeline_use(name);
     }
 
     fn deferred(&self) -> std::sync::MutexGuard<'_, Deferred> {

@@ -1194,6 +1194,8 @@ impl State {
             // The title may release the pipeline before it submits the list.
             list.keep(&p.pso);
             list.keep(&p.root);
+        } else if crate::cardmeter::on() {
+            list.used_pipeline_again(&p.name);
         }
         for stage in &p.stages {
             let t = stage.translated();

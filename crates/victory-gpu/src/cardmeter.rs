@@ -405,11 +405,15 @@ pub(crate) fn begin_named(list: &ID3D12GraphicsCommandList, name: &str) -> Span 
 }
 
 /// [`end_only`] for one of the title's lists, with what it mostly is: the
-/// pipelines it binds (`names`, in order, as the list keeps them). Every
+/// pipelines it binds (`names`, with per-pipeline draw/dispatch counts). Every
 /// 256 frames the card's time is logged by that name: which of the title's
 /// passes the card's time goes to, in a run like any other. The caller
 /// resolves `span` via [`resolve_spans`] right before `list.Close()`.
-pub(crate) fn end_named_only(list: &ID3D12GraphicsCommandList, span: Span, names: &std::collections::BTreeSet<String>) {
+pub(crate) fn end_named_only(
+    list: &ID3D12GraphicsCommandList,
+    span: Span,
+    names: &std::collections::BTreeMap<String, u32>,
+) {
     if span.0 == u32::MAX {
         return;
     }
@@ -421,17 +425,65 @@ pub(crate) fn end_named_only(list: &ID3D12GraphicsCommandList, span: Span, names
     }
 }
 
-/// A list's name in the table: how many pipelines it binds and the first
-/// two of them (the set is in the order of the names, so a pass has the
-/// same name every frame).
-fn name_of(names: &std::collections::BTreeSet<String>) -> String {
-    let short = |n: &String| n.chars().take(60).collect::<String>();
-    let mut first = names.iter();
-    match (first.next(), first.next()) {
-        (None, _) => "no pipeline (copies, clears, barriers)".to_string(),
-        (Some(a), None) => format!("1 pipeline: {}", short(a)),
-        (Some(a), Some(b)) => format!("{} pipelines: {} / {}", names.len(), short(a), short(b)),
+#[derive(Clone, Copy)]
+enum PipeKind {
+    Compute = 0,
+    Mesh = 1,
+    Vertex = 2,
+    Other = 3,
+}
+
+fn pipe_kind(name: &str) -> PipeKind {
+    let s = name.strip_prefix('[').unwrap_or(name);
+    if s.starts_with("compute ") {
+        PipeKind::Compute
+    } else if s.starts_with("mesh ") || s.starts_with("amplification ") {
+        PipeKind::Mesh
+    } else if s.starts_with("vertex ") {
+        PipeKind::Vertex
+    } else {
+        PipeKind::Other
     }
+}
+
+/// A list's name in the table: how many pipelines it binds, their kind
+/// breakdown (`c` compute, `m` mesh, `v` vertex, `o` other), and up to three
+/// heaviest pipelines (ranked by draw/dispatch count, then dominant kind of
+/// the list, then name, so compute hashes do not always crowd out mesh/vertex
+/// passes).
+fn name_of(names: &std::collections::BTreeMap<String, u32>) -> String {
+    let short = |n: &str| n.chars().take(60).collect::<String>();
+    if names.is_empty() {
+        return "no pipeline (copies, clears, barriers)".to_string();
+    }
+    if names.len() == 1 {
+        let (a, _) = names.iter().next().unwrap();
+        return format!("1 pipeline: {}", short(a));
+    }
+    let mut kind_pipes = [0usize; 4];
+    let mut kind_uses = [0u64; 4];
+    let mut ranked: Vec<(&str, u32, usize)> = Vec::with_capacity(names.len());
+    for (name, &uses) in names {
+        let k = pipe_kind(name) as usize;
+        kind_pipes[k] += 1;
+        kind_uses[k] += u64::from(uses);
+        ranked.push((name.as_str(), uses, k));
+    }
+    ranked.sort_unstable_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| kind_uses[b.2].cmp(&kind_uses[a.2]))
+            .then_with(|| kind_pipes[b.2].cmp(&kind_pipes[a.2]))
+            .then_with(|| a.0.cmp(b.0))
+    });
+    let mut kinds = Vec::with_capacity(4);
+    for (k, tag) in [(PipeKind::Compute, 'c'), (PipeKind::Mesh, 'm'), (PipeKind::Vertex, 'v'), (PipeKind::Other, 'o')] {
+        let n = kind_pipes[k as usize];
+        if n > 0 {
+            kinds.push(format!("{n}{tag}"));
+        }
+    }
+    let top: Vec<String> = ranked.into_iter().take(3).map(|(n, _, _)| short(n)).collect();
+    format!("{} pipelines ({}): {}", names.len(), kinds.join(" "), top.join(" / "))
 }
 
 /// One clamp in how many is timed (`VICTORY_CARD_METER_CLAMPS=<n>`, 1 to
@@ -799,13 +851,31 @@ mod tests {
 
     #[test]
     fn a_list_is_named_by_the_pipelines_it_binds() {
-        let mut names = std::collections::BTreeSet::new();
+        let mut names = std::collections::BTreeMap::new();
         assert_eq!(name_of(&names), "no pipeline (copies, clears, barriers)");
-        names.insert("compute CS_Blur".to_string());
+        names.insert("compute CS_Blur".to_string(), 1);
         assert_eq!(name_of(&names), "1 pipeline: compute CS_Blur");
-        names.insert("mesh VS_A, pixel PS_B".to_string());
-        names.insert("a".repeat(100));
-        assert_eq!(name_of(&names), format!("3 pipelines: {} / compute CS_Blur", "a".repeat(60)));
+        names.insert("[mesh 1111, pixel 2222]".to_string(), 40);
+        names.insert("[vertex 3333, pixel 4444]".to_string(), 10);
+        names.insert("a".repeat(100), 2);
+        assert_eq!(
+            name_of(&names),
+            format!("4 pipelines (1c 1m 1v 1o): [mesh 1111, pixel 2222] / [vertex 3333, pixel 4444] / {}", "a".repeat(60))
+        );
+    }
+
+    #[test]
+    fn tied_counts_prefer_dominant_pipeline_kind_over_compute_lex_order() {
+        let mut names = std::collections::BTreeMap::new();
+        names.insert("[compute 0000000000000001]".to_string(), 1);
+        names.insert("[mesh 1111111111111111, pixel aaaaaaaaaaaaaaaa]".to_string(), 1);
+        names.insert("[mesh 2222222222222222, pixel bbbbbbbbbbbbbbbb]".to_string(), 1);
+        names.insert("[mesh 3333333333333333, pixel cccccccccccccccc]".to_string(), 1);
+        names.insert("[mesh 4444444444444444, pixel dddddddddddddddd]".to_string(), 1);
+        assert_eq!(
+            name_of(&names),
+            "5 pipelines (1c 4m): [mesh 1111111111111111, pixel aaaaaaaaaaaaaaaa] / [mesh 2222222222222222, pixel bbbbbbbbbbbbbbbb] / [mesh 3333333333333333, pixel cccccccccccccccc]"
+        );
     }
 
     #[test]
