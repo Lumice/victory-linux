@@ -411,6 +411,38 @@ pub(crate) fn with_shader_wide_sbuf<R>(mode: u8, f: impl FnOnce() -> R) -> R {
     r
 }
 
+/// Guard the `SLOT_FAULTS` page-miss store and `page % (MEMORY_FAULTS - 1)`
+/// modulo inside `memory()` behind `if (copy == 0 && guard)` instead of
+/// unconditionally computing the remainder and storing to the PCIe sink dword 0
+/// on every resident-page hit (`VICTORY_SHADER_COND_FAULTS=1`, off by default
+/// so legacy output is unchanged).
+///
+/// Part of the translation: `build.rs` hashes `VICTORY_SHADER_COND_FAULTS`
+/// into [`translation_fingerprint`].
+pub fn shader_cond_faults() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_COND_FAULTS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_SHADER_COND_FAULTS").is_some_and(|v| v == "1")
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_COND_FAULTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_shader_cond_faults<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let prev = TEST_COND_FAULTS.replace(Some(on));
+    let r = f();
+    TEST_COND_FAULTS.set(prev);
+    r
+}
+
 /// Everything a translation depends on besides the container: the
 /// translator's own source (hashed at build time), the value of every
 /// `VICTORY_*` switch it reads, the host facts the device hands it (widest

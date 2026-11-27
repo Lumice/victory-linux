@@ -4174,6 +4174,39 @@ impl<'a> Lower<'a> {
         if let Some(g) = guard {
             missing = self.s.m.bin(c, Bin::And, missing, g);
         }
+        let faults = self.s.root_uav_handle(SLOT_FAULTS);
+        let void = self.s.t.void;
+        let mask = self.s.m.i8(1);
+        if super::shader_cond_faults() {
+            // Compute the resident handle & byte offset in `c` before splitting
+            // so CSE can share them across accesses, then run the modulo and
+            // PCIe `SLOT_FAULTS` store only on the cold page-miss branch
+            // (`victory-gpu/src/memory.rs::take_faults` ignores dword 0).
+            let base = self.host_word(RootType::Other(USER_MEMORY_BASE), 0, 0);
+            let slot = self.s.m.bin(c, Bin::Add, base, copy);
+            let h = self.s.heap_handle(c, slot, false, true, (11 | 0x1000, 0));
+            let k64k = k(self, 0xFFFF);
+            let within = self.s.m.bin(c, Bin::And, lo, k64k);
+            let byte = self.s.m.bin(c, Bin::Add, start, within);
+            let at = self.begin_guarded(Some(missing));
+            let b = self.cur;
+            let places = k(self, MEMORY_FAULTS - 1);
+            let place = self.s.m.bin(b, Bin::URem, page, places);
+            let one = k(self, 1);
+            let place = self.s.m.bin(b, Bin::Add, place, one);
+            let k2 = k(self, 2);
+            let place = self.s.m.bin(b, Bin::Shl, place, k2);
+            self.s.op(
+                b,
+                "rawBufferStore.i32",
+                Attr::NoUnwind,
+                void,
+                140,
+                &[faults, place, iu, page, iu, iu, iu, mask, align],
+            );
+            self.end_guarded(at, &[]);
+            return (h, byte);
+        }
         let places = k(self, MEMORY_FAULTS - 1);
         let place = self.s.m.bin(c, Bin::URem, page, places);
         let one = k(self, 1);
@@ -4181,9 +4214,6 @@ impl<'a> Lower<'a> {
         let k2 = k(self, 2);
         let place = self.s.m.bin(c, Bin::Shl, place, k2);
         let place = self.s.m.select(c, missing, place, zero);
-        let faults = self.s.root_uav_handle(SLOT_FAULTS);
-        let void = self.s.t.void;
-        let mask = self.s.m.i8(1);
         self.s.op(
             c,
             "rawBufferStore.i32",
@@ -4230,7 +4260,6 @@ impl<'a> Lower<'a> {
         let (lo, hi) = (word(self, 0)?, word(self, 1)?);
         let (lo, hi) = self.address_plus(lo, hi, i32::from(*offset));
         let guard = self.guard(b, i)?;
-        let c = self.cur;
         let (i32t, res, void) = (self.s.t.i32, self.s.t.res_ret, self.s.t.void);
         let iu = self.s.m.undef(i32t);
         let align = self.s.m.i32(4);
@@ -4248,6 +4277,7 @@ impl<'a> Lower<'a> {
                 return Err("a global load result");
             };
             let (h, byte) = self.memory(lo, hi, guard);
+            let c = self.cur;
             let mask = self.s.m.i8((1u8 << n) - 1);
             let r = self.s.op(
                 c,
@@ -4296,6 +4326,7 @@ impl<'a> Lower<'a> {
             None => self.s.m.i32(0),
         };
         let (h, byte) = self.memory(lo, hi, guard);
+        let c = self.cur;
         // DXIL's atomic operations: add 0, and 1, or 2, xor 3, signed
         // minimum 4 and maximum 5, unsigned 6 and 7, exchange 8.
         let simple = match op {
@@ -4430,6 +4461,7 @@ impl<'a> Lower<'a> {
             let n = (count - first).min(4);
             let (lo, hi) = self.address_plus(lo, hi, offset + 4 * i32::from(first));
             let (h, byte) = self.memory(lo, hi, None);
+            let c = self.cur;
             let mask = self.s.m.i8((1u8 << n) - 1);
             let r = self.s.op(
                 c,
@@ -14445,6 +14477,32 @@ mod tests {
             env!("VICTORY_SHADER_SWITCHES")
                 .split(',')
                 .any(|s| s == "VICTORY_SHADER_WIDE_SBUF")
+        );
+        assert!(
+            env!("VICTORY_SHADER_SWITCHES")
+                .split(',')
+                .any(|s| s == "VICTORY_SHADER_COND_FAULTS")
+        );
+    }
+
+    #[test]
+    fn cond_faults_guards_memory_fault_store() {
+        // global_load_dword v2, v[0:1], off  (FLAT op 0x0c, seg=2 global: 0xDC30_8000, saddr=NULL=0x7d: 0x027D_0000)
+        // ds_write_b32 lds[0], v2
+        let words = [
+            0x7E02_0280u32, // v_mov_b32 v1, 0
+            0xDC30_8000,
+            0x027D_0000, // global_load_dword v2, v[0:1], off
+            0x7E06_0280, // v_mov_b32 v3, 0
+            0xD834_0000,
+            0x0000_0203, // ds_write_b32 v3, v2
+            S_ENDPGM,
+        ];
+        let base = crate::emit::with_shader_cond_faults(false, || lower_with_mode(&words, false));
+        let cond = crate::emit::with_shader_cond_faults(true, || lower_with_mode(&words, false));
+        assert_ne!(
+            cond.dxil, base.dxil,
+            "VICTORY_SHADER_COND_FAULTS=1 should emit guarded fault branch"
         );
     }
 
