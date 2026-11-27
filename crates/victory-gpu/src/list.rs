@@ -763,6 +763,11 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     if let Some(list) = host_list(this)
         && !barriers.is_null()
     {
+        // What the dispatches before it wrote is visible from here on: a
+        // segment that outlived them ends (`crate::indirect::segments_across`).
+        if count > 0 && crate::indirect::segments_across() {
+            list.segments_synced();
+        }
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
         let mut host: Vec<Barrier> = barriers
@@ -1593,6 +1598,14 @@ fn sync_barrier_enabled_from(value: Option<&std::ffi::OsStr>) -> bool {
 /// `a1178ce`), emits an unordered-access barrier so draws and later dispatches
 /// do not race earlier compute writes (skinning, hair, cloth, culling).
 extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size: u64) {
+    #[cfg(windows)]
+    if crate::indirect::segments_across()
+        && let Some(list) = host_list(this)
+    {
+        // A console pipeline sync waits for earlier shader writes even if
+        // `VICTORY_SYNC_BARRIER=0`: end any segment that outlived dispatches.
+        list.segments_synced();
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| {
         sync_barrier_enabled_from(std::env::var_os("VICTORY_SYNC_BARRIER").as_deref())
@@ -2165,6 +2178,11 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
     if count > 0
         && let Some(list) = host_list(this)
     {
+        // Enhanced barrier groups order earlier compute buffer writes: end any
+        // segment that outlived dispatches (`crate::indirect::segments_across`).
+        if crate::indirect::segments_across() {
+            list.segments_synced();
+        }
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
         // SAFETY: the same layout; no resource named.
         let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };

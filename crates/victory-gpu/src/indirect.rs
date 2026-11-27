@@ -52,6 +52,9 @@ cbuffer Record : register(b0) {
     // Bit 3: dispatch records spread across z past 65,535 groups in x
     // (`crate::draw`'s spread command signature): record i goes to byte
     // 20 * i as [row, asked x, x, y, z], row 0 when not spread.
+    // Bit 4 (16), with bit 2: the table's first word is the number of
+    // records (`record_segment`: the CPU adds records while the list is
+    // recorded), and the offsets follow it.
     uint has_count;
     uint count_offset;
     // The first record this dispatch clamps: the caller dispatches one group
@@ -88,6 +91,10 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if ((has_count & 1u) != 0) {
         eff_count = min(eff_count, count_buf.Load(count_offset));
     }
+    bool counted_table = (has_count & 16u) != 0;
+    if (counted_table) {
+        eff_count = min(eff_count, count_buf.Load(count_offset));
+    }
     // The record this thread clamps: the caller runs one group per 64
     // records, and `base` says which 64.
     uint index = base + gi;
@@ -98,8 +105,8 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     // (A branch, not a select: without the bit the view behind `count_buf`
     // is a count of four bytes, or the source itself, and is not read here.)
     [branch]
-    if ((has_count & 4u) != 0) {
-        src_at = count_buf.Load(count_offset + index * 4u);
+    if (active && (has_count & 4u) != 0) {
+        src_at = count_buf.Load(count_offset + (counted_table ? 4u : 0u) + index * 4u);
     }
     uint dst_at = index * stride;
     bool spread = (has_count & 8u) != 0;
@@ -749,7 +756,16 @@ pub(crate) fn gatherable(src_gpu: u64, offset: u64, (kind, stride): (u32, u32)) 
 /// about 1,450 draws a frame each had a compute pass of ours in front of
 /// them: the card left drawing for compute and came back, about nine
 /// microseconds each (run 243, and the windows' own measurement).
-pub(crate) fn gather(list: &HostList, (src, src_id): (&ID3D12Resource, u64), offset: u64, spec: (u32, u32)) -> Option<(ID3D12Resource, u64)> {
+///
+/// The third value: a segment's pass was recorded in the list for the record
+/// ([`gather_segments`]): the caller binds its own pipeline and root
+/// signature again.
+pub(crate) fn gather(
+    list: &HostList,
+    (src, src_id): (&ID3D12Resource, u64),
+    offset: u64,
+    spec: (u32, u32),
+) -> Option<(ID3D12Resource, u64, bool)> {
     clamp()?;
     // SAFETY: a live D3D12 buffer resource.
     let Some(offset) = gatherable(unsafe { src.GetGPUVirtualAddress() }, offset, spec) else {
@@ -757,6 +773,207 @@ pub(crate) fn gather(list: &HostList, (src, src_id): (&ID3D12Resource, u64), off
         return None;
     };
     list.gather_slot(src, src_id, offset, spec)
+}
+
+/// The kind number of an indirect dispatch in gathered records.
+pub(crate) const DISPATCH_KIND: u32 = 2;
+/// The records a segment's pass clamps at most ([`record_segment`]): one group
+/// of the clamp, one dispatch.
+pub(crate) const SEGMENT_PASS: u32 = 64;
+/// The passes a list records at most in one recording: its buffer of slots
+/// holds `SEGMENT_PASSES * SEGMENT_PASS` records of [`GATHER_STRIDE`] bytes
+/// (128 KiB).
+pub(crate) const SEGMENT_PASSES: u32 = 64;
+
+fn parse_opt_in_mode(value: Option<&str>) -> u8 {
+    match value.map(str::trim) {
+        Some("1") => 1,
+        Some("alt") => 2,
+        _ => 0,
+    }
+}
+
+fn parse_inherit_mode(value: Option<&str>) -> Option<u8> {
+    match value.map(str::trim) {
+        Some("0") => Some(0),
+        Some("1") => Some(1),
+        Some("alt") => Some(2),
+        _ => None,
+    }
+}
+
+/// Whether open gather segments outlive dispatches until a title barrier,
+/// pipeline sync, enhanced barrier group, or the next indirect draw
+/// (`VICTORY_SEGMENTS_ACROSS=1`, opt-in, off by default; `alt`: twenty seconds
+/// each, logged). Ported from fxceless-fork `62a8d51e` (after
+/// avatarmanz/victory-nvidia `VICTORY_INDIRECT_BATCH=2`), with mid-list gather
+/// segments and indirect-dispatch gathering enabled automatically whenever
+/// `VICTORY_SEGMENTS_ACROSS` is active unless explicitly turned off.
+pub(crate) fn segments_across() -> bool {
+    /// 0 off, 1 on, 2 in turn.
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    match *MODE.get_or_init(|| {
+        let mode = parse_opt_in_mode(std::env::var("VICTORY_SEGMENTS_ACROSS").ok().as_deref());
+        if mode == 1 {
+            tracing::info!(
+                "open gather segments outlive dispatches until a barrier, sync, or indirect draw (VICTORY_SEGMENTS_ACROSS=1)"
+            );
+        }
+        mode
+    }) {
+        0 => false,
+        1 => true,
+        _ => {
+            static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+            let on = (EPOCH.get_or_init(std::time::Instant::now).elapsed().as_secs() / 20) % 2 == 1;
+            static LAST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+            if LAST.swap(u8::from(on), std::sync::atomic::Ordering::Relaxed) != u8::from(on) {
+                tracing::info!(
+                    "open segments outlive dispatches until a barrier (VICTORY_SEGMENTS_ACROSS=alt): {}",
+                    if on { "ON" } else { "off, as usual" }
+                );
+            }
+            on
+        }
+    }
+}
+
+/// Whether a list that stopped gathering for its prelude gathers in mid-list
+/// segments (`VICTORY_GATHER_SEGMENTS=1|alt|0`, default off; inherits
+/// [`segments_across`] when unset).
+pub(crate) fn gather_segments() -> bool {
+    static MODE: std::sync::OnceLock<Option<u8>> = std::sync::OnceLock::new();
+    match *MODE
+        .get_or_init(|| parse_inherit_mode(std::env::var("VICTORY_GATHER_SEGMENTS").ok().as_deref()))
+    {
+        Some(0) => false,
+        Some(1) => true,
+        Some(_) => {
+            static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+            let on = (EPOCH.get_or_init(std::time::Instant::now).elapsed().as_secs() / 20) % 2 == 1;
+            static LAST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+            if LAST.swap(u8::from(on), std::sync::atomic::Ordering::Relaxed) != u8::from(on) {
+                tracing::info!(
+                    "records after a list stops gathering are gathered in segments (VICTORY_GATHER_SEGMENTS=alt): {}",
+                    if on { "ON" } else { "off, as usual" }
+                );
+            }
+            on
+        }
+        None => segments_across(),
+    }
+}
+
+/// Whether an indirect dispatch's own record (one record, no count buffer, not
+/// spread) takes a gathered slot in the prelude or in an open segment
+/// (`VICTORY_GATHER_DISPATCHES=1|alt|0`, default off; inherits
+/// [`segments_across`] when unset).
+pub(crate) fn gather_dispatches() -> bool {
+    static MODE: std::sync::OnceLock<Option<u8>> = std::sync::OnceLock::new();
+    match *MODE.get_or_init(|| {
+        parse_inherit_mode(std::env::var("VICTORY_GATHER_DISPATCHES").ok().as_deref())
+    }) {
+        Some(0) => false,
+        Some(1) => true,
+        Some(_) => {
+            static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+            let on = (EPOCH.get_or_init(std::time::Instant::now).elapsed().as_secs() / 20) % 2 == 1;
+            static LAST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+            if LAST.swap(u8::from(on), std::sync::atomic::Ordering::Relaxed) != u8::from(on) {
+                tracing::info!(
+                    "indirect dispatches take gathered slots for their own record (VICTORY_GATHER_DISPATCHES=alt): {}",
+                    if on { "ON" } else { "off, as usual" }
+                );
+            }
+            on
+        }
+        None => segments_across(),
+    }
+}
+
+/// Since the start, with [`gather_segments`]: records taken by segments'
+/// passes, the passes recorded, and records that found no room (all
+/// [`SEGMENT_PASSES`] used, or no clamp/buffer) and were clamped alone.
+pub(crate) static SEGMENT_STATS: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Records, in `l`, a segment's pass ([`gather_segments`]): up to
+/// [`SEGMENT_PASS`] records of `kind` and `stride` from `src`, record `i` at
+/// the byte offset that word `i + 1` of the table at `table_gpu` names, as
+/// many as its word 0 says when the list runs; stored clamped at
+/// `at + i * stride` of `dst` (in state `before`), which is left in
+/// `INDIRECT_ARGUMENT`; charged to the budget word at `budget`.
+///
+/// Always emits a UAV barrier before the pass (even when
+/// `VICTORY_CLAMP_WAITS=0`) so earlier title compute writes to `src` and
+/// earlier clamp atomics to `budget` are visible before clamping, and emits
+/// both a UAV barrier (for `budget` visibility to any later clamp) and
+/// `UNORDERED_ACCESS -> INDIRECT_ARGUMENT` on `dst` afterwards so every
+/// subsequent indirect draw/dispatch reads the clamped records safely.
+/// Replaces the list's compute root signature and pipeline.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_segment(
+    l: &ID3D12GraphicsCommandList,
+    host: Option<&HostList>,
+    (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
+    at: u64,
+    budget: u64,
+    src: &ID3D12Resource,
+    table_gpu: u64,
+    (kind, stride): (u32, u32),
+) -> bool {
+    let Some(c) = clamp() else {
+        return false;
+    };
+    // SAFETY: live D3D12 buffer resources.
+    let (src_gpu, dst_gpu) = unsafe { (src.GetGPUVirtualAddress(), dst.GetGPUVirtualAddress() + at) };
+    if gatherable(src_gpu, 0, (kind, stride)).is_none()
+        || !dst_gpu.is_multiple_of(4)
+        || !budget.is_multiple_of(4)
+        || !table_gpu.is_multiple_of(4)
+    {
+        return false;
+    }
+    // Bit 2: gathered from the table; bit 4 (16): its first word is the count,
+    // the offsets follow. Constant 6 (`base`) is 0 for a single 64-lane group.
+    let constants = [kind, stride, SEGMENT_PASS, 0u32, 4u32 | 16u32, 0u32, 0u32];
+    let first = [
+        uav_barrier(),
+        transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+    ];
+    let second = [
+        uav_barrier(),
+        transition(
+            dst,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+        ),
+    ];
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
+    let timed = crate::cardmeter::clamp_begin(l);
+    // SAFETY: an open list; our root signature and pipeline; live source,
+    // table (the list's upload memory), slot buffer and budget. Moving the
+    // slot buffer out of `INDIRECT_ARGUMENT` orders this pass after the reads
+    // of the slots earlier passes filled. Threads past the table's count
+    // return at once and charge nothing.
+    unsafe {
+        l.ResourceBarrier(&first);
+        l.SetComputeRootSignature(&c.root);
+        l.SetPipelineState(&c.pso);
+        l.SetComputeRoot32BitConstants(0, 7, constants.as_ptr().cast(), 0);
+        l.SetComputeRootShaderResourceView(1, src_gpu);
+        l.SetComputeRootShaderResourceView(2, table_gpu);
+        l.SetComputeRootUnorderedAccessView(3, dst_gpu);
+        l.SetComputeRootUnorderedAccessView(4, budget);
+        l.Dispatch(1, 1, 1);
+        l.ResourceBarrier(&second);
+    }
+    match host {
+        Some(list) => list.end_meter_deferred(timed),
+        None => crate::cardmeter::end(l, timed),
+    }
+    true
 }
 
 /// Since the last line: records that got no slot because they do not fit
@@ -1552,6 +1769,22 @@ void main() {
         assert_eq!(scratch_bytes(12 * 3, 3, true), Some(60));
         assert_eq!(scratch_bytes(24 * 3, 3, true), Some(72));
         assert_eq!(scratch_bytes(12, u32::MAX, true), None);
+    }
+
+    #[test]
+    fn segments_across_toggle_defaults_off_and_inherits() {
+        assert_eq!(parse_opt_in_mode(None), 0);
+        assert_eq!(parse_opt_in_mode(Some("")), 0);
+        assert_eq!(parse_opt_in_mode(Some("0")), 0);
+        assert_eq!(parse_opt_in_mode(Some("1")), 1);
+        assert_eq!(parse_opt_in_mode(Some(" 1 ")), 1);
+        assert_eq!(parse_opt_in_mode(Some("alt")), 2);
+
+        assert_eq!(parse_inherit_mode(None), None);
+        assert_eq!(parse_inherit_mode(Some("")), None);
+        assert_eq!(parse_inherit_mode(Some("0")), Some(0));
+        assert_eq!(parse_inherit_mode(Some("1")), Some(1));
+        assert_eq!(parse_inherit_mode(Some("alt")), Some(2));
     }
 
     /// Dispatch records spread across z (bit 3, `crate::draw`'s spread

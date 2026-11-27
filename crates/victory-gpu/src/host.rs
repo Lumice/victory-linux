@@ -888,6 +888,43 @@ struct Gather {
     budget: Option<ID3D12Resource>,
     /// Scratch buffers of earlier recordings, kept for the next sets.
     spare: Vec<ID3D12Resource>,
+    /// The passes recorded in the list for records taken after it stopped
+    /// gathering for its prelude (`crate::indirect::gather_segments`).
+    segments: Segments,
+}
+
+/// A list's mid-list segment passes (`crate::indirect::gather_segments`).
+#[derive(Default)]
+struct Segments {
+    /// The list's buffer of slots, `SEGMENT_PASSES` passes of `SEGMENT_PASS`
+    /// records of `GATHER_STRIDE` bytes: made at the first pass and kept
+    /// across recordings.
+    buffer: Option<ID3D12Resource>,
+    /// Whether a pass of this recording used the buffer: it is in
+    /// `INDIRECT_ARGUMENT` from the first pass to the list's end, else common.
+    used: bool,
+    /// The passes recorded in this recording.
+    passes: u32,
+    /// The passes of the segment open now that take records: none once
+    /// something that may write arguments ends it.
+    open: Vec<SegmentPass>,
+    /// A dispatch was recorded since the open segment began
+    /// (`crate::indirect::segments_across`): the next indirect draw, or the
+    /// title's next barrier / pipeline sync, ends the segment.
+    dispatched: bool,
+}
+
+/// A pass of the open segment: its argument buffer (a host copy, its number),
+/// kind and stride, its number in the recording, the records it has, and its
+/// table (upload memory of the list: the count, then the records' offsets).
+struct SegmentPass {
+    src: ID3D12Resource,
+    src_id: u64,
+    kind: u32,
+    stride: u32,
+    pass: u32,
+    records: u32,
+    table: usize,
 }
 
 /// The most argument buffers a list gathers from.
@@ -6275,14 +6312,32 @@ impl HostList {
         self.card_budget_out();
         // The scratch buffers its prelude fills and leaves readable as
         // arguments: common again behind the list, as every scratch buffer.
-        for set in self.gather.lock().unwrap_or_else(|e| e.into_inner()).sets.iter().filter(|s| s.records() > 0) {
-            // SAFETY: an open list and a live buffer.
-            unsafe {
-                self.list.ResourceBarrier(&[transition(
-                    &set.scratch,
-                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
-                    D3D12_RESOURCE_STATE_COMMON,
-                )]);
+        {
+            let mut gather = self.gather.lock().unwrap_or_else(|e| e.into_inner());
+            for set in gather.sets.iter().filter(|s| s.records() > 0) {
+                // SAFETY: an open list and a live buffer.
+                unsafe {
+                    self.list.ResourceBarrier(&[transition(
+                        &set.scratch,
+                        D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                        D3D12_RESOURCE_STATE_COMMON,
+                    )]);
+                }
+            }
+            // The segments' slots likewise; the last segment ends here.
+            gather.segments.open.clear();
+            gather.segments.dispatched = false;
+            if gather.segments.used
+                && let Some(buffer) = &gather.segments.buffer
+            {
+                // SAFETY: an open list and a live buffer.
+                unsafe {
+                    self.list.ResourceBarrier(&[transition(
+                        buffer,
+                        D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                        D3D12_RESOURCE_STATE_COMMON,
+                    )]);
+                }
             }
         }
         self.end_pipeline_meter();
@@ -6330,8 +6385,12 @@ impl HostList {
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         {
             let mut gather = self.gather.lock().unwrap_or_else(|e| e.into_inner());
-            let Gather { closed, sets, spare, .. } = &mut *gather;
+            let Gather { closed, sets, spare, segments, .. } = &mut *gather;
             *closed = false;
+            segments.used = false;
+            segments.passes = 0;
+            segments.open.clear();
+            segments.dispatched = false;
             for set in sets.drain(..) {
                 if spare.len() < GATHER_SETS {
                     spare.push(set.into_scratch());
@@ -6774,22 +6833,70 @@ impl HostList {
     }
 
     /// From here on the list gathers no records (`crate::indirect::gather`):
-    /// what is about to be recorded may write arguments.
+    /// what is about to be recorded may write arguments. Also ends any open
+    /// mid-list segment.
     pub(crate) fn gather_close(&self) {
+        let mut gather = self.gather.lock().unwrap_or_else(|e| e.into_inner());
+        gather.closed = true;
+        gather.segments.open.clear();
+        gather.segments.dispatched = false;
+    }
+
+    /// [`HostList::gather_close`] for a dispatch with
+    /// `crate::indirect::segments_across`: the prelude's gathering ends, while
+    /// any open segment stays and is marked ([`HostList::segments_dispatched`]).
+    pub(crate) fn gather_close_prelude(&self) {
         self.gather.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
+    }
+
+    /// A dispatch was recorded (`crate::indirect::segments_across`): what it
+    /// writes is seen by later commands only after a barrier or pipeline sync
+    /// of the title's (D3D12's rule), so the open segment stays open until
+    /// that barrier/sync or the next indirect draw, whichever comes first.
+    pub(crate) fn segments_dispatched(&self) {
+        let mut gather = self.gather.lock().unwrap_or_else(|e| e.into_inner());
+        if !gather.segments.open.is_empty() {
+            gather.segments.dispatched = true;
+        }
+    }
+
+    /// The title synchronized earlier shader writes (legacy barrier, enhanced
+    /// barrier group, or pipeline sync): any open segment that outlived a
+    /// dispatch ends here (`crate::indirect::segments_across`).
+    pub(crate) fn segments_synced(&self) {
+        let mut gather = self.gather.lock().unwrap_or_else(|e| e.into_inner());
+        if gather.segments.dispatched {
+            gather.segments.open.clear();
+            gather.segments.dispatched = false;
+        }
     }
 
     /// A slot for the record at `offset` of the host copy `src` in the
     /// scratch buffer the list's prelude fills (`crate::indirect::gather`,
     /// which checked the record): the buffer and the slot's place in it.
-    pub(crate) fn gather_slot(&self, src: &ID3D12Resource, src_id: u64, offset: u32, (kind, stride): (u32, u32)) -> Option<(ID3D12Resource, u64)> {
+    ///
+    /// Once the list stopped gathering for its prelude: with
+    /// `crate::indirect::gather_segments`, a slot of a pass of the open
+    /// segment ([`HostList::segment_slot`]; the third value is `true` when a
+    /// new segment pass was recorded in the list).
+    pub(crate) fn gather_slot(
+        &self,
+        src: &ID3D12Resource,
+        src_id: u64,
+        offset: u32,
+        (kind, stride): (u32, u32),
+    ) -> Option<(ID3D12Resource, u64, bool)> {
         let none = |why: usize| {
             crate::indirect::GATHER_NONE[why].fetch_add(1, Ordering::Relaxed);
             None
         };
         let mut gather = self.gather.lock().unwrap_or_else(|e| e.into_inner());
         if gather.closed {
-            return none(1);
+            drop(gather);
+            if !crate::indirect::gather_segments() {
+                return none(1);
+            }
+            return self.segment_slot(src, src_id, offset, (kind, stride));
         }
         let found = gather
             .sets
@@ -6837,7 +6944,129 @@ impl HostList {
         let Some(slot) = set.slot(offset) else {
             return none(3);
         };
-        Some((set.scratch.clone(), u64::from(slot) * u64::from(stride)))
+        Some((set.scratch.clone(), u64::from(slot) * u64::from(stride), false))
+    }
+
+    /// [`HostList::gather_slot`] once the list stopped gathering for its
+    /// prelude (`crate::indirect::gather_segments`): a slot of a pass of the
+    /// segment open now, or of a pass recorded here for it. `None`: clamped
+    /// alone, as before.
+    fn segment_slot(
+        &self,
+        src: &ID3D12Resource,
+        src_id: u64,
+        offset: u32,
+        (kind, stride): (u32, u32),
+    ) -> Option<(ID3D12Resource, u64, bool)> {
+        use crate::indirect::{DISPATCH_KIND, GATHER_STRIDE, SEGMENT_PASS, SEGMENT_PASSES, SEGMENT_STATS};
+        let fell_back = || {
+            SEGMENT_STATS[2].fetch_add(1, Ordering::Relaxed);
+            crate::indirect::GATHER_NONE[1].fetch_add(1, Ordering::Relaxed);
+            None
+        };
+        let pass_bytes = u64::from(SEGMENT_PASS) * u64::from(GATHER_STRIDE);
+        let take = |pass: &mut SegmentPass, buffer: &ID3D12Resource| {
+            let i = pass.records;
+            pass.records += 1;
+            // SAFETY: the table holds a count and `SEGMENT_PASS` offsets, in
+            // the list's upload memory alive until its reset; the card reads
+            // it only when the list runs. The count is written last.
+            unsafe {
+                let table = pass.table as *mut u32;
+                table.add(1 + i as usize).write_volatile(offset);
+                table.write_volatile(pass.records);
+            }
+            SEGMENT_STATS[0].fetch_add(1, Ordering::Relaxed);
+            (buffer.clone(), u64::from(pass.pass) * pass_bytes + u64::from(i) * u64::from(stride))
+        };
+        {
+            let mut gather = self.gather.lock().unwrap_or_else(|e| e.into_inner());
+            // A draw after a dispatch the open segment outlived
+            // (`crate::indirect::segments_across`): that dispatch may have
+            // written its record, so the segment ends before it.
+            if gather.segments.dispatched && kind != DISPATCH_KIND {
+                gather.segments.open.clear();
+                gather.segments.dispatched = false;
+            }
+            let Segments { buffer, open, .. } = &mut gather.segments;
+            if let Some(buffer) = buffer.as_ref()
+                && let Some(pass) = open.iter_mut().find(|p| {
+                    p.src_id == src_id
+                        && p.kind == kind
+                        && p.stride == stride
+                        && p.src.as_raw() == src.as_raw()
+                        && p.records < SEGMENT_PASS
+                })
+            {
+                let (buffer, at) = take(pass, buffer);
+                return Some((buffer, at, false));
+            }
+        }
+        // A pass for the record, here: the list's budget first (it may record
+        // the budget's zeroing).
+        let Some(budget) = self.budget() else {
+            return fell_back();
+        };
+        let Some(table) = self.scratch(4 + u64::from(SEGMENT_PASS) * 4) else {
+            return fell_back();
+        };
+        let mut gather = self.gather.lock().unwrap_or_else(|e| e.into_inner());
+        let segments = &mut gather.segments;
+        if segments.passes >= SEGMENT_PASSES {
+            return fell_back();
+        }
+        if segments.buffer.is_none() {
+            let Some(made) = host().and_then(|h| h.uav_buffer(u64::from(SEGMENT_PASSES) * pass_bytes)) else {
+                return fell_back();
+            };
+            name(&made, || "indirect arguments, gathered in segments".to_owned());
+            segments.buffer = Some(made);
+        }
+        let Some(buffer) = segments.buffer.clone() else {
+            return fell_back();
+        };
+        // SAFETY: the list's own upload memory: the count starts at zero.
+        unsafe { (table.1 as *mut u32).write_volatile(0) };
+        let before = if segments.used {
+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
+        } else {
+            D3D12_RESOURCE_STATE_COMMON
+        };
+        let pass = segments.passes;
+        if !crate::indirect::record_segment(
+            &self.list,
+            Some(self),
+            (&buffer, before),
+            u64::from(pass) * pass_bytes,
+            budget,
+            src,
+            table.0,
+            (kind, stride),
+        ) {
+            return fell_back();
+        }
+        segments.used = true;
+        segments.passes += 1;
+        segments.open.push(SegmentPass {
+            src: src.clone(),
+            src_id,
+            kind,
+            stride,
+            pass,
+            records: 0,
+            table: table.1 as usize,
+        });
+        let passes = SEGMENT_STATS[1].fetch_add(1, Ordering::Relaxed) + 1;
+        if passes.is_power_of_two() {
+            tracing::info!(
+                "segments so far (VICTORY_SEGMENTS_ACROSS): {passes} passes took {} records (records per pass is what it saves), {} found no room and were clamped alone",
+                SEGMENT_STATS[0].load(Ordering::Relaxed) + 1,
+                SEGMENT_STATS[2].load(Ordering::Relaxed)
+            );
+        }
+        let last = segments.open.len() - 1;
+        let (buffer, at) = take(&mut segments.open[last], &buffer);
+        Some((buffer, at, true))
     }
 
     /// Notes what the command about to be recorded does, as a marker
