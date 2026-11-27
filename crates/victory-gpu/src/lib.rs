@@ -70,6 +70,8 @@ pub mod root;
 mod census;
 #[cfg(windows)]
 mod sampler;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod segment_hazard;
 #[cfg(windows)]
 pub mod shader_cache;
 #[cfg(windows)]

@@ -526,6 +526,25 @@ fn record_clamp_with(
     c: &Clamp,
     l: &ID3D12GraphicsCommandList,
     host: Option<&HostList>,
+    dst: (&ID3D12Resource, D3D12_RESOURCE_STATES),
+    budget: u64,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    spec: (u32, u32, u32),
+    ahead: bool,
+    spread: bool,
+) -> bool {
+    record_clamp_inner(c, l, host, dst, budget, src, count, spec, ahead, spread, false)
+}
+
+/// Implementation of [`record_clamp_with`]; `force_waits` emits both global
+/// UAV barriers even when `VICTORY_CLAMP_WAITS=0` (used by [`check_hit`] so
+/// the verification clamp sees all prior shader writes and budget zeroes).
+#[allow(clippy::too_many_arguments)]
+fn record_clamp_inner(
+    c: &Clamp,
+    l: &ID3D12GraphicsCommandList,
+    host: Option<&HostList>,
     (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
     budget: u64,
     (src, src_offset): (&ID3D12Resource, u64),
@@ -533,6 +552,7 @@ fn record_clamp_with(
     (kind, stride, records): (u32, u32, u32),
     ahead: bool,
     spread: bool,
+    force_waits: bool,
 ) -> bool {
     let Some(bytes) = validate_layout(
         (kind, stride, records),
@@ -600,9 +620,9 @@ fn record_clamp_with(
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
     #[cfg(feature = "diagnostics")]
-    let waits = crate::copystat::barrier_test() & 2 == 0 && clamp_waits();
+    let waits = force_waits || (crate::copystat::barrier_test() & 2 == 0 && clamp_waits());
     #[cfg(not(feature = "diagnostics"))]
-    let waits = clamp_waits();
+    let waits = force_waits || clamp_waits();
     let first = [
         uav_barrier(),
         transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
@@ -757,22 +777,62 @@ pub(crate) fn gatherable(src_gpu: u64, offset: u64, (kind, stride): (u32, u32)) 
 /// them: the card left drawing for compute and came back, about nine
 /// microseconds each (run 243, and the windows' own measurement).
 ///
-/// The third value: a segment's pass was recorded in the list for the record
-/// ([`gather_segments`]): the caller binds its own pipeline and root
-/// signature again.
+/// Where a gathered indirect record's clamp pass lives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GatherSource {
+    /// Clamped in the list's prelude before any commands on the list run.
+    Prelude,
+    /// Clamped in a mid-list segment pass; `recorded` is `true` if the pass
+    /// was just recorded here (re-binding compute root signature and PSO).
+    Segment { recorded: bool },
+}
+
+/// Which batched clamp path [`check_hit`] is verifying against a fresh clamp.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CheckSource {
+    Window = 0,
+    Prelude = 1,
+    Segment = 2,
+}
+
+impl CheckSource {
+    fn from_tag(tag: u32) -> &'static str {
+        match tag & 0xff {
+            0 => "window",
+            1 => "prelude",
+            2 => "segment",
+            _ => "unknown",
+        }
+    }
+}
+
+fn kind_name(kind: u32) -> &'static str {
+    match kind {
+        0 => "draw",
+        1 => "indexed",
+        2 => "dispatch",
+        10 => "mesh",
+        _ => "other",
+    }
+}
+
+/// The third value: whether the record went to the prelude or a mid-list
+/// segment pass (and whether a new segment pass was recorded here).
 pub(crate) fn gather(
     list: &HostList,
     (src, src_id): (&ID3D12Resource, u64),
+    src_span: (u64, u64, u64),
     offset: u64,
     spec: (u32, u32),
-) -> Option<(ID3D12Resource, u64, bool)> {
+) -> Option<(ID3D12Resource, u64, GatherSource)> {
     clamp()?;
     // SAFETY: a live D3D12 buffer resource.
     let Some(offset) = gatherable(unsafe { src.GetGPUVirtualAddress() }, offset, spec) else {
         GATHER_NONE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return None;
     };
-    list.gather_slot(src, src_id, offset, spec)
+    list.gather_slot(src, src_id, src_span, offset, spec)
 }
 
 /// The kind number of an indirect dispatch in gathered records.
@@ -1075,33 +1135,41 @@ pub(crate) fn record_gathers(l: &ID3D12GraphicsCommandList, sets: &[GatherSet], 
     all
 }
 
-/// Whether every draw served from a window is checked against a fresh
-/// clamp of its record (`VICTORY_INDIRECT_WINDOW_CHECK=1`, with
-/// `VICTORY_INDIRECT_WINDOW=1`; off by default). A window clamps its
-/// records once, ahead of their draws; if anything wrote a record between
-/// the window's clamp and its draw, the draw reads the old one. The check
-/// clamps the record again just before the draw (into a buffer of its own,
-/// charging a budget of its own) and compares the two on the card: the
-/// counts are logged ("window check"), and the first record that differs in
-/// each run of a list is named. For telling whether windows can be trusted
-/// in a scene before they are on by default; it costs a clamp and a compare
-/// per window draw.
-pub(crate) fn window_check() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("VICTORY_INDIRECT_WINDOW_CHECK").is_some_and(|v| v == "1")
+/// Sampling stride for verifying window, prelude, and segment clamps against a
+/// fresh inline clamp (`VICTORY_INDIRECT_WINDOW_CHECK=1` checks every record;
+/// `N > 1`, e.g. `64`, samples 1 in `N` records; `0` or unset disables).
+pub(crate) fn window_check_stride() -> u64 {
+    static STRIDE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *STRIDE.get_or_init(|| {
+        let stride = crate::segment_hazard::parse_window_check_stride(
+            std::env::var("VICTORY_INDIRECT_WINDOW_CHECK").ok().as_deref(),
+        );
+        if stride > 0 {
+            tracing::info!(
+                stride,
+                "indirect clamp verification active (VICTORY_INDIRECT_WINDOW_CHECK={stride}: 1 in {stride} window/prelude/segment hits)"
+            );
+        }
+        stride
     })
 }
 
-/// The compare of [`window_check`]: `words` dwords of the record a window
-/// clamped (`t0`) against the same record clamped just now (`t1`). Counts
-/// the checks and the records that differ in `u0`, keeps the first record
-/// that differs there (eight dwords of each), and zeroes the fresh clamp's
-/// own budget (`u1`) for the next check.
+/// Whether this particular window/prelude/segment hit should run [`check_hit`].
+pub(crate) fn window_check_sample() -> bool {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    crate::segment_hazard::should_sample_check(window_check_stride(), &COUNTER)
+}
+
+/// The compare of [`window_check`]: `words` dwords of the record a window or
+/// gather/segment pass clamped (`t0`) against the same record clamped fresh
+/// (`t1`). Counts the checks and the records that differ in `u0`, keeps the
+/// first record that differs there (eight dwords of each plus `tag` at word
+/// 18), and zeroes the fresh clamp's own budget (`u1`) for the next check.
 const CHECK_SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=1, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
+#define RS "RootConstants(num32BitConstants=2, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
 cbuffer Check : register(b0) {
     uint words;
+    uint tag;
 };
 ByteAddressBuffer window_record : register(t0);
 ByteAddressBuffer fresh_record : register(t1);
@@ -1126,6 +1194,7 @@ void main() {
                 results.Store(8 + 4 * k, window_record.Load(4 * k));
                 results.Store(40 + 4 * k, fresh_record.Load(4 * k));
             }
+            results.Store(72, tag);
         }
     }
     fresh_budget.Store3(0, uint3(0, 0, 0));
@@ -1151,7 +1220,8 @@ fn compare() -> Option<&'static Clamp> {
 /// A list's buffers for [`window_check`]: the fresh clamps' records and
 /// budget (the card's memory), and the results (memory the CPU maps:
 /// records that differed, checks, then the first differing record as the
-/// window had it and as the fresh clamp made it, eight dwords each).
+/// window/gather had it and as the fresh clamp made it, eight dwords each,
+/// followed by the mismatch tag dword).
 pub(crate) struct WindowCheck {
     args: ID3D12Resource,
     budget: ID3D12Resource,
@@ -1180,17 +1250,19 @@ impl WindowCheck {
     }
 
     /// What the list's last run found, zeroed for the next: checks, records
-    /// that differed, and the first that did (as the window had it, as the
-    /// fresh clamp made it). Only between runs of the list.
-    pub(crate) fn take(&self) -> (u32, u32, [u32; 8], [u32; 8]) {
+    /// that differed, the first that did (as the window/gather had it, as the
+    /// fresh clamp made it), and its `(kind << 8) | source` tag. Only between
+    /// runs of the list.
+    pub(crate) fn take(&self) -> (u32, u32, [u32; 8], [u32; 8], u32) {
         let words = self.data as *mut u32;
         // SAFETY: the list's own mapped words; its last run has finished.
         unsafe {
             let at = |k: usize| words.add(k).read_volatile();
             let window = std::array::from_fn(|k| at(2 + k));
             let fresh = std::array::from_fn(|k| at(10 + k));
-            let found = (at(1), at(0), window, fresh);
-            std::ptr::write_bytes(words, 0, 18);
+            let tag = at(18);
+            let found = (at(1), at(0), window, fresh, tag);
+            std::ptr::write_bytes(words, 0, 19);
             found
         }
     }
@@ -1200,17 +1272,21 @@ impl WindowCheck {
 static CHECKED: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-/// [`window_check`] for a draw served from a window: the record of `kind`
-/// at `src`, `step` bytes long, which the window clamped into `scratch` at
-/// `at`, is clamped again into the list's check buffer and compared. Runs
-/// compute work of ours, so the caller binds its pipeline again after it.
-/// False if nothing was recorded.
+/// [`window_check`] for a draw or dispatch served from a window, prelude, or
+/// segment pass: the record of `kind` at `src`, `step` bytes long, which the
+/// batched clamp wrote into `scratch` at `at`, is clamped fresh (with forced
+/// pre/post UAV barriers so `VICTORY_CLAMP_WAITS=0` cannot hide a write
+/// hazard) into the list's check buffer and compared. Runs compute work of
+/// ours, so the caller binds its pipeline again after it. False if nothing was
+/// recorded.
 pub(crate) fn check_hit(
     list: &HostList,
     src: (&ID3D12Resource, u64),
     (kind, step): (u32, u32),
     scratch: &ID3D12Resource,
     at: u64,
+    ahead: bool,
+    source: CheckSource,
 ) -> bool {
     const CHECK_USE: usize = usize::MAX - 0x78;
     let (Some(c), Some(cmp), Some(check)) = (clamp(), compare(), list.window_check()) else {
@@ -1226,25 +1302,35 @@ pub(crate) fn check_hit(
             data,
         };
         list.defer_host(move || {
-            let (checked, differed, window, fresh) = words.take();
+            let (checked, differed, got, fresh, tag) = words.take();
             if checked == 0 {
                 return;
             }
             use std::sync::atomic::Ordering::Relaxed;
-            let total = CHECKED[0].fetch_add(u64::from(checked), Relaxed) + u64::from(checked);
+            let prev = CHECKED[0].fetch_add(u64::from(checked), Relaxed);
+            let total = prev + u64::from(checked);
             let bad = CHECKED[1].fetch_add(u64::from(differed), Relaxed) + u64::from(differed);
             if differed > 0 {
                 tracing::warn!(
+                    source = CheckSource::from_tag(tag),
+                    kind = kind_name(tag >> 8),
                     differed,
                     checked,
-                    ?window,
+                    total_checked = total,
+                    total_differed = bad,
+                    ?got,
                     ?fresh,
-                    "window check: a draw served from a window read a record that \
-                     differs from a fresh clamp of it"
+                    "window check: a batched indirect record differs from a fresh clamp of it"
                 );
             }
-            if total / 10_000 != (total - u64::from(checked)) / 10_000 {
-                tracing::info!(checked = total, differed = bad, "window check");
+            let report_every = if window_check_stride() > 1 { 1_000 } else { 10_000 };
+            if prev == 0 || total / report_every != prev / report_every {
+                tracing::info!(
+                    checked = total,
+                    differed = bad,
+                    stride = window_check_stride(),
+                    "window check"
+                );
             }
         });
     }
@@ -1257,16 +1343,28 @@ pub(crate) fn check_hit(
             scratch.GetGPUVirtualAddress() + at,
         )
     };
-    // The record again, by the window's rules, into the check's buffer
-    // (common before and after every check).
+    // The record clamped fresh with forced UAV barriers, into the check's
+    // buffer (common before and after every check).
     let common = D3D12_RESOURCE_STATE_COMMON;
     let spec = (kind, step, 1);
-    if !record_clamp_as(c, &list.list, (&check.args, common), budget, src, None, spec, true) {
+    if !record_clamp_inner(
+        c,
+        &list.list,
+        None,
+        (&check.args, common),
+        budget,
+        src,
+        None,
+        spec,
+        ahead,
+        false,
+        true,
+    ) {
         return false;
     }
     let args = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
     let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-    let words = step / 4;
+    let constants = [step / 4, (kind << 8) | (source as u32)];
     // SAFETY: an open list; the compare's own root signature and pipeline;
     // the scratch buffer is readable as arguments (and stays so), the
     // check's buffer was left so by the clamp above.
@@ -1277,7 +1375,7 @@ pub(crate) fn check_hit(
         ]);
         list.list.SetComputeRootSignature(&cmp.root);
         list.list.SetPipelineState(&cmp.pso);
-        list.list.SetComputeRoot32BitConstants(0, 1, (&raw const words).cast(), 0);
+        list.list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
         list.list.SetComputeRootShaderResourceView(1, window);
         list.list.SetComputeRootShaderResourceView(2, fresh);
         list.list.SetComputeRootUnorderedAccessView(3, results);
@@ -2641,7 +2739,15 @@ void main() {
         let spec = (KIND_DISPATCH, STEP, records.len() as u32);
         let scratch = bound_ahead(&list, (&src, 0), spec).unwrap();
         // Record 0: nothing wrote it.
-        assert!(check_hit(&list, (&src, 0), (KIND_DISPATCH, STEP), &scratch, 0));
+        assert!(check_hit(
+            &list,
+            (&src, 0),
+            (KIND_DISPATCH, STEP),
+            &scratch,
+            0,
+            true,
+            CheckSource::Window,
+        ));
         // Record 1 is written on the card after the window's clamp.
         let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         // SAFETY: an open list; `src` was read by the clamp (promoted to a
@@ -2652,15 +2758,24 @@ void main() {
             list.list.ResourceBarrier(&[transition(&src, D3D12_RESOURCE_STATE_COPY_DEST, read)]);
         }
         let at = u64::from(STEP);
-        assert!(check_hit(&list, (&src, at), (KIND_DISPATCH, STEP), &scratch, at));
+        assert!(check_hit(
+            &list,
+            (&src, at),
+            (KIND_DISPATCH, STEP),
+            &scratch,
+            at,
+            true,
+            CheckSource::Window,
+        ));
         list.close();
         assert_eq!(host.log_messages(), None, "the debug layer found an error");
         host.execute(&[&list]);
-        let (checked, differed, window, fresh) = list.window_check().unwrap().take();
+        let (checked, differed, window, fresh, tag) = list.window_check().unwrap().take();
         list.reset();
         assert_eq!((checked, differed), (2, 1), "two checks, the written record differs");
         assert_eq!(window[..3], [5, 1, 1], "as the window clamped it");
         assert_eq!(fresh[..3], [11, 2, 1], "as it is now");
+        assert_eq!(tag, (KIND_DISPATCH << 8) | (CheckSource::Window as u32));
     }
 
     /// Records the dispatch records `groups` (three words each, `step`

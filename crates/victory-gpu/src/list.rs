@@ -324,7 +324,9 @@ fn cut(this: This, wait: ValueWait) {
     }
     let Some(fresh) = fresh_list() else {
         // shortcut: without a new host list the wait stands before the part
-        // it was recorded in.
+        // it was recorded in. Close gather/segments so later records do not
+        // join an open pass from before the wait.
+        current.gather_close_reason(crate::segment_hazard::CloseReason::TitleSync);
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| tracing::warn!("no host list for the part after a wait: the wait moves to the part's start"));
         list.gate.push(wait);
@@ -763,10 +765,10 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     if let Some(list) = host_list(this)
         && !barriers.is_null()
     {
-        // What the dispatches before it wrote is visible from here on: a
-        // segment that outlived them ends (`crate::indirect::segments_across`).
-        if count > 0 && crate::indirect::segments_across() {
-            list.segments_synced();
+        // Any title barrier synchronizes earlier GPU writes: end open segment
+        // passes unconditionally so no later command joins a pre-barrier pass.
+        if count > 0 {
+            list.segments_close_reason(crate::segment_hazard::CloseReason::TitleSync);
         }
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
@@ -885,6 +887,7 @@ extern "system" fn copy_buffer_region(
         && let Some(to) = buffer_range(dst, dst_offset, len)
         && let Some(from) = buffer_range(src, src_offset, len)
     {
+        list.gather_close_reason(crate::segment_hazard::CloseReason::CopyOrWrite);
         list.defer_copy(to, from, len as usize);
     }
     #[cfg(not(windows))]
@@ -933,6 +936,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             crate::resource::host_resource(dst),
             crate::resource::host_resource(src),
         ) {
+            list.segments_close_reason(crate::segment_hazard::CloseReason::CopyOrWrite);
             // Host copies that leave out different numbers of levels differ
             // in shape: copied level by level below.
             let levelwise = crate::resource::dropped(dst) != crate::resource::dropped(src);
@@ -988,6 +992,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             crate::resource::buffer_bytes(dst),
             crate::resource::buffer_bytes(src),
         ) {
+            list.gather_close_reason(crate::segment_hazard::CloseReason::CopyOrWrite);
             list.defer_copy(to, from, a.min(b) as usize);
         }
     }
@@ -1071,6 +1076,7 @@ extern "system" fn copy_texture_region(
             return;
         };
         let Some(to) = crate::resource::host_resource(dst.resource) else {
+            list.gather_close_reason(crate::segment_hazard::CloseReason::CopyOrWrite);
             // Texture to buffer: a read back. The list copies the texels
             // into a host buffer of ours; once it has run they go to the
             // title's buffer (`HostList::defer_read_back`).
@@ -1109,6 +1115,7 @@ extern "system" fn copy_texture_region(
         if unlike(dst.resource, src.resource, true) {
             return;
         }
+        list.segments_close_reason(crate::segment_hazard::CloseReason::CopyOrWrite);
         // Into a host copy without its largest levels: the level it has,
         // or nothing (`crate::resource::drop_levels`).
         let mut dst = dst;
@@ -1338,6 +1345,7 @@ extern "system" fn resolve(
         if unlike(dst, src, false) {
             return;
         }
+        list.segments_close_reason(crate::segment_hazard::CloseReason::ClearOrResolve);
         // Depth textures shaders also write: what they wrote, first.
         list.twin_use(dst, false, true);
         list.twin_use(src, false, false);
@@ -1402,6 +1410,7 @@ extern "system" fn clear_rtv(
         else {
             return;
         };
+        list.segments_close_reason(crate::segment_hazard::CloseReason::ClearOrResolve);
         let (Some(texture), Some(host)) = (
             crate::resource::host_resource(record.resource),
             crate::host::host(),
@@ -1453,6 +1462,7 @@ extern "system" fn clear_dsv(
         else {
             return;
         };
+        list.segments_close_reason(crate::segment_hazard::CloseReason::ClearOrResolve);
         let (Some(texture), Some(host)) = (
             crate::resource::host_resource(record.resource),
             crate::host::host(),
@@ -1490,6 +1500,7 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
         && dst != 0
         && src != 0
     {
+        list.gather_close_reason(crate::segment_hazard::CloseReason::CopyOrWrite);
         let len = len as usize;
         list.defer(move || {
             if crate::texture::committed(src as *const u8, len)
@@ -1558,6 +1569,12 @@ extern "system" fn resolve_queries(
     if offset + u64::from(count) * bytes > size {
         return;
     }
+    #[cfg(windows)]
+    if count > 0
+        && let Some(list) = host_list(this)
+    {
+        list.gather_close_reason(crate::segment_hazard::CloseReason::CopyOrWrite);
+    }
     for i in 0..u64::from(count) {
         // Wider results are written as 8-byte pieces.
         for piece in 0..bytes / 8 {
@@ -1599,12 +1616,10 @@ fn sync_barrier_enabled_from(value: Option<&std::ffi::OsStr>) -> bool {
 /// do not race earlier compute writes (skinning, hair, cloth, culling).
 extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size: u64) {
     #[cfg(windows)]
-    if crate::indirect::segments_across()
-        && let Some(list) = host_list(this)
-    {
+    if let Some(list) = host_list(this) {
         // A console pipeline sync waits for earlier shader writes even if
-        // `VICTORY_SYNC_BARRIER=0`: end any segment that outlived dispatches.
-        list.segments_synced();
+        // `VICTORY_SYNC_BARRIER=0`: end open segment passes unconditionally.
+        list.segments_close_reason(crate::segment_hazard::CloseReason::TitleSync);
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| {
@@ -2148,6 +2163,10 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
         cut(this, wait);
         return;
     }
+    #[cfg(windows)]
+    if let Some(list) = host_list(this) {
+        list.gather_close_reason(crate::segment_hazard::CloseReason::TitleSync);
+    }
     VALUE_WAITS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -2166,6 +2185,15 @@ extern "system" fn wait_value64(this: This, address: u64, comparison: u32, refer
 /// first, so only their ordering matters: one barrier on every shader
 /// write (the title's buffer barriers order compute passes).
 extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
+    // Enhanced barrier groups order earlier compute buffer writes: close open
+    // segment passes unconditionally (even if `VICTORY_BARRIER_TEST` skips the
+    // host barrier below).
+    #[cfg(windows)]
+    if count > 0
+        && let Some(list) = host_list(this)
+    {
+        list.segments_close_reason(crate::segment_hazard::CloseReason::TitleSync);
+    }
     // Diagnostics: counted, and left out under `VICTORY_BARRIER_TEST=groups`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if count > 0 {
@@ -2178,11 +2206,6 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
     if count > 0
         && let Some(list) = host_list(this)
     {
-        // Enhanced barrier groups order earlier compute buffer writes: end any
-        // segment that outlived dispatches (`crate::indirect::segments_across`).
-        if crate::indirect::segments_across() {
-            list.segments_synced();
-        }
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
         // SAFETY: the same layout; no resource named.
         let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
@@ -2197,6 +2220,12 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
 /// 64 bits: done when the list has run, as the GPU would. Flag 1 writes the
 /// GPU timestamp instead (64-bit form), flag 2 the system timestamp.
 extern "system" fn write32(this: This, address: u64, value: u32, _flush: u32, _flags: u32) {
+    #[cfg(windows)]
+    if address != 0
+        && let Some(list) = host_list(this)
+    {
+        list.gather_close_reason(crate::segment_hazard::CloseReason::CopyOrWrite);
+    }
     defer_write(this, address, Written::Value(u64::from(value)), 4);
     value_written(this, address, u64::from(value));
 }
@@ -2208,6 +2237,23 @@ extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, fl
         SYSTEM_TIMESTAMP => Written::SystemTimestamp,
         _ => Written::Value(value),
     };
+    #[cfg(windows)]
+    if address != 0
+        && let Some(list) = host_list(this)
+    {
+        match what {
+            Written::Value(_) => {
+                list.gather_close_reason(crate::segment_hazard::CloseReason::CopyOrWrite);
+            }
+            Written::GpuTimestamp | Written::SystemTimestamp => {
+                list.segments_note_title_write(
+                    address,
+                    8,
+                    crate::segment_hazard::CloseReason::CopyOrWrite,
+                );
+            }
+        }
+    }
     defer_write(this, address, what, 8);
     if let Written::Value(value) = what {
         value_written(this, address, value);

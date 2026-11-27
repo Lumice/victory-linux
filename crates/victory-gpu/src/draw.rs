@@ -1373,6 +1373,16 @@ impl State {
     /// shortcut: a root view has no size: the view, the refresh and the
     /// copy back cover all that is left of the title's buffer
     /// (`VICTORY_ROOT_UAV_MB` sets a limit for all three).
+    fn root_uav_limit() -> u64 {
+        static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        *LIMIT.get_or_init(|| {
+            std::env::var("VICTORY_ROOT_UAV_MB")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .map_or(u64::MAX, |mb| mb << 20)
+        })
+    }
+
     fn root_uav(
         &mut self,
         list: &HostList,
@@ -1382,13 +1392,7 @@ impl State {
         writes: bool,
     ) -> bool {
         const UNORDERED: i32 = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
-        static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-        let limit = *LIMIT.get_or_init(|| {
-            std::env::var("VICTORY_ROOT_UAV_MB")
-                .ok()
-                .and_then(|v| v.parse::<u64>().ok())
-                .map_or(u64::MAX, |mb| mb << 20)
-        });
+        let limit = Self::root_uav_limit();
         let find = |a: u64| {
             let s = crate::shadow::find(a, 1)?;
             // SAFETY: a live buffer.
@@ -2499,25 +2503,158 @@ impl State {
         crate::pipeline::host_pipeline(self.pipeline as This).is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores))
     }
 
-    /// Ends indirect-argument gathering for a dispatch: by default closes both
-    /// prelude and segment gathering (`HostList::gather_close`). With
-    /// `crate::indirect::segments_across`, closes only prelude gathering and
-    /// marks any open segment so it stays open across back-to-back dispatches
-    /// until a title barrier, pipeline sync, or indirect draw.
-    fn dispatch_ends(&self, list: &HostList) {
+    /// Inspects the UAVs, root UAVs, and root-indexed views bound for compute
+    /// pipeline `p` to collect every buffer byte range it may write. Returns
+    /// `Err(())` when the dispatch can write an unknown or unbounded set of
+    /// buffers (bindless heap `SLOT_STRIDES`, raw memory `SLOT_MEMORY`, or an
+    /// unresolvable table UAV) so open segments close conservatively.
+    fn dispatch_uav_writes(
+        &self,
+        p: &HostPipeline,
+    ) -> Result<Vec<crate::segment_hazard::BufferWrite>, ()> {
+        use crate::segment_hazard::BufferWrite;
+        const UNORDERED: i32 = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
+        let limit = Self::root_uav_limit();
+        let mut writes = Vec::new();
+        for stage in &p.stages {
+            let t = stage.translated();
+            if !t.stores {
+                continue;
+            }
+            if t.host.root_srvs.contains(&victory_shader::emit::SLOT_STRIDES)
+                || t.host.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY)
+            {
+                return Err(());
+            }
+            for &(slot, _) in &stage.root_uavs {
+                if slot == victory_shader::emit::SLOT_FAULTS {
+                    continue;
+                }
+                let Some(&Root::View(address)) = self.roots_ref(true).get(usize::from(slot)) else {
+                    continue;
+                };
+                let Some(shadow) = crate::shadow::find(address, 1) else {
+                    continue;
+                };
+                // SAFETY: a live buffer.
+                let flags = unsafe { shadow.buffer.GetDesc() }.Flags;
+                if flags.0 & UNORDERED == 0 {
+                    continue;
+                }
+                let off = shadow.offset(address);
+                let bias = off & 15;
+                let len = shadow.left(address).min(limit);
+                let off_start = off - bias;
+                let off_end = off.saturating_add(len);
+                writes.push(BufferWrite {
+                    src_id: shadow.id(),
+                    src_raw: shadow.buffer.as_raw() as usize,
+                    title_start: address.saturating_sub(bias),
+                    title_end: address.saturating_add(len),
+                    off_start,
+                    off_end,
+                });
+            }
+            for u in t
+                .used
+                .iter()
+                .filter(|u| u.root == RootType::Table && u.kind == ResourceType::Uav)
+            {
+                let Some(&Root::Table(table)) = self.roots_ref(true).get(usize::from(u.slot)) else {
+                    return Err(());
+                };
+                let handle = table + u64::from(u.table_offset_dwords) * 4;
+                let Some(view) = crate::descriptor::view(handle) else {
+                    return Err(());
+                };
+                if let Some(write) = Self::view_buffer_write(&view)? {
+                    writes.push(write);
+                }
+            }
+            for index in &t.host.root_indexed_views {
+                let Some(&Root::Table(table)) =
+                    self.roots_ref(true).get(usize::from(index.table_slot))
+                else {
+                    return Err(());
+                };
+                let constant = self.user_value(
+                    true,
+                    index.constant_slot,
+                    RootType::Constants,
+                    index.constant_dword,
+                );
+                let slot_idx = index.byte_offset.wrapping_add(constant << index.shift) / 32;
+                let handle = table + u64::from(slot_idx) * 32;
+                let Some(view) = crate::descriptor::view(handle) else {
+                    return Err(());
+                };
+                if let Some(write) = Self::view_buffer_write(&view)? {
+                    writes.push(write);
+                }
+            }
+        }
+        Ok(writes)
+    }
+
+    /// Resolves a table descriptor view into a writable buffer range, `Ok(None)`
+    /// for texture/read-only/empty views, or `Err(())` for an unresolvable
+    /// buffer UAV.
+    fn view_buffer_write(
+        view: &View,
+    ) -> Result<Option<crate::segment_hazard::BufferWrite>, ()> {
+        use crate::segment_hazard::BufferWrite;
+        let is_buffer_uav = match view {
+            View::Unordered(r, _, _) => crate::resource::buffer_bytes(*r as This).is_some(),
+            View::Placed(true, resource, _) => resource[0] == 1,
+            _ => false,
+        };
+        if !is_buffer_uav {
+            return Ok(None);
+        }
+        if let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(view) {
+            let off = shadow.offset(address);
+            return Ok(Some(BufferWrite {
+                src_id: shadow.id(),
+                src_raw: shadow.buffer.as_raw() as usize,
+                title_start: address,
+                title_end: address.saturating_add(len),
+                off_start: off,
+                off_end: off.saturating_add(len),
+            }));
+        }
+        if matches!(crate::descriptor::host::buffer_range(view), Some((_, 0))) {
+            return Ok(None);
+        }
+        Err(())
+    }
+
+    /// Ends or hazard-checks indirect-argument gathering for a compute
+    /// dispatch `p`: by default closes both prelude and segment gathering
+    /// (`CloseReason::DispatchPlain`). With `crate::indirect::segments_across`,
+    /// closes prelude gathering and checks every open segment pass against the
+    /// dispatch's bound UAVs / root UAVs / bindless / raw-memory writes.
+    fn dispatch_ends(&self, list: &HostList, p: &HostPipeline) {
         if !crate::indirect::segments_across() {
-            list.gather_close();
+            list.gather_close_reason(crate::segment_hazard::CloseReason::DispatchPlain);
             return;
         }
-        list.gather_close_prelude();
-        list.segments_dispatched();
+        if !list.segments_has_open() {
+            list.gather_close_prelude();
+            return;
+        }
+        match self.dispatch_uav_writes(p) {
+            Ok(writes) => list.segments_dispatch_writes(&writes, false),
+            Err(()) => list.segments_dispatch_writes(&[], true),
+        }
     }
 
     /// Runs a dispatch on the host.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32) {
         // It may write the arguments a window holds clamped.
         self.window = None;
-        self.dispatch_ends(list);
+        if !crate::indirect::segments_across() {
+            list.gather_close_reason(crate::segment_hazard::CloseReason::DispatchPlain);
+        }
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -2573,6 +2710,9 @@ impl State {
                 crate::pipeline::builder_off("one of its dispatches could not be bound");
             }
             return;
+        }
+        if crate::indirect::segments_across() {
+            self.dispatch_ends(list, p);
         }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));
@@ -2922,7 +3062,7 @@ impl State {
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
         self.draw_ends_window();
         if self.may_store() {
-            list.gather_close();
+            list.gather_close_reason(crate::segment_hazard::CloseReason::StoreDraw);
         }
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
@@ -3333,7 +3473,7 @@ impl State {
     ) {
         self.draw_ends_window();
         if self.may_store() {
-            list.gather_close();
+            list.gather_close_reason(crate::segment_hazard::CloseReason::StoreDraw);
         }
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
@@ -3440,7 +3580,7 @@ impl State {
     ) {
         self.draw_ends_window();
         if self.may_store() {
-            list.gather_close();
+            list.gather_close_reason(crate::segment_hazard::CloseReason::StoreDraw);
         }
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
@@ -3598,11 +3738,12 @@ impl State {
         // or may write the arguments.
         const WINDOW_USE: usize = usize::MAX - 0x77;
         let offset = args.offset(arguments);
+        let p_stores = p.stages.iter().any(|stage| stage.translated().stores);
         let windowed = windows()
             && kind != DISPATCH
             && max == 1
             && count.is_none()
-            && !p.stages.iter().any(|stage| stage.translated().stores);
+            && !p_stores;
         // Another host list (a new one after a cut, or this one after its
         // reset) has another scratch buffer, or this one's with old bytes.
         let first_on_list = list.first_use(WINDOW_USE);
@@ -3611,7 +3752,7 @@ impl State {
         }
         // An indirect dispatch's own record may take a gathered slot as a
         // draw's does (`crate::indirect::gather_dispatches`); the dispatch
-        // ends or marks gathering right after that, below.
+        // ends or hazard-checks gathering right after that, below.
         let joins = kind == DISPATCH
             && max == 1
             && count.is_none()
@@ -3622,9 +3763,14 @@ impl State {
             // A dispatch, or shaders that store to buffers: arguments may
             // be written from here on.
             if kind == DISPATCH {
-                self.dispatch_ends(list);
+                self.dispatch_ends(list, p);
+            } else if p_stores {
+                list.gather_close_reason(crate::segment_hazard::CloseReason::StoreDraw);
             } else {
-                list.gather_close();
+                list.gather_close_prelude();
+                list.segments_close_dispatched(
+                    crate::segment_hazard::CloseReason::DrawAfterDispatch,
+                );
             }
         }
         // Diagnostics: why this command gets a pass of ours, if it does.
@@ -3659,7 +3805,19 @@ impl State {
         // A record that misses its window: a slot the list's prelude fills,
         // or a mid-list segment pass (`crate::indirect::gather_segments`).
         let gathered = if hit.is_none() && (windowed || joins) && gathers() {
-            let slot = crate::indirect::gather(list, (&args.buffer, args.id()), offset, (kind, stride));
+            let (title_start, title_len) = args.span();
+            let src_span = (
+                title_start,
+                title_start.saturating_add(title_len),
+                args.offset(title_start),
+            );
+            let slot = crate::indirect::gather(
+                list,
+                (&args.buffer, args.id()),
+                src_span,
+                offset,
+                (kind, stride),
+            );
             #[cfg(feature = "diagnostics")]
             WINDOW_WHY[if slot.is_some() { 12 } else { 13 }].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             slot
@@ -3669,19 +3827,21 @@ impl State {
         if joins {
             // The dispatch's record is taken (or clamped alone below): what
             // the dispatch writes, from here on.
-            self.dispatch_ends(list);
+            self.dispatch_ends(list, p);
         }
         let (bounded, at) = match (hit, gathered) {
             (Some((scratch, at, step)), _) => {
                 // Diagnostics of windows: the record clamped again and
                 // compared (`crate::indirect::window_check`).
-                if crate::indirect::window_check()
+                if crate::indirect::window_check_sample()
                     && crate::indirect::check_hit(
                         list,
                         (&args.buffer, offset),
                         (kind, step),
                         &scratch,
                         at,
+                        true,
+                        crate::indirect::CheckSource::Window,
                     )
                 {
                     self.host_pipeline = 0;
@@ -3697,19 +3857,35 @@ impl State {
                 }
                 (scratch, at)
             }
-            (None, Some((scratch, at, recorded))) => {
+            (None, Some((scratch, at, source))) => {
                 // A segment's pass recorded here bound our pipeline
                 // (`crate::indirect::gather_segments`).
-                if recorded {
+                if matches!(source, crate::indirect::GatherSource::Segment { recorded: true }) {
                     self.host_pipeline = 0;
                     self.host_roots[1] = 0;
                 }
                 // The record's bytes are up to date when the list is
                 // submitted, as for a record clamped in the list.
                 args.refresh(list, arguments, len);
-                // Diagnostics of windows, for gathered records too: the
-                // record clamped again here and compared.
-                if crate::indirect::window_check() && crate::indirect::check_hit(list, (&args.buffer, offset), (kind, stride), &scratch, at) {
+                // Diagnostics: compare the prelude/segment clamp against a
+                // fresh inline clamp here (`VICTORY_INDIRECT_WINDOW_CHECK`).
+                let check_source = match source {
+                    crate::indirect::GatherSource::Prelude => crate::indirect::CheckSource::Prelude,
+                    crate::indirect::GatherSource::Segment { .. } => {
+                        crate::indirect::CheckSource::Segment
+                    }
+                };
+                if crate::indirect::window_check_sample()
+                    && crate::indirect::check_hit(
+                        list,
+                        (&args.buffer, offset),
+                        (kind, stride),
+                        &scratch,
+                        at,
+                        false,
+                        check_source,
+                    )
+                {
                     self.host_pipeline = 0;
                     self.host_roots[1] = 0;
                 }
