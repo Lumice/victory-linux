@@ -95,6 +95,7 @@ const RECORD_SIZE: u64 = 0x54;
 const RECORD_FLAGS: usize = 0x14;
 const FLAG_WAVE32: u32 = 1 << 5;
 const RECORD_REGS: usize = 0x50;
+const RECORD_FLOAT_MODE: usize = 0x44;
 const RECORD_LAYOUT: usize = 0x28;
 const RECORD_USED: usize = 0x30;
 const RECORD_COUNTS: usize = 0x38;
@@ -407,6 +408,41 @@ pub struct UsedResource {
     pub dwords: u8,
     pub user_data: u8,
     pub slot: u8,
+}
+
+/// The initial `FLOAT_MODE` / `MODE` word stored at `+0x44` in `stage`'s FSSM
+/// record (bits [3:0] round mode, [7:4] denorm mode, bit 8 DX10_CLAMP, bit 9
+/// IEEE). Returns `None` for containers without a native FSSM record for `stage`.
+pub fn float_mode_of(part: &[u8], stage: HwStage) -> Option<u32> {
+    if part.get(XDAT_OFFSET..XDAT_OFFSET + 4) != Some(b"XDAT") {
+        return None;
+    }
+    let count = u32_at(part, XDAT_OFFSET + 4).ok()? as usize;
+    if count > MAX_XDAT_ENTRIES {
+        return None;
+    }
+    let slot = SLOTS.iter().find(|(s, _)| *s == stage)?.1;
+    for i in 0..count {
+        let at = XDAT_OFFSET + 12 + 12 * i;
+        if u32_at(part, at).ok()? != KIND_NATIVE {
+            continue;
+        }
+        let offset = u32_at(part, at + 4).ok()?.into();
+        let size = u32_at(part, at + 8).ok()?.into();
+        let blob = bytes(part, offset, size)?;
+        let fssm = unpack(blob).ok()?;
+        if fssm.get(0..4) != Some(b"FSSM") || u32_at(&fssm, 4).ok()? != FSSM_VERSION {
+            continue;
+        }
+        let payload = &fssm[FSSM_HEADER.min(fssm.len())..];
+        let start = u64_at(payload, slot).ok()?;
+        if start == ABSENT {
+            continue;
+        }
+        let record = bytes(payload, start, RECORD_SIZE)?;
+        return u32_at(record, RECORD_FLOAT_MODE).ok();
+    }
+    None
 }
 
 /// The native programs in a `DXIL` part's data; empty for the PC layout.

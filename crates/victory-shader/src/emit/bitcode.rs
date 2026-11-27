@@ -328,6 +328,139 @@ impl Module {
         }
     }
 
+    /// Constant-evaluates a tiny integer bit expression (`Const::Int`, `And`, `LShr`)
+    /// as emitted by `half_src` for inline/literal f16 constants.
+    fn const_u32_expr(&self, v: V, depth: u8) -> Option<u32> {
+        if let Some(x) = self.int_value(v) {
+            return Some(x as u32);
+        }
+        if depth == 0 {
+            return None;
+        }
+        let V::Inst(i) = v else { return None };
+        match self.insts[i as usize].op {
+            Op::Bin(Bin::And, a, b) => {
+                Some(self.const_u32_expr(a, depth - 1)? & self.const_u32_expr(b, depth - 1)?)
+            }
+            Op::Bin(Bin::LShr, a, b) => {
+                let sh = self.const_u32_expr(b, depth - 1)?;
+                (sh < 32).then(|| self.const_u32_expr(a, depth - 1).map(|x| x >> sh))?
+            }
+            _ => None,
+        }
+    }
+
+    /// IEEE-754 binary16 bits to binary32 bits (exact for all finite/inf/NaN).
+    fn f16_to_f32_bits(h: u16) -> u32 {
+        let sign = u32::from(h & 0x8000) << 16;
+        let exp = u32::from((h >> 10) & 0x1F);
+        let frac = u32::from(h & 0x03FF);
+        match exp {
+            0 if frac == 0 => sign,
+            0 => {
+                // Subnormal f16 -> normal f32.
+                let mut m = frac;
+                let mut e = 127 - 14;
+                while (m & 0x0400) == 0 {
+                    m <<= 1;
+                    e -= 1;
+                }
+                sign | (e << 23) | ((m & 0x03FF) << 13)
+            }
+            31 if frac == 0 => sign | 0x7F80_0000,
+            31 => sign | 0x7FC0_0000 | (frac << 13),
+            _ => sign | ((exp + (127 - 15)) << 23) | (frac << 13),
+        }
+    }
+
+    /// The raw bits of an f32 constant, looking through lowering-time bitcasts,
+    /// `legacyF16ToF32` of constant halves, and `abs`/`neg` modifiers.
+    pub fn float_value(&self, v: V) -> Option<u32> {
+        self.float_value_depth(v, 4)
+    }
+
+    fn float_value_depth(&self, v: V, depth: u8) -> Option<u32> {
+        match v {
+            V::Const(i) => match self.consts[i as usize] {
+                (ty, Const::Float(bits)) if self.types[ty.0 as usize] == TypeDef::Float => {
+                    Some(bits)
+                }
+                _ => None,
+            },
+            V::Inst(i) if depth > 0 => {
+                let inst = &self.insts[i as usize];
+                if self.types[inst.ty.0 as usize] != TypeDef::Float {
+                    return None;
+                }
+                match &inst.op {
+                    Op::Cast(Cast::Bitcast, inner) => self.int_value(*inner).map(|x| x as u32),
+                    Op::Bin(Bin::Sub, z, inner)
+                        if self.float_value_depth(*z, depth - 1) == Some(0x8000_0000) =>
+                    {
+                        self.float_value_depth(*inner, depth - 1)
+                            .map(|b| b ^ 0x8000_0000)
+                    }
+                    Op::Call(f, args)
+                        if self.funcs[*f as usize].name == "dx.op.unary.f32"
+                            && args.len() == 2
+                            && self.int_value(args[0]) == Some(6) =>
+                    {
+                        self.float_value_depth(args[1], depth - 1)
+                            .map(|b| b & 0x7FFF_FFFF)
+                    }
+                    Op::Call(f, args)
+                        if self.funcs[*f as usize].name == "dx.op.legacyF16ToF32"
+                            && args.len() == 2 =>
+                    {
+                        self.const_u32_expr(args[1], 3)
+                            .map(|h| Self::f16_to_f32_bits(h as u16))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// If `v` is `f32` multiplication of some value `x` by constant `bits`,
+    /// returns `Some(x)`.
+    pub fn mul_by_const_f32(&self, v: V, bits: u32) -> Option<V> {
+        let V::Inst(i) = v else { return None };
+        if self.types[self.insts[i as usize].ty.0 as usize] != TypeDef::Float {
+            return None;
+        }
+        match self.insts[i as usize].op {
+            Op::Bin(Bin::Mul, a, b) if self.float_value(b) == Some(bits) => Some(a),
+            Op::Bin(Bin::Mul, a, b) if self.float_value(a) == Some(bits) => Some(b),
+            _ => None,
+        }
+    }
+
+    /// If `v` is float negation `fsub -0.0, x`, returns `Some(x)`.
+    pub fn fneg_of(&self, v: V) -> Option<V> {
+        let V::Inst(i) = v else { return None };
+        match self.insts[i as usize].op {
+            Op::Bin(Bin::Sub, z, x) if self.float_value(z) == Some(0x8000_0000) => Some(x),
+            _ => None,
+        }
+    }
+
+    /// If `v` is `dx.op.unary.f32(6 /* FAbs */, x)`, returns `Some(x)`.
+    pub fn fabs_of(&self, v: V) -> Option<V> {
+        let V::Inst(i) = v else { return None };
+        let Op::Call(f, ref args) = self.insts[i as usize].op else {
+            return None;
+        };
+        if self.funcs[f as usize].name == "dx.op.unary.f32"
+            && args.len() == 2
+            && self.int_value(args[0]) == Some(6)
+        {
+            Some(args[1])
+        } else {
+            None
+        }
+    }
+
     /// `x` where `v` is the integer negation `0 - x` of a value `x` that is no constant.
     pub fn negation_of(&self, v: V) -> Option<V> {
         let V::Inst(i) = v else { return None };

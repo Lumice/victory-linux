@@ -88,6 +88,8 @@ pub(crate) struct Parts<'a> {
     pub prims: Vec<SigElement>,
     /// Mesh: what the group id arrives multiplied by.
     pub mesh_stride: u32,
+    /// Initial RDNA2 `MODE.IEEE` bit (bit 9) from the FSSM record.
+    pub ieee_mode: bool,
 }
 
 enum Stop {
@@ -326,6 +328,13 @@ struct Lower<'a> {
     /// is left out (empty when not linking).
     drop_in: Vec<bool>,
     drop_out: Vec<bool>,
+    /// Whether `VICTORY_SHADER_IDIOM=1` idiom recovery is enabled.
+    idiom: bool,
+    /// Effective RDNA2 `MODE.IEEE` (bit 9): true if set in FSSM or written via `s_setreg*`.
+    ieee_mode: bool,
+    /// Byte offsets (`inst.machine.offset`) of `v_div_fixup_f32` proven to close
+    /// a full RDNA2 IEEE f32 division sequence (`v_div_scale`..`v_div_fmas`..`v_div_fixup`).
+    div_idioms: HashSet<usize>,
 }
 
 /// What the lowering keeps per console lane, for the paired form ([`with_paired_lanes`]): each
@@ -1071,6 +1080,224 @@ fn sets_pops_packer(i: &Inst) -> bool {
         && matches!(i.fields, Fields::Sop { imm: Some(imm), .. } if imm & 0x3F == 25)
 }
 
+/// `s_setreg*` touching `HW_REG_MODE` (hardware register 1) bit 9 (`MODE.IEEE`).
+/// RDNA2 ISA §3.5 Table 4, §12.2 `S_SETREG_B32` / `S_SETREG_IMM32_B32`:
+/// `hwreg = imm[5:0]`, `offset = imm[10:6]`, `size = imm[15:11] + 1`.
+fn sets_mode_ieee(i: &Inst) -> bool {
+    matches!(i.name(), "s_setreg_b32" | "s_setreg_imm32_b32")
+        && matches!(i.fields, Fields::Sop { imm: Some(imm), .. } if {
+            let hwreg = imm & 0x3F;
+            let off = (imm >> 6) & 0x1F;
+            let width = ((imm >> 11) & 0x1F) + 1;
+            hwreg == 1 && off <= 9 && off + width > 9
+        })
+}
+
+/// Finds `v_div_fixup_f32` instruction byte offsets that complete the standard
+/// RDNA2 IEEE-754 single-precision division sequence (`v_div_scale_f32` ->
+/// `v_rcp_f32` -> Newton-Raphson `v_fma_f32` -> `v_mul_f32` -> `v_fma_f32` ->
+/// `v_div_fmas_f32` -> `v_div_fixup_f32`; RDNA2 ISA §12.12 pp. 171, 175–176).
+fn find_div_idioms(p: &Program) -> HashSet<usize> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Key {
+        Val(Value),
+        Const(u32),
+    }
+
+    let has_fixup = p
+        .blocks
+        .iter()
+        .any(|b| b.insts.iter().any(|i| i.name() == "v_div_fixup_f32"));
+    if !has_fixup {
+        return HashSet::new();
+    }
+
+    let mut def_of: HashMap<Value, (usize, usize)> = HashMap::new();
+    for (b, blk) in p.blocks.iter().enumerate() {
+        for (i, inst) in blk.insts.iter().enumerate() {
+            for &(_, w) in &inst.writes {
+                def_of.insert(w, (b, i));
+            }
+        }
+    }
+
+    let inst_of = |v: Value| -> Option<&Inst> {
+        let &(b, i) = def_of.get(&v)?;
+        Some(&p.blocks[b].insts[i])
+    };
+    let op_key = |inst: &Inst, k: usize| -> Option<Key> {
+        let Fields::Valu(v) = &inst.fields else {
+            return None;
+        };
+        match *v.src.get(k)? {
+            Operand::Vector { reg, .. } => inst.read(Reg::V(reg)).map(Key::Val),
+            Operand::Scalar { code, .. } if code != NULL => inst.read(Reg::S(code)).map(Key::Val),
+            Operand::Scalar { .. } => Some(Key::Const(0)),
+            Operand::Const(c) => crate::resource::inline(c).map(Key::Const),
+            Operand::Literal(x) => Some(Key::Const(x)),
+            Operand::Attr { .. } => None,
+        }
+    };
+    let clean = |inst: &Inst| -> bool {
+        matches!(
+            &inst.fields,
+            Fields::Valu(v)
+                if v.abs == 0 && v.neg == 0 && v.omod == 0 && !v.clamp && v.dpp.is_none() && v.sdwa.is_none()
+        )
+    };
+    let is_div_scale = |v: Value, target: Key, den: Key, num: Key| -> bool {
+        let Some(inst) = inst_of(v) else { return false };
+        inst.name() == "v_div_scale_f32"
+            && clean(inst)
+            && op_key(inst, 0) == Some(target)
+            && op_key(inst, 1) == Some(den)
+            && op_key(inst, 2) == Some(num)
+    };
+    let is_neg_d_fma = |inst: &Inst, d_s: Key, other: Key, addend: Key| -> bool {
+        if inst.name() != "v_fma_f32" {
+            return false;
+        }
+        let Fields::Valu(v) = &inst.fields else {
+            return false;
+        };
+        if v.abs != 0 || v.omod != 0 || v.clamp || v.dpp.is_some() || v.sdwa.is_some() {
+            return false;
+        }
+        if op_key(inst, 2) != Some(addend) || (v.neg & 4) != 0 {
+            return false;
+        }
+        let (k0, k1) = (op_key(inst, 0), op_key(inst, 1));
+        (k0 == Some(d_s) && k1 == Some(other) && v.neg == 1)
+            || (k1 == Some(d_s) && k0 == Some(other) && v.neg == 2)
+    };
+    let is_rcp_chain = |mut r: Value, d_s: Key| -> bool {
+        for _ in 0..4 {
+            let Some(inst) = inst_of(r) else { return false };
+            if matches!(inst.name(), "v_rcp_f32" | "v_rcp_iflag_f32")
+                && clean(inst)
+                && op_key(inst, 0) == Some(d_s)
+            {
+                return true;
+            }
+            if inst.name() == "v_fma_f32" && clean(inst) {
+                let (Some(k0), Some(k1), Some(Key::Val(prev))) =
+                    (op_key(inst, 0), op_key(inst, 1), op_key(inst, 2))
+                else {
+                    return false;
+                };
+                let err_val = if k0 == Key::Val(prev) {
+                    match k1 {
+                        Key::Val(e) => e,
+                        _ => return false,
+                    }
+                } else if k1 == Key::Val(prev) {
+                    match k0 {
+                        Key::Val(e) => e,
+                        _ => return false,
+                    }
+                } else {
+                    return false;
+                };
+                let Some(err_inst) = inst_of(err_val) else {
+                    return false;
+                };
+                if !is_neg_d_fma(err_inst, d_s, Key::Val(prev), Key::Const(1.0f32.to_bits())) {
+                    return false;
+                }
+                r = prev;
+                continue;
+            }
+            return false;
+        }
+        false
+    };
+
+    let mut out = HashSet::new();
+    for blk in &p.blocks {
+        for inst in &blk.insts {
+            if inst.name() != "v_div_fixup_f32" {
+                continue;
+            }
+            let Fields::Valu(v) = &inst.fields else {
+                continue;
+            };
+            if v.abs != 0 || v.neg != 0 || v.dpp.is_some() || v.sdwa.is_some() {
+                continue;
+            }
+            let (Some(Key::Val(q1)), Some(den), Some(num)) =
+                (op_key(inst, 0), op_key(inst, 1), op_key(inst, 2))
+            else {
+                continue;
+            };
+            let Some(fmas) = inst_of(q1) else { continue };
+            if fmas.name() != "v_div_fmas_f32" || !clean(fmas) {
+                continue;
+            }
+            // VCC must come from a matching `v_div_scale_f32(_, den, num)`.
+            let Some(vcc_val) = fmas.read(Reg::S(crate::ir::VCC)) else {
+                continue;
+            };
+            let Some(vcc_def) = inst_of(vcc_val) else {
+                continue;
+            };
+            if vcc_def.name() != "v_div_scale_f32"
+                || !clean(vcc_def)
+                || op_key(vcc_def, 1) != Some(den)
+                || op_key(vcc_def, 2) != Some(num)
+            {
+                continue;
+            }
+            // q0 = n_s * r
+            let Some(Key::Val(q0_val)) = op_key(fmas, 2) else {
+                continue;
+            };
+            let Some(q0_inst) = inst_of(q0_val) else {
+                continue;
+            };
+            if q0_inst.name() != "v_mul_f32" || !clean(q0_inst) {
+                continue;
+            }
+            let (Some(Key::Val(m0)), Some(Key::Val(m1))) = (op_key(q0_inst, 0), op_key(q0_inst, 1))
+            else {
+                continue;
+            };
+            let (n_s, r) = if is_div_scale(m0, num, den, num) {
+                (m0, m1)
+            } else if is_div_scale(m1, num, den, num) {
+                (m1, m0)
+            } else {
+                continue;
+            };
+            // fmas(r, rem, q0) or fmas(rem, r, q0)
+            let rem_val = match (op_key(fmas, 0), op_key(fmas, 1)) {
+                (Some(Key::Val(a)), Some(Key::Val(c))) if a == r => c,
+                (Some(Key::Val(a)), Some(Key::Val(c))) if c == r => a,
+                _ => continue,
+            };
+            let Some(rem_inst) = inst_of(rem_val) else {
+                continue;
+            };
+            // rem = fma(-d_s, q0, n_s)
+            let d_s = match (op_key(rem_inst, 0), op_key(rem_inst, 1)) {
+                (Some(Key::Val(d)), Some(Key::Val(q))) if q == q0_val => d,
+                (Some(Key::Val(q)), Some(Key::Val(d))) if q == q0_val => d,
+                _ => continue,
+            };
+            if !is_div_scale(d_s, den, den, num) {
+                continue;
+            }
+            if !is_neg_d_fma(rem_inst, Key::Val(d_s), Key::Val(q0_val), Key::Val(n_s)) {
+                continue;
+            }
+            if !is_rcp_chain(r, Key::Val(d_s)) {
+                continue;
+            }
+            out.insert(inst.machine.offset);
+        }
+    }
+    out
+}
+
 fn unsupported(offset: usize, what: Why) -> Stop {
     Stop::Fail(ShaderError::Unsupported { offset, what })
 }
@@ -1334,6 +1561,13 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+        let idiom = super::shader_idiom();
+        let ieee_mode = x.ieee_mode || insts().any(sets_mode_ieee);
+        let div_idioms = if idiom {
+            find_div_idioms(p)
+        } else {
+            HashSet::new()
+        };
         Lower {
             s,
             x,
@@ -1449,6 +1683,9 @@ impl<'a> Lower<'a> {
             lane_scalars: if paired { lane_scalars(p, x.res) } else { HashSet::new() },
             drop_in,
             drop_out,
+            idiom,
+            ieee_mode,
+            div_idioms,
         }
     }
 
@@ -3445,11 +3682,16 @@ impl<'a> Lower<'a> {
     }
 
     /// The hardware's maximum (`max`) or minimum of two floats: as DXIL's
-    /// FMax/FMin, but -0 orders below +0 (RDNA2 ISA, `v_max_f32`), where
-    /// the compare and select DXIL specifies gives either zero.
+    /// FMax/FMin, but -0 orders below +0 (RDNA2 ISA §12.7 `V_MAX_F32`/`V_MIN_F32`),
+    /// where the compare and select DXIL specifies gives either zero.
+    /// Under `VICTORY_SHADER_IDIOM=1` with `MODE.IEEE == 0`, DXIL `FMax`/`FMin`
+    /// already match RDNA2's non-NaN preference; only signed-zero tie-breaking differs.
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
-        let c = self.cur;
         let r = self.binary(if max { 35 } else { 36 }, a, b);
+        if self.idiom && !self.ieee_mode {
+            return r;
+        }
+        let c = self.cur;
         let (ia, ib) = (self.as_int(a), self.as_int(b));
         let either = self.s.m.bin(c, Bin::Or, ia, ib);
         let magnitude = self.s.m.i32(0x7FFF_FFFF);
@@ -3579,10 +3821,63 @@ impl<'a> Lower<'a> {
     }
 
     /// The median of three. With a NaN among them the hardware gives the
-    /// minimum of the three instead (the host's minimum skips NaNs, so that
-    /// is the smallest number among them).
+    /// minimum of the three instead (RDNA2 ISA §12.12 `V_MED3_F32`/`V_MED3_F16`;
+    /// the host's minimum skips NaNs, so that is the smallest number among them).
     fn med3(&mut self, a: V, b: V, third: V) -> V {
         let c = self.cur;
+        if self.idiom && !self.ieee_mode {
+            let vals = [a, b, third];
+            let kbits = vals.map(|v| {
+                self.s
+                    .m
+                    .float_value(v)
+                    .filter(|&bits| !f32::from_bits(bits).is_nan())
+            });
+            let const_idx: Vec<usize> = (0..3).filter(|&k| kbits[k].is_some()).collect();
+            if const_idx.len() >= 2 {
+                // Clamp of `x` to non-NaN constant bounds [lo, hi]:
+                // RDNA2 returns `min3(NaN, lo, hi) = lo` when `x` is NaN;
+                // `FMin(FMax(x, lo), hi)` returns `FMin(lo, hi) = lo` as well (exact
+                // including NaN), and `Saturate(x)` returns `+0.0` on NaN (exact for [0, 1]).
+                let (i0, i1) = (const_idx[0], const_idx[1]);
+                let x = vals[3 - i0 - i1];
+                let (b0, b1) = (kbits[i0].unwrap(), kbits[i1].unwrap());
+                let (f0, f1) = (f32::from_bits(b0), f32::from_bits(b1));
+                let swap = f0 > f1 || (f0 == 0.0 && f1 == 0.0 && b0 == 0 && b1 == 0x8000_0000);
+                let (lo_v, lo_b, hi_v, hi_b) = if swap {
+                    (vals[i1], b1, vals[i0], b0)
+                } else {
+                    (vals[i0], b0, vals[i1], b1)
+                };
+                if lo_b == 0x0000_0000 && hi_b == 0x3F80_0000 {
+                    return self.unary(7, x);
+                }
+                let t = self.binary(35, x, lo_v);
+                return self.binary(36, t, hi_v);
+            }
+            // Fewer than two non-NaN constants: keep exact RDNA2 NaN->min3
+            // semantics, skipping `is_nan_f32` on any known non-NaN constant.
+            let lo = self.binary(36, a, b);
+            let hi = self.binary(35, a, b);
+            let t = self.binary(36, hi, third);
+            let median = self.binary(35, lo, t);
+            let least = self.binary(36, lo, third);
+            let mut nan: Option<V> = None;
+            for (k, &v) in vals.iter().enumerate() {
+                if kbits[k].is_some() {
+                    continue;
+                }
+                let n = self.is_nan_f32(v);
+                nan = Some(match nan {
+                    None => n,
+                    Some(prev) => self.s.m.bin(c, Bin::Or, prev, n),
+                });
+            }
+            return match nan {
+                None => median,
+                Some(nan) => self.s.m.select(c, nan, least, median),
+            };
+        }
         let lo = self.binary(36, a, b);
         let hi = self.binary(35, a, b);
         let t = self.binary(36, hi, third);
@@ -3621,7 +3916,56 @@ impl<'a> Lower<'a> {
     /// shortcut: below 2^-12 turns the hardware scales by a slightly
     /// different constant than 2π (a last-place difference).
     fn trig_turns(&mut self, x: V, cosine: bool) -> V {
+        const INV_2PI_BITS: u32 = 0x3E22_F983;
+        const NEG_INV_2PI_BITS: u32 = 0xBE22_F983;
         let c = self.cur;
+        if self.idiom {
+            // Cancel the console compiler's `rad * (1 / 2pi)` pre-scale
+            // (RDNA2 ISA §12.8 `V_SIN_F32`/`V_COS_F32`: `sin/cos(S0 * 2pi)`).
+            let op = if cosine { 12 } else { 13 };
+            if let Some(theta) = self.s.m.mul_by_const_f32(x, INV_2PI_BITS) {
+                return self.unary(op, theta);
+            }
+            if let Some(theta) = self.s.m.mul_by_const_f32(x, NEG_INV_2PI_BITS) {
+                let arg = if cosine {
+                    theta
+                } else {
+                    let z = self.s.m.f32(0x8000_0000);
+                    self.s.m.bin(c, Bin::Sub, z, theta)
+                };
+                return self.unary(op, arg);
+            }
+            if let Some(inner) = self.s.m.fneg_of(x)
+                && let Some(theta) = self.s.m.mul_by_const_f32(inner, INV_2PI_BITS)
+            {
+                let arg = if cosine {
+                    theta
+                } else {
+                    let z = self.s.m.f32(0x8000_0000);
+                    self.s.m.bin(c, Bin::Sub, z, theta)
+                };
+                return self.unary(op, arg);
+            }
+            if let Some(inner) = self.s.m.fabs_of(x)
+                && let Some(theta) = self
+                    .s
+                    .m
+                    .mul_by_const_f32(inner, INV_2PI_BITS)
+                    .or_else(|| self.s.m.mul_by_const_f32(inner, NEG_INV_2PI_BITS))
+            {
+                let arg = if cosine { theta } else { self.unary(6, theta) };
+                return self.unary(op, arg);
+            }
+            // Genuine turns input: keep range reduction (`x - round_ne(x)`)
+            // so large turn counts retain precision; drop the `is_zero` and
+            // half/quarter-turn exact-zero fixup selects (1e-7 difference,
+            // within DX12's 0.0008 trig tolerance).
+            let whole = self.unary(26, x);
+            let part = self.s.m.bin(c, Bin::Sub, x, whole);
+            let k = self.s.m.f32(TWO_PI.to_bits());
+            let angle = self.s.m.bin(c, Bin::Mul, part, k);
+            return self.unary(op, angle);
+        }
         let zero = self.s.m.f32(0);
         let whole = self.unary(26, x);
         let part = self.s.m.bin(c, Bin::Sub, x, whole);
@@ -7144,6 +7488,11 @@ impl<'a> Lower<'a> {
                 float(self, r)
             }
             "v_div_fixup_f32" => {
+                if self.idiom && self.div_idioms.contains(&inst.machine.offset) {
+                    let (den, num) = (f(self, 1)?, f(self, 2)?);
+                    let r = self.s.m.bin(c, Bin::SDiv, num, den);
+                    return float(self, r);
+                }
                 let (q, den, num) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
                 let (qi, di, ni) = (self.as_int(q), self.as_int(den), self.as_int(num));
                 let (ksign, kabs, kinf) = (
@@ -11316,6 +11665,7 @@ mod tests {
             outputs: vec![],
             prims: vec![],
             mesh_stride: 0,
+            ieee_mode: false,
         })
         .map(|_| ())
     }
@@ -11366,6 +11716,7 @@ mod tests {
             outputs: vec![],
             prims: vec![],
             mesh_stride: 0,
+            ieee_mode: false,
         })
     }
 
@@ -11477,6 +11828,7 @@ mod tests {
             outputs: vec![],
             prims: vec![],
             mesh_stride: 0,
+            ieee_mode: false,
         }).unwrap();
 
         let container =
@@ -11758,5 +12110,161 @@ mod tests {
         assert!(f10(0x3FF).is_nan());
         // A 16-bit float is a half already, sign included.
         assert_eq!(half(0xBC00 << half_shift(16)), -1.0);
+    }
+
+    fn lower_with_mode(words: &[u32], ieee_mode: bool) -> Lowered {
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 256,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 1 << 15,
+                threads: [64, 1, 1],
+            }),
+            code,
+        };
+        let p = ir::build(&native.code, false, 256).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        lower(&Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+            ieee_mode,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn idiom_recovery_minmax_respects_ieee_mode() {
+        // v0 = thread id; v1 = v_cvt_f32_u32 v0; v2 = v_max_f32 v1, 1.0; ds_write_b32 lds[0], v2
+        let words = [
+            0x7E02_0D00u32, // v_cvt_f32_u32 v1, v0
+            0x2004_03F2,    // v_max_f32 v2, 1.0 (242), v1
+            0x7E06_0280,    // v_mov_b32 v3, 0
+            0xD834_0000,
+            0x0000_0203,    // ds_write_b32 v3, v2
+            S_ENDPGM,
+        ];
+        let base = crate::emit::with_shader_idiom(false, || lower_with_mode(&words, false));
+        let fast = crate::emit::with_shader_idiom(true, || lower_with_mode(&words, false));
+        let ieee = crate::emit::with_shader_idiom(true, || lower_with_mode(&words, true));
+        assert!(
+            fast.dxil.len() < base.dxil.len(),
+            "idiom mode should drop signed-zero min/max fixup when MODE.IEEE=0"
+        );
+        assert_eq!(
+            ieee.dxil, base.dxil,
+            "MODE.IEEE=1 must keep strict min/max lowering"
+        );
+    }
+
+    #[test]
+    fn idiom_recovery_med3_and_trig_shrink_dxil() {
+        // v1 = v_cvt_f32_u32 v0
+        // v2 = v_med3_f32 v1, 0.0 (128), 1.0 (242)   [VOP3 0x157]
+        // v3 = v_mul_f32 v2, INV_2PI (248)
+        // v4 = v_sin_f32 v3
+        // ds_write_b32 lds[0], v4
+        let vop3 = |op: u32, dst: u32, s0: u32, s1: u32, s2: u32| -> [u32; 2] {
+            [0xD400_0000 | (op << 16) | dst, s0 | (s1 << 9) | (s2 << 18)]
+        };
+        let med = vop3(0x157, 2, 257, 128, 242);
+        let words = [
+            0x7E02_0D00u32, // v_cvt_f32_u32 v1, v0
+            med[0],
+            med[1],
+            0x1006_05F8,    // v_mul_f32 v3, 1/(2pi) (248), v2
+            0x7E08_6B03,    // v_sin_f32 v4, v3
+            0x7E0A_0280,    // v_mov_b32 v5, 0
+            0xD834_0000,
+            0x0000_0405,    // ds_write_b32 v5, v4
+            S_ENDPGM,
+        ];
+        let base = crate::emit::with_shader_idiom(false, || lower_with_mode(&words, false));
+        let opt = crate::emit::with_shader_idiom(true, || lower_with_mode(&words, false));
+        assert!(
+            opt.dxil.len() + 64 < base.dxil.len(),
+            "med3([0,1]) -> Saturate and sin(x * INV_2PI) -> Sin should shrink DXIL ({} -> {})",
+            base.dxil.len(),
+            opt.dxil.len()
+        );
+    }
+
+    #[test]
+    fn idiom_recovery_div_sequence_to_fdiv() {
+        // Standard RDNA2 IEEE f32 divide of v1 (num) by v2 (den):
+        //   v_div_scale_f32 v3, vcc_lo, v2, v2, v1   (d_s = scale(den))
+        //   v_div_scale_f32 v4, s12, v1, v2, v1      (n_s = scale(num))
+        //   v_rcp_f32       v5, v3                   (r = rcp(d_s))
+        //   v_fma_f32       v6, -v3, v5, 1.0         (e = fma(-d_s, r, 1.0))
+        //   v_fma_f32       v5, v6, v5, v5           (r = fma(e, r, r))
+        //   v_mul_f32       v7, v4, v5               (q0 = n_s * r)
+        //   v_fma_f32       v8, -v3, v7, v4          (rem = fma(-d_s, q0, n_s))
+        //   v_div_fmas_f32  v9, v5, v8, v7           (q1 = fmas(r, rem, q0), vcc)
+        //   v_div_fixup_f32 v10, v9, v2, v1          (res = fixup(q1, den, num))
+        let vop3 = |op: u32, dst: u32, s0: u32, s1: u32, s2: u32, neg: u32| -> [u32; 2] {
+            [
+                0xD400_0000 | (op << 16) | dst,
+                s0 | (s1 << 9) | (s2 << 18) | (neg << 29),
+            ]
+        };
+        let vop3b = |op: u32, dst: u32, sdst: u32, s0: u32, s1: u32, s2: u32| -> [u32; 2] {
+            [
+                0xD400_0000 | (op << 16) | (sdst << 8) | dst,
+                s0 | (s1 << 9) | (s2 << 18),
+            ]
+        };
+        let ds = vop3b(0x16D, 3, 106, 258, 258, 257); // v_div_scale_f32 v3, vcc_lo, v2, v2, v1
+        let ns = vop3b(0x16D, 4, 12, 257, 258, 257);  // v_div_scale_f32 v4, s12, v1, v2, v1
+        let e1 = vop3(0x14B, 6, 259, 261, 242, 1);    // v_fma_f32 v6, -v3, v5, 1.0
+        let nr = vop3(0x14B, 5, 262, 261, 261, 0);    // v_fma_f32 v5, v6, v5, v5
+        let rem = vop3(0x14B, 8, 259, 263, 260, 1);   // v_fma_f32 v8, -v3, v7, v4
+        let fmas = vop3(0x16F, 9, 261, 264, 263, 0);  // v_div_fmas_f32 v9, v5, v8, v7
+        let fix = vop3(0x15F, 10, 265, 258, 257, 0);  // v_div_fixup_f32 v10, v9, v2, v1
+        let words = [
+            0x7E02_0D00u32, // v_cvt_f32_u32 v1, v0
+            0x0604_03F4,    // v_add_f32 v2, 2.0 (244), v1
+            ds[0], ds[1],
+            ns[0], ns[1],
+            0x7E0A_5503,    // v_rcp_f32 v5, v3
+            e1[0], e1[1],
+            nr[0], nr[1],
+            0x100E_0B04,    // v_mul_f32 v7, v4, v5
+            rem[0], rem[1],
+            fmas[0], fmas[1],
+            fix[0], fix[1],
+            0x7E16_0280,    // v_mov_b32 v11, 0
+            0xD834_0000,
+            0x0000_0A0B,    // ds_write_b32 v11, v10
+            S_ENDPGM,
+        ];
+        let base = crate::emit::with_shader_idiom(false, || lower_with_mode(&words, false));
+        let opt = crate::emit::with_shader_idiom(true, || lower_with_mode(&words, false));
+        assert!(
+            opt.dxil.len() + 500 < base.dxil.len(),
+            "div_scale..div_fixup should collapse to fdiv ({} -> {} bytes)",
+            base.dxil.len(),
+            opt.dxil.len()
+        );
+    }
+
+    #[test]
+    fn idiom_switch_is_hashed_into_fingerprint() {
+        assert!(
+            env!("VICTORY_SHADER_SWITCHES")
+                .split(',')
+                .any(|s| s == "VICTORY_SHADER_IDIOM")
+        );
     }
 }

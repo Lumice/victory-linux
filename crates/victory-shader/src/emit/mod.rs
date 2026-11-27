@@ -196,6 +196,40 @@ pub fn shader_opt() -> u32 {
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("VICTORY_SHADER_OPT").ok().as_deref()))
 }
 
+/// Idiom recovery for strict-IEEE VALU sequences (`VICTORY_SHADER_IDIOM=1`,
+/// off by default so legacy output is unchanged):
+/// - `v_div_scale_f32`..`v_div_fmas_f32`..`v_div_fixup_f32` -> single `fdiv`;
+/// - `v_min_f32`/`v_max_f32`/`v_min_f16`/`v_max_f16` -> plain DXIL `FMin`/`FMax`
+///   when the shader's RDNA2 `MODE.IEEE` bit is off (exact except `-0.0` vs `+0.0`);
+/// - `v_med3_f32`/`v_med3_f16` -> `Saturate` on `[0, 1]`, `min(max(x, lo), hi)` on
+///   constant bounds (exact including NaN), or 4-op median network;
+/// - `v_sin_f32`/`v_cos_f32` -> direct `Sin`/`Cos` when canceling `theta * INV_2PI`,
+///   or 4-op range-reduced `sin/cos((x - round_ne(x)) * 2*pi)`.
+///
+/// Part of the translation: the switch scan in `build.rs` hashes
+/// `VICTORY_SHADER_IDIOM` into [`translation_fingerprint`].
+pub fn shader_idiom() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_IDIOM.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SHADER_IDIOM").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_IDIOM: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_shader_idiom<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let prev = TEST_IDIOM.replace(Some(on));
+    let r = f();
+    TEST_IDIOM.set(prev);
+    r
+}
+
 /// Everything a translation depends on besides the container: the
 /// translator's own source (hashed at build time), the value of every
 /// `VICTORY_*` switch it reads, the host facts the device hands it (widest
@@ -987,6 +1021,10 @@ fn emit_program(
         }
         _ => 0,
     };
+    let ieee_mode = c
+        .part(FourCC::DXIL)
+        .and_then(|p| crate::native::float_mode_of(p.data, native.stage))
+        .is_some_and(|m| m & (1 << 9) != 0);
     let l = lower::lower(&lower::Parts {
         native,
         p,
@@ -997,6 +1035,7 @@ fn emit_program(
         outputs,
         prims,
         mesh_stride,
+        ieee_mode,
     })?;
     let wave_size = l.wave_size;
     let shader = HostShader {
@@ -1675,6 +1714,7 @@ mod tests {
             outputs: Vec::new(),
             prims: Vec::new(),
             mesh_stride: 0,
+            ieee_mode: false,
         })
         .unwrap();
         let mut dxil = l.dxil;
@@ -2620,6 +2660,7 @@ mod barycentric_tests {
                 outputs: Vec::new(),
                 prims: Vec::new(),
                 mesh_stride: 0,
+                ieee_mode: false,
             })
             .expect("lower")
         };
