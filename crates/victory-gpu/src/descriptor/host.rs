@@ -23,6 +23,8 @@ use crate::host::host;
 /// never observe a key before the host descriptor is ready.
 struct Made {
     keys: Box<[std::sync::atomic::AtomicU64]>,
+    /// Packed [`crate::partial_minlod::MipClamp`] last applied to each slot (`0` = none).
+    clamps: Box<[std::sync::atomic::AtomicU32]>,
     locks: [Mutex<()>; Self::LOCKS],
 }
 
@@ -32,6 +34,7 @@ impl Made {
     fn new(count: usize) -> Self {
         Made {
             keys: (0..count).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+            clamps: (0..count).map(|_| std::sync::atomic::AtomicU32::new(0)).collect(),
             locks: [const { Mutex::new(()) }; Self::LOCKS],
         }
     }
@@ -55,6 +58,19 @@ impl Made {
     fn set(&self, index: u32, key: u64) {
         if let Some(k) = self.keys.get(index as usize) {
             k.store(key, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    fn get_clamp(&self, index: u32) -> u32 {
+        self.clamps
+            .get(index as usize)
+            .map_or(0, |c| c.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    /// Updates slot `index`'s published mip clamp (caller holds `self.lock(index)`).
+    fn set_clamp(&self, index: u32, clamp: u32) {
+        if let Some(c) = self.clamps.get(index as usize) {
+            c.store(clamp, std::sync::atomic::Ordering::Release);
         }
     }
 }
@@ -133,6 +149,10 @@ pub(crate) struct HostHeap {
     /// Weak self-handle for scheduling fence-deferred slot operations without
     /// extending heap lifetime.
     self_weak: std::sync::Weak<HostHeap>,
+    /// Title descriptor heap base address and stride (`0` in standalone tests),
+    /// used to schedule fenced residency clamp updates for live slots.
+    title_start: u64,
+    title_step: u64,
     pub(crate) heap: ID3D12DescriptorHeap,
     cpu: usize,
     step: u32,
@@ -1165,12 +1185,173 @@ pub(crate) fn schedule_list_publishes(publishes: Vec<ListPublish>, ready_fence: 
     }
 }
 
+/// Live non-sampler view heaps, for scheduling fence-gated residency mip-clamp
+/// view updates from submission time (`VICTORY_TEXTURE_PARTIAL_MINLOD=1`).
+static VIEW_HEAPS: Mutex<Vec<std::sync::Weak<HostHeap>>> = Mutex::new(Vec::new());
+
+/// Pending residency clamp updates recorded during staging refreshes before the
+/// enclosing submission's direct-queue GPU fence is signalled.
+static PENDING_CLAMPS: Mutex<
+    Vec<(
+        std::sync::Arc<crate::resource::HostTexture>,
+        u64,
+        crate::partial_minlod::MipClamp,
+    )>,
+> = Mutex::new(Vec::new());
+
+/// Queues a residency clamp update computed during staging refresh; committed
+/// behind the submission's exact fence in [`commit_partial_clamps`].
+pub(crate) fn queue_partial_clamp(
+    copy: std::sync::Arc<crate::resource::HostTexture>,
+    memory_start: u64,
+    clamp: crate::partial_minlod::MipClamp,
+) {
+    PENDING_CLAMPS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((copy, memory_start, clamp));
+}
+
+/// Commits all pending residency clamp changes behind `ready_fence` and
+/// schedules fenced `PublishSource::Residency` slot updates in `DEFERRED_SLOTS`
+/// for every live placed slot viewing an affected texture.
+pub(crate) fn commit_partial_clamps(ready_fence: u64) {
+    use crate::descriptor_fence::{PublishSource, SHOW_LATER, ScheduleOutcome};
+    use crate::partial_minlod::{ClampUpdate, STATS};
+    use std::sync::atomic::Ordering::Relaxed;
+
+    let pending = std::mem::take(&mut *PENDING_CLAMPS.lock().unwrap_or_else(|e| e.into_inner()));
+    if pending.is_empty() {
+        return;
+    }
+
+    // Collapse multiple refreshes of the same HostTexture within one batch,
+    // keeping its final residency clamp.
+    let mut collapsed: Vec<(
+        std::sync::Arc<crate::resource::HostTexture>,
+        u64,
+        crate::partial_minlod::MipClamp,
+    )> = Vec::with_capacity(pending.len());
+    let mut by_ptr: std::collections::HashMap<usize, usize> =
+        std::collections::HashMap::with_capacity(pending.len());
+    for (copy, start, clamp) in pending {
+        let ptr = std::sync::Arc::as_ptr(&copy) as usize;
+        if let Some(&idx) = by_ptr.get(&ptr) {
+            collapsed[idx].1 = start;
+            collapsed[idx].2 = clamp;
+        } else {
+            by_ptr.insert(ptr, collapsed.len());
+            collapsed.push((copy, start, clamp));
+        }
+    }
+
+    let completed = crate::host::fence_completed();
+    let mut changed_starts: Vec<u64> = Vec::new();
+    for (copy, start, clamp) in collapsed {
+        match copy.update_partial_clamp(clamp, ready_fence, completed) {
+            ClampUpdate::Unchanged => continue,
+            ClampUpdate::Narrowed => {
+                STATS[3].fetch_add(1, Relaxed);
+            }
+            ClampUpdate::Widened => {
+                STATS[4].fetch_add(1, Relaxed);
+                crate::partial_minlod::log_widened_sample(start, clamp, ready_fence);
+            }
+        }
+        changed_starts.push(start);
+    }
+    if changed_starts.is_empty() {
+        return;
+    }
+    changed_starts.sort_unstable();
+    changed_starts.dedup();
+
+    let heaps: Vec<std::sync::Arc<HostHeap>> = {
+        let mut all = VIEW_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut live = Vec::with_capacity(all.len());
+        all.retain(|w| {
+            if let Some(h) = w.upgrade() {
+                if h.is_alive() {
+                    live.push(h);
+                    return true;
+                }
+            }
+            false
+        });
+        live
+    };
+
+    let mut queued = 0u64;
+    let mut superseded = 0u64;
+    let mut cancelled_unmake = 0u64;
+    for heap in heaps {
+        if heap.title_step == 0 {
+            continue;
+        }
+        let mut slots: Vec<u32> = {
+            let placed = heap.placed.lock().unwrap_or_else(|e| e.into_inner());
+            changed_starts
+                .iter()
+                .flat_map(|&start| placed.slots_at(start))
+                .collect()
+        };
+        if slots.is_empty() {
+            continue;
+        }
+        slots.sort_unstable();
+        slots.dedup();
+        let mut q = DEFERRED_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        for slot in slots {
+            let Some(key) = heap.made.get(slot).filter(|&k| k != 0) else {
+                continue;
+            };
+            let Some(handle) = heap.title_handle(slot) else {
+                continue;
+            };
+            let outcome = q.schedule_publish(
+                heap.id,
+                DeferredHeapRef {
+                    weak: heap.self_weak.clone(),
+                    _held: None,
+                },
+                slot,
+                handle,
+                key,
+                ready_fence,
+                PublishSource::Residency,
+            );
+            match outcome {
+                ScheduleOutcome::Queued => queued += 1,
+                ScheduleOutcome::SupersededPublish => {
+                    queued += 1;
+                    superseded += 1;
+                }
+                ScheduleOutcome::CancelledUnmake => {
+                    queued += 1;
+                    cancelled_unmake += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    if queued > 0 {
+        SHOW_LATER[8].fetch_add(queued, Relaxed);
+        STATS[5].fetch_add(queued, Relaxed);
+    }
+    if superseded > 0 {
+        SHOW_LATER[4].fetch_add(superseded, Relaxed);
+    }
+    if cancelled_unmake > 0 {
+        SHOW_LATER[7].fetch_add(cancelled_unmake, Relaxed);
+    }
+}
+
 /// Drains and applies all deferred descriptor publishes and unmakes whose
 /// GPU direct-queue fence has reached `completed_fence`.
 pub(crate) fn drain_deferred_slots(completed_fence: u64) {
     use crate::descriptor_fence::{PendingSlotKind, PublishSource, SHOW_LATER};
     use std::sync::atomic::Ordering::Relaxed;
-    if !crate::descriptor_fence::show_new_later() {
+    if !crate::descriptor_fence::show_new_later() && !crate::partial_minlod::enabled() {
         return;
     }
     let ready = {
@@ -1249,7 +1430,17 @@ fn cancel_heap(heap_id: u64) {
 }
 
 impl HostHeap {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new(sampler: bool, count: u32) -> Option<std::sync::Arc<Self>> {
+        Self::new_for_title(sampler, count, 0, 0)
+    }
+
+    pub(crate) fn new_for_title(
+        sampler: bool,
+        count: u32,
+        title_start: u64,
+        title_step: u64,
+    ) -> Option<std::sync::Arc<Self>> {
         let host = host()?;
         let kind = if sampler {
             D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER
@@ -1357,6 +1548,8 @@ impl HostHeap {
             id,
             alive: std::sync::atomic::AtomicBool::new(true),
             self_weak: self_weak.clone(),
+            title_start,
+            title_step,
             heap,
             cpu,
             step,
@@ -1397,7 +1590,17 @@ impl HostHeap {
             tracing::warn!(error = %e, "host descriptor heap not made null");
         }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap made null");
+        if !sampler && title_step > 0 {
+            let mut all = VIEW_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+            all.retain(|w| w.strong_count() > 0);
+            all.push(std::sync::Arc::downgrade(&h));
+        }
         Some(h)
+    }
+
+    fn title_handle(&self, index: u32) -> Option<u64> {
+        (self.title_step > 0 && index < self.count)
+            .then(|| self.title_start + u64::from(index) * self.title_step)
     }
 
     /// Marks this heap dead during `Heap::drop` and removes any pending
@@ -1465,7 +1668,7 @@ impl HostHeap {
         index: u32,
         handle: u64,
     ) {
-        if index >= self.count || self.texture_slot_made_from(index, handle) {
+        if index >= self.count {
             return;
         }
         // SAFETY: the handle is a descriptor slot in title memory.
@@ -1473,6 +1676,16 @@ impl HostHeap {
         let key = u64::from(generation) << 32 | u64::from(i);
         if tag != VIEW_TAG || key == 0 {
             return;
+        }
+        if self.texture_slot_made_from(index, handle) {
+            let needs_clamp_recheck = !self.sampler
+                && crate::partial_minlod::enabled()
+                && (self.made.get_clamp(index) != 0
+                    || view_at(i, generation)
+                        .is_some_and(|v| desired_view_clamp(&v).pack() != 0));
+            if !needs_clamp_recheck {
+                return;
+            }
         }
         if crate::descriptor_fence::keep_shown() > 0
             && !self.sampler
@@ -1572,7 +1785,7 @@ impl HostHeap {
         if tag != VIEW_TAG || u64::from(generation) << 32 | u64::from(i) != key {
             return false;
         }
-        if crate::descriptor_fence::show_new_later() {
+        if crate::descriptor_fence::show_new_later() || crate::partial_minlod::enabled() {
             let mut q = DEFERRED_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
             let _ = q.cancel_slot(self.id, index);
         }
@@ -2056,8 +2269,9 @@ impl HostHeap {
             let Some(view) = view_at(key as u32, (key >> 32) as u32) else {
                 continue;
             };
-            if let Some(kept) = make(&view, self.cpu(slot)) {
+            if let Some((kept, applied_clamp)) = make_with_clamp(&view, self.cpu(slot)) {
                 self.keep(slot, kept);
+                self.made.set_clamp(slot, applied_clamp.pack());
                 remade += 1;
             }
         }
@@ -2101,6 +2315,7 @@ impl HostHeap {
         let Some(key) = self.made.get(index).filter(|&key| key != 0) else {
             return;
         };
+        self.made.set_clamp(index, 0);
         self.made.set(index, 0);
         match view_at(key as u32, (key >> 32) as u32) {
             Some(view)
@@ -2697,7 +2912,7 @@ impl HostHeap {
     /// `VICTORY_SHOW_NEW_LATER` deferral (for synchronous decoration bake
     /// draws whose sources must be visible immediately in the bake's list).
     pub(crate) fn mirror_now(&self, index: u32, handle: u64) -> Option<View> {
-        if crate::descriptor_fence::show_new_later() {
+        if crate::descriptor_fence::show_new_later() || crate::partial_minlod::enabled() {
             let mut q = DEFERRED_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
             let _ = q.cancel_slot(self.id, index);
         }
@@ -2733,12 +2948,20 @@ impl HostHeap {
         };
         // Generations start at 1, so a made slot's key is never 0.
         let key = u64::from(generation) << 32 | u64::from(i);
+        let allow_clamp_remake =
+            for_draw && (PUBLISHING.get() || force_now || !crate::descriptor_fence::show_new_later());
         if tag == VIEW_TAG
             && key != 0
             && self.made.get(index) == Some(key)
             && let Some(view) = view_at(i, generation)
         {
-            return Some(view);
+            if !allow_clamp_remake
+                || self.sampler
+                || !crate::partial_minlod::enabled()
+                || self.made.get_clamp(index) == desired_view_clamp(&view).pack()
+            {
+                return Some(view);
+            }
         }
         let held = self.made.lock(index);
         let shown = self.made.get(index).unwrap_or(0);
@@ -2763,6 +2986,20 @@ impl HostHeap {
             }
             return None;
         };
+        if shown == key && shown != 0 {
+            if allow_clamp_remake
+                && !self.sampler
+                && crate::partial_minlod::enabled()
+                && self.made.get_clamp(index) != desired_view_clamp(&view).pack()
+            {
+                if let Some((kept, applied_clamp)) = make_with_clamp(&view, self.cpu(index)) {
+                    self.keep(index, kept);
+                    self.made.set_clamp(index, applied_clamp.pack());
+                    crate::partial_minlod::note_view_remade(applied_clamp);
+                }
+            }
+            return Some(view);
+        }
         if shown != key {
             // Views of other textures in the memory this one describes
             // are stale: their host slots read nothing from here on, and
@@ -2813,6 +3050,7 @@ impl HostHeap {
             // had no compatible previous texture, install a 1x1 neutral gray
             // stand-in instead of null (all-zero black) until uploaded.
             if later && keep_level > 0 && !self.sampler && is_texture_view(&view) {
+                self.made.set_clamp(index, 0);
                 self.made.set(index, 0);
                 let kept = neutral_for(&view, self.cpu(index));
                 self.keep(index, kept);
@@ -2878,10 +3116,13 @@ impl HostHeap {
             // Clear published key while creating the descriptor so concurrent
             // lock-free readers wait on `self.made.lock(index)`.
             self.made.set(index, 0);
-            let kept = if later {
-                None
+            let (kept, applied_clamp) = if later {
+                (None, crate::partial_minlod::MipClamp::NONE)
             } else {
-                make(&view, self.cpu(index))
+                match make_with_clamp(&view, self.cpu(index)) {
+                    Some((kept, clamp)) => (Some(kept), clamp),
+                    None => (None, crate::partial_minlod::MipClamp::NONE),
+                }
             };
             if kept.is_none() && !later && keep_level > 0 && !self.sampler && is_texture_view(&view) {
                 // Placement/creation failed: never replace a compatible live
@@ -2895,6 +3136,7 @@ impl HostHeap {
                     crate::descriptor_fence::PLACEMENT_AVOIDED_NULL[0]
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 } else {
+                    self.made.set_clamp(index, 0);
                     let standin = neutral_for(&view, self.cpu(index));
                     self.keep(index, standin);
                     crate::descriptor_fence::PLACEMENT_AVOIDED_NULL[1]
@@ -2908,6 +3150,8 @@ impl HostHeap {
                 null_for(&view, self.cpu(index));
             }
             self.keep(index, kept.flatten());
+            self.made
+                .set_clamp(index, if new_key == 0 { 0 } else { applied_clamp.pack() });
             self.made.set(index, new_key);
             drop(held);
             self.unmake_stale(index, stale);
@@ -3699,9 +3943,33 @@ fn twin_uav(
     Some(desc)
 }
 
+/// Returns the currently effective residency mip clamp for `view` without
+/// allocating a host texture (`VICTORY_TEXTURE_PARTIAL_MINLOD=1`).
+fn desired_view_clamp(view: &View) -> crate::partial_minlod::MipClamp {
+    match view {
+        View::Shader(r, _) => crate::resource::partial_clamp(*r as crate::object::This),
+        View::Placed(false, resource, desc) if resource[0] != 1 => {
+            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            crate::resource::texture_at_made(address, resource)
+                .map(crate::resource::partial_clamp)
+                .unwrap_or(crate::partial_minlod::MipClamp::NONE)
+        }
+        _ => crate::partial_minlod::MipClamp::NONE,
+    }
+}
+
 /// Makes the host descriptor for `view` at `at`: the host resource it
 /// views, or `None` if it cannot.
 fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
+    make_with_clamp(view, at).map(|(kept, _)| kept)
+}
+
+/// Like [`make`], also returning the residency [`crate::partial_minlod::MipClamp`]
+/// applied to the created SRV (`MipClamp::NONE` when unclamped).
+fn make_with_clamp(
+    view: &View,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> Option<(Kept, crate::partial_minlod::MipClamp)> {
     let host = host()?;
     let device = &host.device;
     match view {
@@ -3721,7 +3989,7 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
             };
             // SAFETY: a slot of our heap; the range lies in the host copy.
             unsafe { device.CreateConstantBufferView(Some(&desc), at) };
-            Some(Some(shadow.buffer.clone()))
+            Some((Some(shadow.buffer.clone()), crate::partial_minlod::MipClamp::NONE))
         }
         View::Shader(resource, desc) => {
             let resource = *resource as crate::object::This;
@@ -3783,6 +4051,28 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
                     };
                     crate::tiles::show_from(desc.get_or_insert(whole), first, u32::from(own.MipLevels));
                 }
+                let mut applied_clamp = crate::partial_minlod::MipClamp::NONE;
+                if crate::partial_minlod::enabled() {
+                    let clamp = crate::resource::partial_clamp(resource);
+                    if clamp.is_clamped() {
+                        // SAFETY: a live resource.
+                        let own = unsafe { texture.GetDesc() };
+                        if desc.is_none() {
+                            desc = crate::partial_minlod::default_srv_desc(&own);
+                        }
+                        if let Some(d) = desc.as_mut()
+                            && crate::partial_minlod::apply_srv_clamp(
+                                d,
+                                clamp,
+                                u32::from(own.MipLevels),
+                            )
+                        {
+                            applied_clamp = clamp;
+                            crate::partial_minlod::STATS[6]
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                }
                 // SAFETY: a live texture and a slot of our heap.
                 unsafe {
                     device.CreateShaderResourceView(
@@ -3791,11 +4081,12 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
                         at,
                     )
                 };
-                Some(Some(texture.clone()))
+                Some((Some(texture.clone()), applied_clamp))
             } else if let (Some((data, len)), Some(desc)) =
                 (crate::resource::buffer_bytes(resource), desc)
             {
                 buffer_srv(data as u64, len, srv_desc(desc), at)
+                    .map(|kept| (kept, crate::partial_minlod::MipClamp::NONE))
             } else {
                 None
             }
@@ -3804,9 +4095,8 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
             let resource = *resource as crate::object::This;
             let Some(texture) = crate::resource::host_resource(resource) else {
                 return match (crate::resource::buffer_bytes(resource), desc) {
-                    (Some((data, len)), Some(desc)) => {
-                        buffer_uav(data as u64, len, uav_desc(desc), at)
-                    }
+                    (Some((data, len)), Some(desc)) => buffer_uav(data as u64, len, uav_desc(desc), at)
+                        .map(|kept| (kept, crate::partial_minlod::MipClamp::NONE)),
                     _ => None,
                 };
             };
@@ -3860,7 +4150,7 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
                     at,
                 )
             };
-            Some(Some(texture.clone()))
+            Some((Some(texture.clone()), crate::partial_minlod::MipClamp::NONE))
         }
         View::Sampler(words) => {
             // SAFETY: 13 words in the host's layout.
@@ -3871,17 +4161,17 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
             };
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
-            Some(None)
+            Some((None, crate::partial_minlod::MipClamp::NONE))
         }
         View::ConsoleSampler(words) => {
             let desc = crate::sampler::console(words);
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
-            Some(None)
+            Some((None, crate::partial_minlod::MipClamp::NONE))
         }
         View::Placed(unordered, resource, desc) => {
             if let Some(view) = placed_texture(view) {
-                return make(&view, at);
+                return make_with_clamp(&view, at);
             }
             const BUFFER: u32 = 1;
             if resource[0] != BUFFER {
@@ -3902,8 +4192,10 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
             }
             if *unordered {
                 buffer_uav(address, len, uav_desc(words), at)
+                    .map(|kept| (kept, crate::partial_minlod::MipClamp::NONE))
             } else {
                 buffer_srv(address, len, srv_desc(words), at)
+                    .map(|kept| (kept, crate::partial_minlod::MipClamp::NONE))
             }
         }
     }

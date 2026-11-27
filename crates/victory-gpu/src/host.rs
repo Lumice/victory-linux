@@ -7393,7 +7393,7 @@ impl Host {
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
         crate::descriptor::make_waiting();
-        if crate::descriptor_fence::show_new_later() {
+        if crate::descriptor_fence::show_new_later() || crate::partial_minlod::enabled() {
             let done = fence_completed();
             crate::descriptor::host::drain_deferred_slots(done);
         }
@@ -7526,6 +7526,9 @@ impl Host {
             if !deferred_publishes.is_empty() {
                 crate::descriptor::host::schedule_list_publishes(deferred_publishes, *submitted);
             }
+            if crate::partial_minlod::enabled() {
+                crate::descriptor::host::commit_partial_clamps(*submitted);
+            }
             let back = declared_writes(runs);
             let mut texture_back_ranges = Vec::new();
             for list in runs {
@@ -7637,6 +7640,9 @@ impl Host {
         let _ = &firsts;
         if !deferred_publishes.is_empty() {
             crate::descriptor::host::schedule_list_publishes(deferred_publishes, *submitted);
+        }
+        if crate::partial_minlod::enabled() {
+            crate::descriptor::host::commit_partial_clamps(*submitted);
         }
         FINISHED.store(this_submission, Ordering::Release);
         record_fence_completed(*submitted);
@@ -11100,9 +11106,79 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     crate::copystat::add(crate::copystat::C::SparseUs, sparse.elapsed().as_micros() as u64);
 }
 
+/// Like [`copy_mapped`] (with `title_dst = false`), and records every unmapped
+/// byte interval `[start, end)` relative to `src` that was zero-filled into
+/// `missing` (`VICTORY_TEXTURE_PARTIAL_MINLOD=1`). When the whole range is
+/// readable in one shot, `missing` remains empty with zero extra syscalls.
+pub(crate) fn copy_mapped_residency(
+    dst: *mut u8,
+    src: *const u8,
+    len: usize,
+    missing: &mut Vec<(u64, u64)>,
+) {
+    missing.clear();
+    #[cfg(feature = "diagnostics")]
+    match crate::copystat::mode() {
+        1 => {
+            // SAFETY: timing only: the caller vouches for the source.
+            unsafe { std::ptr::copy(src, dst, len) };
+            return;
+        }
+        2 => return,
+        _ => {}
+    }
+    if len == 0 {
+        return;
+    }
+    #[cfg(feature = "diagnostics")]
+    let moved = std::time::Instant::now();
+    let whole = crate::plaincopy::copy(dst, src, len) || read(src, dst, len);
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::add(crate::copystat::C::MoveUs, moved.elapsed().as_micros() as u64);
+    if whole {
+        return;
+    }
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::add(crate::copystat::C::Fallbacks, 1);
+    #[cfg(feature = "diagnostics")]
+    let sparse = std::time::Instant::now();
+    if len >= 64 << 10 {
+        read_sparse_with(src, dst, len, Some(missing));
+    } else {
+        read_pieces_with(src, dst, len, 0, Some(missing));
+    }
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::add(crate::copystat::C::SparseUs, sparse.elapsed().as_micros() as u64);
+}
+
+fn push_missing_interval(missing: &mut Option<&mut Vec<(u64, u64)>>, start: u64, end: u64) {
+    if end <= start {
+        return;
+    }
+    let Some(list) = missing.as_deref_mut() else {
+        return;
+    };
+    if let Some(last) = list.last_mut()
+        && start <= last.1
+    {
+        last.1 = last.1.max(end);
+    } else {
+        list.push((start, end));
+    }
+}
+
 /// After a failed bulk read into host memory, skip contiguous holes. Never
 /// cache the query across copies: the title may remap the same address.
 fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
+    read_sparse_with(src, dst, len, None);
+}
+
+fn read_sparse_with(
+    src: *const u8,
+    dst: *mut u8,
+    len: usize,
+    mut missing: Option<&mut Vec<(u64, u64)>>,
+) {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, VirtualQuery,
     };
@@ -11117,7 +11193,7 @@ fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
         let n = (info.BaseAddress as usize).saturating_add(info.RegionSize)
             .saturating_sub(at as usize).min(remaining);
         if size != size_of_val(&info) || n == 0 {
-            read_pieces(at, to, remaining);
+            read_pieces_with(at, to, remaining, offset as u64, missing.as_deref_mut());
             break;
         }
         if info.State != MEM_COMMIT || info.Protect == PAGE_NOACCESS {
@@ -11125,27 +11201,41 @@ fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
             crate::copystat::add(crate::copystat::C::Unmapped, n as u64);
             // SAFETY: this path is only used with a writable host destination.
             unsafe { to.write_bytes(0, n) };
+            push_missing_interval(&mut missing, offset as u64, (offset + n) as u64);
         } else if !read(at, to, n) {
             // A mapping may change between query and read.
-            read_pieces(at, to, n);
+            read_pieces_with(at, to, n, offset as u64, missing.as_deref_mut());
         }
         offset += n;
     }
 }
 
 fn read_pieces(src: *const u8, dst: *mut u8, len: usize) {
+    read_pieces_with(src, dst, len, 0, None);
+}
+
+fn read_pieces_with(
+    src: *const u8,
+    dst: *mut u8,
+    len: usize,
+    base_offset: u64,
+    mut missing: Option<&mut Vec<(u64, u64)>>,
+) {
     // Something is unmapped: page by page (64 KiB, then 4 KiB in a piece
     // that fails), zeros for what cannot be read.
     for_pieces(src as usize, len, 64 << 10, |at, n| {
         let to = dst.wrapping_add(at - src as usize);
         if !read(at as *const u8, to, n) {
             for_pieces(at, n, 4 << 10, |at, n| {
-                let to = dst.wrapping_add(at - src as usize);
+                let rel = at - src as usize;
+                let to = dst.wrapping_add(rel);
                 if !read(at as *const u8, to, n) {
                     #[cfg(feature = "diagnostics")]
                     crate::copystat::add(crate::copystat::C::Unmapped, n as u64);
                     // SAFETY: inside the destination, which is mapped.
                     unsafe { to.write_bytes(0, n) };
+                    let start = base_offset + rel as u64;
+                    push_missing_interval(&mut missing, start, start + n as u64);
                 }
             });
         }
@@ -11658,16 +11748,37 @@ impl Meter {
                     .each_ref()
                     .map(|c| c.load(Ordering::Relaxed));
                 tracing::info!(
-                    "deferred descriptor visibility (VICTORY_SHOW_NEW_LATER=1), since the start: publishes deferred {} (heap_worker {}, draw_list {}, new_texture {}), applied after retire {}, skipped {}; unmakes deferred {}, applied after retire {}, skipped {}",
-                    s[0] + s[1] + s[2],
+                    "deferred descriptor visibility (VICTORY_SHOW_NEW_LATER=1), since the start: publishes deferred {} (heap_worker {}, draw_list {}, new_texture {}, residency {}), applied after retire {}, skipped {}; unmakes deferred {}, applied after retire {}, skipped {}",
+                    s[0] + s[1] + s[2] + s[8],
                     s[0],
                     s[1],
                     s[2],
+                    s[8],
                     s[3],
                     s[4],
                     s[5],
                     s[6],
                     s[7],
+                );
+            }
+            if crate::partial_minlod::enabled() {
+                let pm = crate::partial_minlod::STATS
+                    .each_ref()
+                    .map(|c| c.load(Ordering::Relaxed));
+                tracing::info!(
+                    "partial texture mip clamp (VICTORY_TEXTURE_PARTIAL_MINLOD=1), since the start: \
+                     {} clamped refreshes ({} half-mapped checkerboard, {} no valid mip); \
+                     {} narrowed, {} widened, {} active clamped now; \
+                     {} fenced residency publishes scheduled, {} clamped SRVs created, {} live slots remade",
+                    pm[0],
+                    pm[1],
+                    pm[2],
+                    pm[3],
+                    pm[4],
+                    pm[8],
+                    pm[5],
+                    pm[6],
+                    pm[7],
                 );
             }
             if crate::vram_sweep::enabled()

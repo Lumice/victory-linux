@@ -2346,7 +2346,7 @@ impl State {
                 for (index, handle, key) in sync.publish {
                     let _ = host.publish_uploaded_slot(index, handle, key);
                 }
-                if crate::descriptor_fence::show_new_later() {
+                if crate::descriptor_fence::show_new_later() || crate::partial_minlod::enabled() {
                     let done = crate::host::fence_completed();
                     crate::descriptor::host::drain_deferred_slots(done);
                 }

@@ -1145,6 +1145,11 @@ pub(crate) struct HostTexture {
     /// levels have been given. Its `bytes` are 0: what it holds of the card
     /// is counted there.
     pub(crate) tiled: Option<crate::tiles::Tiled>,
+    /// Fast-path flag: true while `partial_clamp` holds an active clamp or a
+    /// fence-gated widening (`VICTORY_TEXTURE_PARTIAL_MINLOD=1`).
+    pub(crate) partial_clamp_active: std::sync::atomic::AtomicBool,
+    /// Fence-gated residency mip clamp (`VICTORY_TEXTURE_PARTIAL_MINLOD=1`).
+    partial_clamp: std::sync::Mutex<crate::partial_minlod::ClampState>,
 }
 
 /// What a title texture has on the host: its host copy and, for a depth
@@ -2335,6 +2340,8 @@ impl HostTexture {
             created_fence: 0,
             uploaded_hash: std::sync::Mutex::new(None),
             tiled: None,
+            partial_clamp_active: std::sync::atomic::AtomicBool::new(false),
+            partial_clamp: std::sync::Mutex::new(crate::partial_minlod::ClampState::default()),
         }
     }
 
@@ -2354,7 +2361,48 @@ impl HostTexture {
             created_fence: 0,
             uploaded_hash: std::sync::Mutex::new(None),
             tiled: Some(tiled),
+            partial_clamp_active: std::sync::atomic::AtomicBool::new(false),
+            partial_clamp: std::sync::Mutex::new(crate::partial_minlod::ClampState::default()),
         }
+    }
+
+    /// Updates this texture's residency mip clamp behind `ready_fence`
+    /// (`VICTORY_TEXTURE_PARTIAL_MINLOD=1`).
+    pub(crate) fn update_partial_clamp(
+        &self,
+        new_clamp: crate::partial_minlod::MipClamp,
+        ready_fence: u64,
+        completed_fence: u64,
+    ) -> crate::partial_minlod::ClampUpdate {
+        use std::sync::atomic::Ordering::{AcqRel, Relaxed};
+        let mut state = self.partial_clamp.lock().unwrap_or_else(|e| e.into_inner());
+        let outcome = state.update(new_clamp, ready_fence, completed_fence);
+        let now_active = state.is_active();
+        let was_active = self.partial_clamp_active.swap(now_active, AcqRel);
+        if !was_active && now_active {
+            crate::partial_minlod::STATS[8].fetch_add(1, Relaxed);
+        } else if was_active && !now_active {
+            crate::partial_minlod::STATS[8].fetch_sub(1, Relaxed);
+        }
+        outcome
+    }
+
+    /// Returns the residency mip clamp safe to expose in an SRV once the GPU
+    /// direct queue has reached `completed_fence`.
+    pub(crate) fn effective_partial_clamp(
+        &self,
+        completed_fence: u64,
+    ) -> crate::partial_minlod::MipClamp {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed};
+        if !self.partial_clamp_active.load(Acquire) {
+            return crate::partial_minlod::MipClamp::NONE;
+        }
+        let mut state = self.partial_clamp.lock().unwrap_or_else(|e| e.into_inner());
+        let clamp = state.promote(completed_fence);
+        if !state.is_active() && self.partial_clamp_active.swap(false, AcqRel) {
+            crate::partial_minlod::STATS[8].fetch_sub(1, Relaxed);
+        }
+        clamp
     }
 }
 
@@ -2367,6 +2415,9 @@ impl Drop for HostTexture {
         if self.filled {
             KINDS[0].fetch_sub(1, Relaxed);
             KINDS[1].fetch_sub(self.bytes, Relaxed);
+        }
+        if self.partial_clamp_active.swap(false, Relaxed) {
+            crate::partial_minlod::STATS[8].fetch_sub(1, Relaxed);
         }
     }
 }
@@ -2569,6 +2620,16 @@ pub(crate) fn host_tiled(this: This) -> Option<OnDemand> {
         return None;
     }
     hosted(this, false).map(|(host, _)| host).filter(|host| host.tiled.is_some()).map(OnDemand)
+}
+
+/// The residency mip clamp currently effective for title texture `this`
+/// (`VICTORY_TEXTURE_PARTIAL_MINLOD=1`), without allocating a host copy.
+#[cfg(windows)]
+pub(crate) fn partial_clamp(this: This) -> crate::partial_minlod::MipClamp {
+    let Some(copy) = made_copy(this) else {
+        return crate::partial_minlod::MipClamp::NONE;
+    };
+    copy.effective_partial_clamp(crate::host::fence_completed())
 }
 
 /// The first level a view of title texture `this` may show, if its host
@@ -3102,8 +3163,9 @@ pub(crate) fn placed_movie_plane(desc: &[u32; 14]) -> bool {
 
 /// The resource [`texture_at`] made for a texture placed at `address` with
 /// the description `desc`, if it has made one: never made here (for the
-/// frame listing, which must not count as a use).
-#[cfg(all(windows, feature = "diagnostics"))]
+/// frame listing and lock-free residency clamp checks, which must not count
+/// as a use).
+#[cfg(windows)]
 pub(crate) fn texture_at_made(address: u64, desc: &[u32; 14]) -> Option<This> {
     let mut key = *desc;
     key[1] = 0;

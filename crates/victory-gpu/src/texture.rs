@@ -87,6 +87,8 @@ pub(crate) struct Staging {
     /// Weak pointer to the destination `HostTexture` so full non-zero uploads
     /// record their uploaded BLAKE3 hash for `VICTORY_BAKE_SOURCES=1`.
     host_copy: std::sync::Weak<crate::resource::HostTexture>,
+    /// Static texture dimensions/format/drop metadata for residency sample logs.
+    meta: crate::partial_minlod::ResidencyMeta,
 }
 
 thread_local! {
@@ -1218,6 +1220,43 @@ impl Staging {
         }
     }
 
+    /// Evaluates per-mip residency for `VICTORY_TEXTURE_PARTIAL_MINLOD=1` and
+    /// queues any clamp change to be committed behind the submission fence.
+    fn note_residency(&self, missing: &[(u64, u64)]) {
+        if !crate::partial_minlod::enabled() {
+            return;
+        }
+        let Some(copy) = self.host_copy.upgrade() else {
+            return;
+        };
+        let was_clamped = copy
+            .partial_clamp_active
+            .load(std::sync::atomic::Ordering::Acquire);
+        if missing.is_empty() && !was_clamped {
+            return;
+        }
+        let ranges =
+            crate::partial_minlod::mip_slice_ranges(&self.layout, self.first_mip, self.mips);
+        let analysis = crate::partial_minlod::analyze_residency(
+            &ranges,
+            self.layout.slices,
+            self.layout.slice_size,
+            missing,
+        );
+        if !missing.is_empty() {
+            crate::partial_minlod::log_residency_sample(
+                self.memory as u64,
+                self.layout.size,
+                self.meta,
+                analysis,
+                missing,
+            );
+        }
+        if analysis.clamp.is_clamped() || was_clamped {
+            crate::descriptor::host::queue_partial_clamp(copy, self.memory as u64, analysis.clamp);
+        }
+    }
+
     fn refresh_timed(&self) -> usize {
         let size = self.layout.size as usize;
         let start = self.memory as usize;
@@ -1231,12 +1270,27 @@ impl Staging {
             last.asked = now;
             // Read through the copy, which stands unmapped pages: memory of
             // big pools is too slow to ask page by page.
+            let track = crate::partial_minlod::enabled();
+            let mut missing = Vec::new();
             let full = with_read(size, |read| {
-                crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
+                if track {
+                    crate::host::copy_mapped_residency(
+                        read.as_mut_ptr(),
+                        self.memory,
+                        size,
+                        &mut missing,
+                    );
+                } else {
+                    crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
+                }
                 self.detile(read);
                 if crate::bake_sources::bake_sources_on()
                     && read.iter().any(|&b| b != 0)
-                    && committed(self.memory, size)
+                    && if track {
+                        missing.is_empty()
+                    } else {
+                        committed(self.memory, size)
+                    }
                 {
                     Some(blake3::hash(read))
                 } else {
@@ -1244,6 +1298,9 @@ impl Staging {
                 }
             });
             last.full_hash = full;
+            if track {
+                self.note_residency(&missing);
+            }
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexWatched, size as u64);
             return size;
@@ -1329,10 +1386,21 @@ impl Staging {
             last.partial = Some(frame);
             last.full_hash = None;
             let keep_unfilled = retry_frames > 0 || crate::texture_retry::no_wait_mapped();
+            let track = crate::partial_minlod::enabled();
+            let mut missing = Vec::new();
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
             let changed = with_read(size, |read| {
-                crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
+                if track {
+                    crate::host::copy_mapped_residency(
+                        read.as_mut_ptr(),
+                        self.memory,
+                        size,
+                        &mut missing,
+                    );
+                } else {
+                    crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
+                }
                 let hash = blake3::hash(read);
                 if last.hash == Some(hash) {
                     return false;
@@ -1350,6 +1418,9 @@ impl Staging {
                 self.detile(read);
                 true
             });
+            if track && (changed || last.hash.is_some()) {
+                self.note_residency(&missing);
+            }
             #[cfg(feature = "diagnostics")]
             if changed {
                 crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
@@ -1358,7 +1429,7 @@ impl Staging {
             return size;
         }
         if through_copy() {
-            return with_title(self.memory, size, |tiled| {
+            let read = with_title(self.memory, size, |tiled| {
                 let hash = blake3::hash(tiled);
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
@@ -1373,6 +1444,8 @@ impl Staging {
                 crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
                 size
             });
+            self.note_residency(&[]);
+            return read;
         }
         // SAFETY: committed memory of the texture's layout size, and it
         // stays committed while `_mapped` is held.
@@ -1383,10 +1456,12 @@ impl Staging {
         let non_zero = tiled.iter().any(|&b| b != 0);
         last.full_hash = non_zero.then_some(hash);
         if last.hash == Some(hash) {
+            self.note_residency(&[]);
             return size;
         }
         last.hash = Some(hash);
         self.detile(tiled);
+        self.note_residency(&[]);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
         size
@@ -1411,7 +1486,7 @@ impl Staging {
         let Some((now, _)) = asked else {
             return false;
         };
-        with_read(size, |read| {
+        let done = with_read(size, |read| {
             if !crate::host::read_into(self.memory, read) {
                 return false;
             }
@@ -1422,7 +1497,11 @@ impl Staging {
             last.asked = now;
             last.ahead = Some(crate::frame::current());
             true
-        })
+        });
+        if done {
+            self.note_residency(&[]);
+        }
+        done
     }
 
     /// A refresh while the runtime is remapping title memory ([`no_wait`]):
@@ -1434,12 +1513,14 @@ impl Staging {
     /// staying all zeros; otherwise nothing is taken and the texture is looked
     /// at again at its next refresh. Returns the bytes read.
     fn refresh_unlocked(&self, last: &mut Last, size: usize) -> usize {
-        refresh_unlocked_with(
+        refresh_unlocked_with_residency(
             self.memory,
             last,
             size,
             crate::texture_retry::no_wait_mapped(),
+            crate::partial_minlod::enabled(),
             |bytes| self.detile(bytes),
+            |missing| self.note_residency(missing),
         )
     }
 
@@ -1885,7 +1966,17 @@ fn staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<Staging>> {
     STAGED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     STAGED[1].fetch_add(total, std::sync::atomic::Ordering::Relaxed);
     let title_bytes = layout.size as usize;
-    let (layout, first_mip) = staging_layout(layout, crate::resource::drop_levels(&desc));
+    let dropped = crate::resource::drop_levels(&desc);
+    let meta = crate::partial_minlod::ResidencyMeta {
+        format: d.Format.0 as u32,
+        width: layout.desc.width,
+        height: layout.desc.height,
+        depth: layout.desc.depth,
+        title_mips: layout.desc.mips,
+        dropped,
+        swizzle: layout.desc.swizzle.0,
+    };
+    let (layout, first_mip) = staging_layout(layout, dropped);
     let s = Arc::new(Staging {
         buffer,
         #[cfg(feature = "diagnostics")]
@@ -1911,6 +2002,7 @@ fn staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<Staging>> {
         pooled,
         exact: std::sync::atomic::AtomicBool::new(BAKING.get()),
         host_copy,
+        meta,
     });
     map.insert(resource as usize, s.clone());
     Some(s)
@@ -1918,6 +2010,7 @@ fn staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<Staging>> {
 
 /// Shared body of [`Staging::refresh_unlocked`], separated for unit tests
 /// (ported from fxceless `83a5593b` / PR #1392, gated by `fallback_mapped`).
+#[cfg(test)]
 fn refresh_unlocked_with(
     memory: *const u8,
     last: &mut Last,
@@ -1925,7 +2018,21 @@ fn refresh_unlocked_with(
     fallback_mapped: bool,
     detile: impl FnOnce(&[u8]),
 ) -> usize {
+    refresh_unlocked_with_residency(memory, last, size, fallback_mapped, false, detile, |_| {})
+}
+
+fn refresh_unlocked_with_residency(
+    memory: *const u8,
+    last: &mut Last,
+    size: usize,
+    fallback_mapped: bool,
+    track_residency: bool,
+    detile: impl FnOnce(&[u8]),
+    on_residency: impl FnOnce(&[(u64, u64)]),
+) -> usize {
     use std::sync::atomic::Ordering::Relaxed;
+    let mut missing = Vec::new();
+    let mut report_residency = false;
     let read = with_read(size, |read| {
         if crate::host::read_into(memory, read) {
             let hash = blake3::hash(read);
@@ -1934,18 +2041,24 @@ fn refresh_unlocked_with(
                 last.hash = Some(hash);
                 detile(read);
             }
+            report_residency = track_residency;
             return true;
         }
         // If the staging buffer was never filled, a partly mapped streamed
         // texture would otherwise stay all zeros when `no_wait()` misses the
         // remap lock. Read mapped pages via `copy_mapped` instead.
         if fallback_mapped && last.hash.is_none() {
-            crate::host::copy_mapped(read.as_mut_ptr(), memory, size, false);
+            if track_residency {
+                crate::host::copy_mapped_residency(read.as_mut_ptr(), memory, size, &mut missing);
+            } else {
+                crate::host::copy_mapped(read.as_mut_ptr(), memory, size, false);
+            }
             if read.iter().any(|&b| b != 0) {
                 last.hash = Some(blake3::hash(read));
                 last.full_hash = None;
                 last.partial = Some(crate::frame::current());
                 detile(read);
+                report_residency = track_residency;
                 crate::texture_retry::NO_WAIT_FALLBACK[0].fetch_add(1, Relaxed);
                 return true;
             }
@@ -1953,6 +2066,9 @@ fn refresh_unlocked_with(
         }
         false
     });
+    if report_residency {
+        on_residency(&missing);
+    }
     if read {
         UNLOCKED[0].fetch_add(1, Relaxed);
         size

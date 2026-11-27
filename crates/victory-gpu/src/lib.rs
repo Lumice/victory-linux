@@ -64,6 +64,8 @@ pub mod list;
 pub mod object;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod page_writes;
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) mod partial_minlod;
 pub mod pipeline;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod pipeline_wait;

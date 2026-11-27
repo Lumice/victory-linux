@@ -160,6 +160,8 @@ pub(crate) enum PublishSource {
     DrawList,
     /// Newly created title-filled host texture held back until prior work retires.
     NewTexture,
+    /// Residency-aware mip clamp update (`VICTORY_TEXTURE_PARTIAL_MINLOD=1`).
+    Residency,
 }
 
 /// Operation deferred on a single shader-visible descriptor slot until a GPU
@@ -514,7 +516,8 @@ pub(crate) static PLACEMENT_AVOIDED_NULL: [AtomicU64; 2] = [const { AtomicU64::n
 /// - `[5]`: unmakes deferred (`unmake_stale` + `texture_slot_gone`)
 /// - `[6]`: deferred unmakes applied after fence retired
 /// - `[7]`: deferred unmakes cancelled/skipped (replaced or remapped)
-pub(crate) static SHOW_LATER: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// - `[8]`: residency mip-clamp publishes deferred behind upload fence
+pub(crate) static SHOW_LATER: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 
 /// Records one `VICTORY_KEEP_SHOWN` rewrite decision.
 pub(crate) fn note_rewritten(kin: Kin, kept: bool) {
