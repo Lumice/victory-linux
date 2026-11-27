@@ -878,6 +878,35 @@ pub(crate) fn with_shader_paired_lds_sync<R>(on: bool, f: impl FnOnce() -> R) ->
     r
 }
 
+/// `v_writelane_b32` writes its lane whatever EXEC holds, as RDNA 2 ISA §12.12 (opcode 865)
+/// says ("Ignores exec mask"); without the switch the lowering keeps the lane's old value
+/// where the lane is outside EXEC. `VICTORY_WRITELANE_ALL=1`: on; off by default so legacy
+/// output is unchanged.
+///
+/// Part of the translation: `build.rs` hashes `VICTORY_WRITELANE_ALL` into
+/// [`translation_fingerprint`].
+pub fn shader_writelane_all() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_WRITELANE_ALL.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WRITELANE_ALL").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_WRITELANE_ALL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_shader_writelane_all<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let prev = TEST_WRITELANE_ALL.replace(Some(on));
+    let r = f();
+    TEST_WRITELANE_ALL.set(prev);
+    r
+}
+
 /// Everything a translation depends on besides the container: the
 /// translator's own source (hashed at build time), the value of every
 /// `VICTORY_*` switch it reads, the host facts the device hands it (widest

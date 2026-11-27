@@ -1165,7 +1165,7 @@ fn an_allocation_in_units_of_a_size_is_the_idiom() {
     assert!(idiom(&program(2)).is_err(), "the count as the base");
 }
 
-// ---- VICTORY_PAIRED_LDS_SYNC ----
+// ---- VICTORY_PAIRED_LDS_SYNC and VICTORY_WRITELANE_ALL ----
 
 /// The `CS_GenerateShadowMasks_HairOnly` (`0a5ecfee6b79e13b`) shape: every lane writes 7 to
 /// its LDS dword; lanes 0-15 then write 100 + n to theirs under `s_and_saveexec_b64` (a
@@ -1233,4 +1233,67 @@ fn paired_lds_sync_leaves_groups_of_several_waves_alone() {
     let on = paired_lds_sync(true, 128);
     assert_eq!(on.inspect.barrier_modes, off.inspect.barrier_modes);
     assert_eq!(on.dxil, off.dxil);
+}
+
+/// `v_writelane_b32 v6, s1, 45` while EXEC holds only the lanes below s0, in the paired form.
+/// The ISA (§12.12, opcode 865) writes the lane whatever EXEC holds; legacy lowering kept
+/// lane 45's old value when it was outside EXEC. With `narrow` unset EXEC is full and the
+/// switch changes nothing.
+fn write_lane(narrow: bool) -> Vec<u32> {
+    let mut w = vec![vop1(0x01, 6, v(0))]; // v_mov_b32 v6, v0
+    if narrow {
+        w.extend([
+            vopc(0xC4, 0, 0),    // v_cmp_gt_u32 vcc, s0, v0
+            sop1(0x24, 12, VCC), // s_and_saveexec_b64 s[12:13], vcc
+        ]);
+    }
+    w.extend(vop3(0x361, 6, 1, k(45))); // v_writelane_b32 v6, s1, 45
+    if narrow {
+        w.push(sop1(0x04, EXEC, 12)); // s_mov_b64 exec, s[12:13]
+    }
+    w.extend(stores([6, 6, 6, 6]));
+    w
+}
+
+#[test]
+fn writelane_ignores_exec_with_the_switch() {
+    let lower_it = |narrow: bool, on: bool| {
+        let native = native_with(&write_lane(narrow), true, 64, 0);
+        super::with_shader_writelane_all(on, || paired(&native))
+    };
+    let (off, on) = (lower_it(true, false), lower_it(true, true));
+    assert_ne!(off.dxil, on.dxil, "the guard on lane 45's write is gone");
+    assert_eq!(lower_it(false, false).dxil, lower_it(false, true).dxil, "full EXEC: no guard to drop");
+    // the console: lane 45 takes s1 even though only lanes below s0 = 16 are in EXEC
+    let s1 = 0xABCD_1234;
+    let want: Vec<u32> = (0..64).flat_map(|n| [if n == 45 { s1 } else { n }; 4]).collect();
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(got) = run_paired(&on, [16, s1, 0, 0], 256) else { return };
+    same_as_console(&got, &want);
+    eprintln!("ran on the hardware device: v_writelane_b32 to a lane outside EXEC");
+}
+
+/// The same outside the paired form: a console wave32 program on a 32-lane host.
+#[test]
+fn writelane_ignores_exec_in_wave32_too() {
+    let mut w = vec![
+        vop1(0x01, 6, v(0)),  // v_mov_b32 v6, v0
+        vopc(0xC4, 0, 0),     // v_cmp_gt_u32 vcc_lo, s0, v0
+        sop1(0x3C, 12, VCC),  // s_and_saveexec_b32 s12, vcc_lo
+    ];
+    w.extend(vop3(0x361, 6, 1, k(20))); // v_writelane_b32 v6, s1, 20
+    w.push(sop1(0x03, EXEC, 12)); // s_mov_b32 exec_lo, s12
+    w.extend(stores([6, 6, 6, 6]));
+    let native = native_with(&w, false, 32, 0);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let bytes = crate::dxbc::build(&[]);
+    let c = super::Container::parse(&bytes).expect("container");
+    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    let off = super::with_shader_writelane_all(false, || super::emit(&c, &native, &p, &st, &io, &res));
+    let on = super::with_shader_writelane_all(true, || super::emit(&c, &native, &p, &st, &io, &res));
+    lower::TEST_HOST_WAVE.set(was);
+    assert_ne!(off.expect("off").dxil, on.expect("on").dxil);
 }

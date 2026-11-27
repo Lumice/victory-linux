@@ -11405,7 +11405,10 @@ impl<'a> Lower<'a> {
                 };
                 let is = self.s.m.cmp(c, pred::EQ, me, lane);
                 let r = self.s.m.select(c, is, a, old);
-                int(self, r)
+                // RDNA 2 ISA §12.12, opcode 865: "Ignores exec mask" (VICTORY_WRITELANE_ALL=1;
+                // the lane outside EXEC kept its old value before).
+                let g = if super::shader_writelane_all() { None } else { guard };
+                self.write_i(inst, r, g)
             }
             "v_readfirstlane_b32"
                 if inst
