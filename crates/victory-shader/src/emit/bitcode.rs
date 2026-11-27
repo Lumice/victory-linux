@@ -436,6 +436,27 @@ impl Module {
         n
     }
 
+    /// The constant second arguments of every call to `name` (a `dx.op.barrier`'s mode), in
+    /// block order; a call whose argument is not a constant gives `u32::MAX`.
+    #[cfg(test)]
+    pub(crate) fn call_modes(&self, name: &str) -> Vec<u32> {
+        let Some(&fid) = self.func_ids.get(name) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for b in &self.blocks {
+            for &id in &b.body {
+                if let Op::Call(f, ref args) = self.insts[id as usize].op
+                    && f == fid
+                {
+                    let mode = args.get(1).and_then(|&a| self.int_value(a));
+                    out.push(mode.map_or(u32::MAX, |m| m as u32));
+                }
+            }
+        }
+        out
+    }
+
     /// Constant-evaluates a tiny integer bit expression (`Const::Int`, `And`, `LShr`)
     /// as emitted by `half_src` for inline/literal f16 constants.
     fn const_u32_expr(&self, v: V, depth: u8) -> Option<u32> {
