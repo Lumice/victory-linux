@@ -324,9 +324,10 @@ fn cut(this: This, wait: ValueWait) {
     }
     let Some(fresh) = fresh_list() else {
         // shortcut: without a new host list the wait stands before the part
-        // it was recorded in. Close gather/segments so later records do not
-        // join an open pass from before the wait.
-        current.gather_close_reason(crate::segment_hazard::CloseReason::TitleSync);
+        // it was recorded in. Close open segment passes so later records do not
+        // join an open pass from before the wait, without disabling prelude
+        // gathering.
+        current.segments_close_reason(crate::segment_hazard::CloseReason::TitleSync);
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| tracing::warn!("no host list for the part after a wait: the wait moves to the part's start"));
         list.gate.push(wait);
@@ -786,7 +787,8 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
         }
         if !host.is_empty() {
-            let has_global_uav = host.iter().any(|b| b.kind == 2 && b.first.is_null());
+            let has_global_uav = crate::indirect::segment_sync().tracks_writes()
+                && host.iter().any(|b| b.kind == 2 && b.first.is_null());
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
             const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
             // SAFETY: the same layout; borrowed resource pointers, never
@@ -894,7 +896,7 @@ extern "system" fn copy_buffer_region(
         && let Some(to) = buffer_range(dst, dst_offset, len)
         && let Some(from) = buffer_range(src, src_offset, len)
     {
-        list.gather_close_reason(crate::segment_hazard::CloseReason::CopyOrWrite);
+        list.segments_close_reason(crate::segment_hazard::CloseReason::CopyOrWrite);
         list.defer_copy(to, from, len as usize);
     }
     #[cfg(not(windows))]
@@ -999,7 +1001,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             crate::resource::buffer_bytes(dst),
             crate::resource::buffer_bytes(src),
         ) {
-            list.gather_close_reason(crate::segment_hazard::CloseReason::CopyOrWrite);
+            list.segments_close_reason(crate::segment_hazard::CloseReason::CopyOrWrite);
             list.defer_copy(to, from, a.min(b) as usize);
         }
     }
@@ -1083,7 +1085,7 @@ extern "system" fn copy_texture_region(
             return;
         };
         let Some(to) = crate::resource::host_resource(dst.resource) else {
-            list.gather_close_reason(crate::segment_hazard::CloseReason::CopyOrWrite);
+            list.segments_close_reason(crate::segment_hazard::CloseReason::CopyOrWrite);
             // Texture to buffer: a read back. The list copies the texels
             // into a host buffer of ours; once it has run they go to the
             // title's buffer (`HostList::defer_read_back`).
@@ -1507,7 +1509,7 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
         && dst != 0
         && src != 0
     {
-        list.gather_close_reason(crate::segment_hazard::CloseReason::CopyOrWrite);
+        list.segments_close_reason(crate::segment_hazard::CloseReason::CopyOrWrite);
         let len = len as usize;
         list.defer(move || {
             if crate::texture::committed(src as *const u8, len)
@@ -1580,7 +1582,7 @@ extern "system" fn resolve_queries(
     if count > 0
         && let Some(list) = host_list(this)
     {
-        list.gather_close_reason(crate::segment_hazard::CloseReason::CopyOrWrite);
+        list.segments_close_reason(crate::segment_hazard::CloseReason::CopyOrWrite);
     }
     for i in 0..u64::from(count) {
         // Wider results are written as 8-byte pieces.
@@ -2173,7 +2175,7 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
     }
     #[cfg(windows)]
     if let Some(list) = host_list(this) {
-        list.gather_close_reason(crate::segment_hazard::CloseReason::TitleSync);
+        list.segments_close_reason(crate::segment_hazard::CloseReason::TitleSync);
     }
     VALUE_WAITS
         .lock()
@@ -2233,7 +2235,7 @@ extern "system" fn write32(this: This, address: u64, value: u32, _flush: u32, _f
     if address != 0
         && let Some(list) = host_list(this)
     {
-        list.gather_close_reason(crate::segment_hazard::CloseReason::CopyOrWrite);
+        list.segments_close_reason(crate::segment_hazard::CloseReason::CopyOrWrite);
     }
     defer_write(this, address, Written::Value(u64::from(value)), 4);
     value_written(this, address, u64::from(value));
@@ -2252,7 +2254,7 @@ extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, fl
     {
         match what {
             Written::Value(_) => {
-                list.gather_close_reason(crate::segment_hazard::CloseReason::CopyOrWrite);
+                list.segments_close_reason(crate::segment_hazard::CloseReason::CopyOrWrite);
             }
             Written::GpuTimestamp | Written::SystemTimestamp => {
                 list.segments_note_title_write(

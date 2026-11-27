@@ -6835,36 +6835,41 @@ impl HostList {
     /// what is about to be recorded may write arguments. Also ends any open
     /// mid-list segment and attributes the closure to `reason`.
     pub(crate) fn gather_close_reason(&self, reason: crate::segment_hazard::CloseReason) {
-        let mut gather = self.gather.lock().unwrap_or_else(|e| e.into_inner());
-        gather.closed = true;
-        let n = gather.segments.open.len();
-        gather.segments.open.clear();
-        crate::segment_hazard::record_closure(reason, n);
+        let mut guard = self.gather.lock().unwrap_or_else(|e| e.into_inner());
+        let gather = &mut *guard;
+        crate::segment_hazard::close_prelude_and_segments(
+            &mut gather.closed,
+            &mut gather.segments.open,
+            reason,
+        );
     }
 
     /// Closes all currently open mid-list segment passes for `reason` without
     /// disabling prelude gathering (`gather.closed` stays unchanged so initial
-    /// barriers/clears before the first buffer write do not block prelude
-    /// gathering).
+    /// barriers, syncs, clears, resolves, waits, deferred copies, read-backs,
+    /// query resolves, and deferred value writes do not block prelude
+    /// gathering). No-op without locking when `gather_segments` is off.
     pub(crate) fn segments_close_reason(&self, reason: crate::segment_hazard::CloseReason) {
-        let mut gather = self.gather.lock().unwrap_or_else(|e| e.into_inner());
-        let n = gather.segments.open.len();
-        if n > 0 {
-            gather.segments.open.clear();
-            crate::segment_hazard::record_closure(reason, n);
+        if !crate::indirect::gather_segments() {
+            return;
         }
+        let mut gather = self.gather.lock().unwrap_or_else(|e| e.into_inner());
+        crate::segment_hazard::close_open_segments(true, &mut gather.segments.open, reason);
     }
 
     /// Closes only open mid-list segment passes that have outlived a dispatch.
+    /// No-op without locking when `gather_segments` is off.
     pub(crate) fn segments_close_dispatched(&self, reason: crate::segment_hazard::CloseReason) {
-        let mut gather = self.gather.lock().unwrap_or_else(|e| e.into_inner());
-        let before = gather.segments.open.len();
-        if before == 0 {
+        if !crate::indirect::gather_segments() {
             return;
         }
-        gather.segments.open.retain(|p| !p.hazard.dispatched);
-        let closed = before - gather.segments.open.len();
-        crate::segment_hazard::record_closure(reason, closed);
+        let mut gather = self.gather.lock().unwrap_or_else(|e| e.into_inner());
+        crate::segment_hazard::close_dispatched_segments(
+            true,
+            &mut gather.segments.open,
+            |p| p.hazard.dispatched,
+            reason,
+        );
     }
 
     /// [`HostList::gather_close_reason`] for a dispatch with
@@ -6876,6 +6881,9 @@ impl HostList {
 
     /// Fast check whether this list has any open mid-list segment passes.
     pub(crate) fn segments_has_open(&self) -> bool {
+        if !crate::indirect::gather_segments() {
+            return false;
+        }
         !self
             .gather
             .lock()
@@ -6897,7 +6905,9 @@ impl HostList {
     /// Clears the pending write flags after a global UAV barrier is recorded on
     /// this list.
     pub(crate) fn clear_uav_dirty(&self) {
-        self.uav_dirty.store(0, Ordering::Relaxed);
+        if crate::indirect::segment_sync().tracks_writes() {
+            self.uav_dirty.store(0, Ordering::Relaxed);
+        }
     }
 
     /// Pending write flags recorded on this list since the last global UAV
@@ -6958,7 +6968,7 @@ impl HostList {
         len: u64,
         reason: crate::segment_hazard::CloseReason,
     ) {
-        if address == 0 || len == 0 {
+        if !crate::indirect::gather_segments() || address == 0 || len == 0 {
             return;
         }
         let write = crate::segment_hazard::BufferWrite::title_range(address, len);

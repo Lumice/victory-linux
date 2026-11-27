@@ -60,6 +60,67 @@ pub(crate) fn record_closure(reason: CloseReason, closed_passes: usize) {
     }
 }
 
+/// Closes prelude gathering (`*prelude_closed = true`) and clears every open
+/// mid-list segment pass, attributing any closed passes to `reason`.
+///
+/// Only commands that can modify GPU buffer memory mid-list (compute dispatches
+/// when `VICTORY_SEGMENTS_ACROSS` is off, and store-bearing draws) should call
+/// this.
+pub(crate) fn close_prelude_and_segments<T>(
+    prelude_closed: &mut bool,
+    open: &mut Vec<T>,
+    reason: CloseReason,
+) -> usize {
+    *prelude_closed = true;
+    let n = open.len();
+    if n > 0 {
+        open.clear();
+        record_closure(reason, n);
+    }
+    n
+}
+
+/// Closes every open mid-list segment pass for `reason` without modifying
+/// prelude gathering (`gather.closed` stays untouched).
+///
+/// Returns `0` immediately when `segments_enabled` is false (segments off), so
+/// barriers, syncs, clears, resolves, waits, deferred copies, read-backs, query
+/// resolves, and deferred value writes never disable prelude gathering or take
+/// hazard closures when `VICTORY_SEGMENTS_ACROSS` / `VICTORY_GATHER_SEGMENTS`
+/// are off.
+pub(crate) fn close_open_segments<T>(
+    segments_enabled: bool,
+    open: &mut Vec<T>,
+    reason: CloseReason,
+) -> usize {
+    if !segments_enabled || open.is_empty() {
+        return 0;
+    }
+    let n = open.len();
+    open.clear();
+    record_closure(reason, n);
+    n
+}
+
+/// Closes only open mid-list segment passes that have outlived a compute
+/// dispatch, leaving prelude gathering untouched. Returns `0` immediately when
+/// `segments_enabled` is false.
+pub(crate) fn close_dispatched_segments<T>(
+    segments_enabled: bool,
+    open: &mut Vec<T>,
+    mut is_dispatched: impl FnMut(&T) -> bool,
+    reason: CloseReason,
+) -> usize {
+    if !segments_enabled || open.is_empty() {
+        return 0;
+    }
+    let before = open.len();
+    open.retain(|p| !is_dispatched(p));
+    let closed = before - open.len();
+    record_closure(reason, closed);
+    closed
+}
+
 /// Snapshot of closure counters in [`CloseReason`] discriminant order.
 pub(crate) fn closure_counts() -> [u64; CloseReason::COUNT] {
     std::array::from_fn(|i| CLOSURES[i].load(Ordering::Relaxed))
@@ -1442,5 +1503,92 @@ mod tests {
             Some(WriteReason::BufferStore)
         );
         assert_eq!(WriteFlags::NONE.primary_reason(), None);
+    }
+
+    #[test]
+    fn list_hazards_do_not_close_prelude_gathering_when_segments_off_or_before_dispatch() {
+        // With segments off (VICTORY_SEGMENTS_ACROSS=0 / VICTORY_GATHER_SEGMENTS=0),
+        // barriers, syncs, waits, deferred copies, read-backs, query resolves,
+        // clears, resolves, and deferred value writes must never set
+        // `prelude_closed` or record closures.
+        let mut prelude_closed = false;
+        let mut open: Vec<PassHazard> = Vec::new();
+        let before = closure_counts();
+
+        assert_eq!(close_open_segments(false, &mut open, CloseReason::TitleSync), 0);
+        assert_eq!(close_open_segments(false, &mut open, CloseReason::CopyOrWrite), 0);
+        assert_eq!(close_open_segments(false, &mut open, CloseReason::ClearOrResolve), 0);
+        assert_eq!(
+            close_dispatched_segments(false, &mut open, |p| p.dispatched, CloseReason::DrawAfterDispatch),
+            0
+        );
+        assert!(!prelude_closed, "non-shader list commands must leave prelude gathering open");
+        assert_eq!(closure_counts(), before);
+
+        // Even with segments enabled, pre-dispatch list commands (no open
+        // segment passes yet) must keep prelude gathering open.
+        assert_eq!(close_open_segments(true, &mut open, CloseReason::TitleSync), 0);
+        assert_eq!(close_open_segments(true, &mut open, CloseReason::CopyOrWrite), 0);
+        assert_eq!(close_open_segments(true, &mut open, CloseReason::ClearOrResolve), 0);
+        assert!(!prelude_closed, "pre-dispatch copies/writes/barriers must not disable prelude gathering");
+        assert_eq!(closure_counts(), before);
+
+        // Only a GPU-writing command (dispatch or store draw) closes prelude gathering.
+        assert_eq!(
+            close_prelude_and_segments(&mut prelude_closed, &mut open, CloseReason::StoreDraw),
+            0
+        );
+        assert!(prelude_closed);
+    }
+
+    #[test]
+    fn segment_hazard_closures_stay_active_when_segments_on() {
+        let mut prelude_closed = true;
+        let mut p1 = PassHazard::new(1, 0x100, (0x1000, 0x2000, 0), DISPATCH, 12);
+        p1.mark_dispatched();
+        let p2 = PassHazard::new(2, 0x200, (0x3000, 0x4000, 0), MESH, 12);
+        let mut open = vec![p1, p2];
+
+        // With segments off, close_dispatched_segments and close_open_segments are no-ops.
+        assert_eq!(
+            close_dispatched_segments(false, &mut open, |p| p.dispatched, CloseReason::DrawAfterDispatch),
+            0
+        );
+        assert_eq!(close_open_segments(false, &mut open, CloseReason::CopyOrWrite), 0);
+        assert_eq!(open.len(), 2);
+
+        // With segments on, close_dispatched_segments closes only dispatched passes.
+        let before = closure_counts();
+        assert_eq!(
+            close_dispatched_segments(true, &mut open, |p| p.dispatched, CloseReason::DrawAfterDispatch),
+            1
+        );
+        assert_eq!(open.len(), 1);
+        assert!(!open[0].dispatched);
+        assert_eq!(
+            closure_counts()[CloseReason::DrawAfterDispatch as usize],
+            before[CloseReason::DrawAfterDispatch as usize] + 1
+        );
+
+        // With segments on, CopyOrWrite / TitleSync closes remaining open passes.
+        assert_eq!(close_open_segments(true, &mut open, CloseReason::CopyOrWrite), 1);
+        assert!(open.is_empty());
+        assert_eq!(
+            closure_counts()[CloseReason::CopyOrWrite as usize],
+            before[CloseReason::CopyOrWrite as usize] + 1
+        );
+
+        // StoreDraw / DispatchPlain closes prelude and any open segment passes.
+        open.push(PassHazard::new(3, 0x300, (0x5000, 0x6000, 0), MESH, 12));
+        assert_eq!(
+            close_prelude_and_segments(&mut prelude_closed, &mut open, CloseReason::StoreDraw),
+            1
+        );
+        assert!(prelude_closed);
+        assert!(open.is_empty());
+        assert_eq!(
+            closure_counts()[CloseReason::StoreDraw as usize],
+            before[CloseReason::StoreDraw as usize] + 1
+        );
     }
 }

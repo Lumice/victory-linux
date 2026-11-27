@@ -3913,38 +3913,40 @@ impl State {
                 // the position where a batched record skipped its inline clamp:
                 // records 2..N of a segment (`Segment { recorded: false }`), or
                 // an indirect dispatch gathered into the list's prelude.
-                let skipped_inline = matches!(
-                    source,
-                    crate::indirect::GatherSource::Segment { recorded: false }
-                ) || (kind == DISPATCH
-                    && matches!(source, crate::indirect::GatherSource::Prelude));
                 let mode = crate::indirect::segment_sync();
-                let dirty_flags = list.uav_dirty_flags();
-                let sync_action = crate::segment_hazard::decide_segment_sync(
-                    mode,
-                    skipped_inline,
-                    !dirty_flags.is_empty(),
-                );
-                if sync_action.any() {
-                    if sync_action.full_clamp_emulation {
-                        crate::indirect::emit_segment_sync_full(&list.list, &scratch);
-                        list.clear_uav_dirty();
-                    } else if sync_action.uav_barrier {
-                        crate::indirect::emit_uav_barrier(&list.list);
-                        list.clear_uav_dirty();
-                    }
-                    if sync_action.reset_state {
-                        self.host_pipeline = 0;
-                        self.host_roots[1] = 0;
-                    }
-                    let dirty_reason = (mode.tracks_writes() && sync_action.uav_barrier).then(
-                        || {
-                            dirty_flags
-                                .primary_reason()
-                                .unwrap_or(crate::segment_hazard::WriteReason::Unknown)
-                        },
+                if mode != crate::segment_hazard::SegmentSync::Off {
+                    let skipped_inline = matches!(
+                        source,
+                        crate::indirect::GatherSource::Segment { recorded: false }
+                    ) || (kind == DISPATCH
+                        && matches!(source, crate::indirect::GatherSource::Prelude));
+                    let dirty_flags = list.uav_dirty_flags();
+                    let sync_action = crate::segment_hazard::decide_segment_sync(
+                        mode,
+                        skipped_inline,
+                        !dirty_flags.is_empty(),
                     );
-                    crate::segment_hazard::record_segment_sync(dirty_reason);
+                    if sync_action.any() {
+                        if sync_action.full_clamp_emulation {
+                            crate::indirect::emit_segment_sync_full(&list.list, &scratch);
+                            list.clear_uav_dirty();
+                        } else if sync_action.uav_barrier {
+                            crate::indirect::emit_uav_barrier(&list.list);
+                            list.clear_uav_dirty();
+                        }
+                        if sync_action.reset_state {
+                            self.host_pipeline = 0;
+                            self.host_roots[1] = 0;
+                        }
+                        let dirty_reason = (mode.tracks_writes() && sync_action.uav_barrier).then(
+                            || {
+                                dirty_flags
+                                    .primary_reason()
+                                    .unwrap_or(crate::segment_hazard::WriteReason::Unknown)
+                            },
+                        );
+                        crate::segment_hazard::record_segment_sync(dirty_reason);
+                    }
                 }
                 // The record's bytes are up to date when the list is
                 // submitted, as for a record clamped in the list.
