@@ -168,6 +168,7 @@ fn build_cs(body: &[u32], threads: u32, lds_bytes: u32) -> HostShader {
         outputs: Vec::new(),
         prims: Vec::new(),
         mesh_stride: 0,
+        ieee_mode: false,
     })
     .expect("lower");
 
@@ -1611,6 +1612,7 @@ fn whole_wave_f64_sum_and_cvt_f32_f64() {
         outputs: Vec::new(),
         prims: Vec::new(),
         mesh_stride: 0,
+        ieee_mode: false,
     })
     .expect("lower");
 
@@ -1744,6 +1746,7 @@ fn a_spread_dispatch_runs_each_asked_group_once() {
         outputs: Vec::new(),
         prims: Vec::new(),
         mesh_stride: 0,
+        ieee_mode: false,
     })
     .expect("lower");
     let shader = HostShader {

@@ -196,6 +196,380 @@ pub fn shader_opt() -> u32 {
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("VICTORY_SHADER_OPT").ok().as_deref()))
 }
 
+/// Idiom recovery for strict-IEEE VALU sequences (`VICTORY_SHADER_IDIOM=1`,
+/// off by default so legacy output is unchanged):
+/// - `v_div_scale_f32`..`v_div_fmas_f32`..`v_div_fixup_f32` -> single `fdiv`;
+/// - `v_min_f32`/`v_max_f32`/`v_min_f16`/`v_max_f16` -> plain DXIL `FMin`/`FMax`
+///   when the shader's RDNA2 `MODE.IEEE` bit is off (exact except `-0.0` vs `+0.0`);
+/// - `v_med3_f32`/`v_med3_f16` -> `Saturate` on `[0, 1]`, `min(max(x, lo), hi)` on
+///   constant bounds (exact including NaN), or 4-op median network;
+/// - `v_sin_f32`/`v_cos_f32` -> direct `Sin`/`Cos` when canceling `theta * INV_2PI`,
+///   or 4-op range-reduced `sin/cos((x - round_ne(x)) * 2*pi)`.
+///
+/// Part of the translation: the switch scan in `build.rs` hashes
+/// `VICTORY_SHADER_IDIOM` into [`translation_fingerprint`].
+pub fn shader_idiom() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_IDIOM.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SHADER_IDIOM").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_IDIOM: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_shader_idiom<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let prev = TEST_IDIOM.replace(Some(on));
+    let r = f();
+    TEST_IDIOM.set(prev);
+    r
+}
+
+/// LLVM 3.7 fast-math flags written on floating-point binary operations
+/// (`VICTORY_SHADER_FAST_BITS`, decimal or `0x` hex, masked to `0x1F`):
+/// - bit 0 (1): `fast` (unsafe algebra; implies all others — unsafe on NaN/Inf tests)
+/// - bit 1 (2): `nnan` (unsafe: shaders propagate/test NaNs)
+/// - bit 2 (4): `ninf` (unsafe: shaders divide by 0 / test Inf)
+/// - bit 3 (8): `nsz` (no signed zeros)
+/// - bit 4 (16): `arcp` (allow reciprocal)
+///
+/// Unset or `0` leaves legacy output unchanged. `24` (`nsz | arcp`, matching
+/// upstream `fxceless` 62a8d51e) is the safe combination that preserves NaN
+/// and infinity tests while enabling reciprocal multiplies and signed-zero
+/// simplifications when `MODE.IEEE == 0`.
+///
+/// Part of the translation: `build.rs` hashes `VICTORY_SHADER_FAST_BITS` into
+/// [`translation_fingerprint`].
+pub fn shader_fast_bits() -> u64 {
+    #[cfg(test)]
+    if let Some(bits) = TEST_FAST_BITS.get() {
+        return bits;
+    }
+    static BITS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BITS.get_or_init(|| parse_fast_bits(std::env::var("VICTORY_SHADER_FAST_BITS").ok().as_deref()))
+}
+
+fn parse_fast_bits(value: Option<&str>) -> u64 {
+    let parsed = value
+        .map(str::trim)
+        .and_then(|v| match v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")) {
+            Some(hex) => u64::from_str_radix(hex, 16).ok(),
+            None => v.parse().ok(),
+        });
+    parsed.map_or(0, |b| b & 0x1F)
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_FAST_BITS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_shader_fast_bits<R>(bits: u64, f: impl FnOnce() -> R) -> R {
+    let prev = TEST_FAST_BITS.replace(Some(bits & 0x1F));
+    let r = f();
+    TEST_FAST_BITS.set(prev);
+    r
+}
+
+/// Omit synthetic `count_iteration` loop-limit counters on loops whose trip
+/// count is provably bounded `<=` the stage's loop limit regardless of memory
+/// contents (`VICTORY_SHADER_BOUNDED_LOOPS=1`, off by default so legacy output
+/// is unchanged):
+/// - constant-step monotone integer induction loops against a constant or
+///   upper-bounded limit (no wraparound possible);
+/// - monotone 32-bit bitmask-shrinking loops (`m >>= k`, `m <<= k`,
+///   `m &= m - 1`, `m = bitset0(ff1(m), m)` -> `<= 32` iterations).
+///
+/// Part of the translation: `build.rs` hashes `VICTORY_SHADER_BOUNDED_LOOPS`
+/// into [`translation_fingerprint`].
+pub fn shader_bounded_loops() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_BOUNDED_LOOPS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_SHADER_BOUNDED_LOOPS").is_some_and(|v| v == "1")
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_BOUNDED_LOOPS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_shader_bounded_loops<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let prev = TEST_BOUNDED_LOOPS.replace(Some(on));
+    let r = f();
+    TEST_BOUNDED_LOOPS.set(prev);
+    r
+}
+
+/// Whether the host D3D12 device supports native 16-bit shader operations
+/// (`D3D12_FEATURE_DATA_D3D12_OPTIONS4::Native16BitShaderOpsSupported`).
+/// Off until the host sets it via [`set_host_native_16bit`].
+static HOST_NATIVE_16BIT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Records whether the host D3D12 device supports native 16-bit shader ops.
+/// Call once after device creation, before [`translation_fingerprint`].
+pub fn set_host_native_16bit(supported: bool) {
+    HOST_NATIVE_16BIT.store(supported, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the host D3D12 device supports native 16-bit shader operations.
+pub fn host_native_16bit() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HOST_NATIVE_16BIT.get() {
+        return on;
+    }
+    HOST_NATIVE_16BIT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Lower RDNA2 16-bit (`*_f16`, `*_u16`, `*_i16`, `*_b16`) and packed
+/// (`v_pk_*`) VALU operations directly to DXIL native `half` / `i16`
+/// instructions (`VICTORY_SHADER_NATIVE_16BIT=1`, off by default so legacy
+/// output is unchanged). Also requires [`host_native_16bit`] to be true.
+///
+/// Part of the translation: `build.rs` hashes `VICTORY_SHADER_NATIVE_16BIT`
+/// into [`translation_fingerprint`], and [`host_native_16bit`] is appended
+/// directly.
+pub fn shader_native_16bit() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_NATIVE_16BIT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_SHADER_NATIVE_16BIT").is_some_and(|v| v == "1")
+    })
+}
+
+pub(crate) fn use_native_16bit() -> bool {
+    host_native_16bit() && shader_native_16bit()
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_HOST_NATIVE_16BIT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_NATIVE_16BIT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_native_16bit<R>(host: bool, switch: bool, f: impl FnOnce() -> R) -> R {
+    let prev_host = TEST_HOST_NATIVE_16BIT.replace(Some(host));
+    let prev_sw = TEST_NATIVE_16BIT.replace(Some(switch));
+    let r = f();
+    TEST_HOST_NATIVE_16BIT.set(prev_host);
+    TEST_NATIVE_16BIT.set(prev_sw);
+    r
+}
+
+/// Vectorize uniform multi-dword buffer loads and narrow unread raw-load
+/// components in `opt::DEAD` (`VICTORY_SHADER_WIDE_SBUF`, default `0` = off):
+/// - `0` / unset: legacy per-dword loads (unchanged).
+/// - `1`: branchless, unconditionally exact vectorization: 16-byte-aligned
+///   dynamic CBV loads (`cbufferLoadLegacy` rows when `low_zero_bits(addr) >= 4`)
+///   plus `opt::narrow_raw_loads` (shrinks `rawBufferLoad` masks to the highest
+///   extracted component). Never emits unguarded wide `rawBufferLoad` because
+///   both heap SRVs and `victory-gpu` root SRVs (`bounded_root_srvs() = true`)
+///   are bounded raw views where a straddling wide load zeroes all channels on
+///   NVIDIA (`fxceless` b1d777a8).
+/// - `2`: `1` plus `getDimensions`-guarded (`bounded = true`) wide
+///   `rawBufferLoad` on multi-dword SRV loads in `smem()` and `flat()`.
+///
+/// Part of the translation: `build.rs` hashes `VICTORY_SHADER_WIDE_SBUF` into
+/// [`translation_fingerprint`].
+pub fn shader_wide_sbuf() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = TEST_WIDE_SBUF.get() {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_SHADER_WIDE_SBUF").ok().as_deref().map(str::trim) {
+        Some("1") => 1,
+        Some("2") => 2,
+        _ => 0,
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_WIDE_SBUF: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_shader_wide_sbuf<R>(mode: u8, f: impl FnOnce() -> R) -> R {
+    let prev = TEST_WIDE_SBUF.replace(Some(mode));
+    let r = f();
+    TEST_WIDE_SBUF.set(prev);
+    r
+}
+
+/// Guard the `SLOT_FAULTS` page-miss store and `page % (MEMORY_FAULTS - 1)`
+/// modulo inside `memory()` behind `if (copy == 0 && guard)` instead of
+/// unconditionally computing the remainder and storing to the PCIe sink dword 0
+/// on every resident-page hit (`VICTORY_SHADER_COND_FAULTS=1`, off by default
+/// so legacy output is unchanged).
+///
+/// Part of the translation: `build.rs` hashes `VICTORY_SHADER_COND_FAULTS`
+/// into [`translation_fingerprint`].
+pub fn shader_cond_faults() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_COND_FAULTS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_SHADER_COND_FAULTS").is_some_and(|v| v == "1")
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_COND_FAULTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_shader_cond_faults<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let prev = TEST_COND_FAULTS.replace(Some(on));
+    let r = f();
+    TEST_COND_FAULTS.set(prev);
+    r
+}
+
+/// Scope the global UAV fence bit (`mode |= 2`) on `s_barrier` via CFG
+/// dataflow instead of forcing `AllMemoryBarrierWithGroupSync` on every
+/// `s_barrier` whenever the shader writes a UAV anywhere
+/// (`VICTORY_SHADER_SCOPED_BARRIER=1`, off by default so legacy output is
+/// unchanged).
+///
+/// An `s_barrier` keeps the global UAV fence (`1 | 2 | 8`) only when a UAV or
+/// global-memory store/atomic can reach it along some CFG path AND a UAV or
+/// global-memory access is reachable after it; otherwise it emits a pure
+/// threadgroup/LDS barrier (`1 | 8`).
+///
+/// Part of the translation: `build.rs` hashes `VICTORY_SHADER_SCOPED_BARRIER`
+/// into [`translation_fingerprint`].
+pub fn shader_scoped_barrier() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_SCOPED_BARRIER.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_SHADER_SCOPED_BARRIER").is_some_and(|v| v == "1")
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_SCOPED_BARRIER: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_shader_scoped_barrier<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let prev = TEST_SCOPED_BARRIER.replace(Some(on));
+    let r = f();
+    TEST_SCOPED_BARRIER.set(prev);
+    r
+}
+
+/// Shrink embedded `s_getpc_b64` constant tables (`param == CODE`) to the
+/// actually referenced dword subrange (`VICTORY_SHADER_CODE_TABLE=1`, off by
+/// default so legacy output is unchanged):
+/// - computes the minimum referenced byte offset through `code_join` phis so
+///   joined table addresses do not copy 16–18 KiB of leading machine code;
+/// - trims unreachable trailing `s_code_end` padding and bounds dynamic
+///   indices via interval/known-bits analysis (splitting disjoint clusters if
+///   separated by a large gap, and dropping redundant index clamps when
+///   in-bounds is proven);
+/// - folds constant-offset table reads directly to immediates and marks
+///   remaining constant globals `unnamed_addr` (matching DXC), keeping every
+///   table well below NVIDIA's 16 KiB constant-bank promotion limit.
+///
+/// Part of the translation: `build.rs` hashes `VICTORY_SHADER_CODE_TABLE`
+/// into [`translation_fingerprint`].
+pub fn shader_code_table() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_CODE_TABLE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_SHADER_CODE_TABLE").is_some_and(|v| v == "1")
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_CODE_TABLE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_shader_code_table<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let prev = TEST_CODE_TABLE.replace(Some(on));
+    let r = f();
+    TEST_CODE_TABLE.set(prev);
+    r
+}
+
+/// Wave64-on-wave32 barrier reductions (`VICTORY_SHADER_WAVE64`, default `0` = off):
+/// - `0` / unset: legacy output (unchanged).
+/// - `barrier` (or `1`): provably exact wave64-on-wave32 barrier reductions:
+///   1) coalesce back-to-back 2-dword `exchange_halves` pairs in
+///      `v_readfirstlane_b32` (`has` + `mine`) and `float64::sum64` (`lo` + `hi`)
+///      into one 4-dword exchange;
+///   2) double-buffer (ping-pong) inline `exchange_halves`,
+///      `exchange_halves_pair`, and `v_readlane_b32` slots across two 4-dword
+///      banks per console wave (when within the 8192-dword TGSM limit),
+///      eliminating the trailing `group_sync` of every inline exchange;
+///   3) forward CFG dataflow for `split_lds` pre-`ds_*` barriers, omitting
+///      barriers when LDS is `Clean`, on Read-After-Read (`ds_read*`), on
+///      consecutive writes proven single-thread (`WritesSingleThread(t)`), and
+///      on consecutive writes proven cross-thread dword-disjoint over the
+///      threadgroup (`WritesDisjoint`).
+///
+/// Part of the translation: `build.rs` hashes `VICTORY_SHADER_WAVE64` into
+/// [`translation_fingerprint`].
+pub fn shader_wave64() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = TEST_WAVE64.get() {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        match std::env::var("VICTORY_SHADER_WAVE64")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+        {
+            Some("1") | Some("barrier") => 1,
+            _ => 0,
+        }
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_WAVE64: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_shader_wave64<R>(mode: u8, f: impl FnOnce() -> R) -> R {
+    let prev = TEST_WAVE64.replace(Some(mode));
+    let r = f();
+    TEST_WAVE64.set(prev);
+    r
+}
+
 /// Everything a translation depends on besides the container: the
 /// translator's own source (hashed at build time), the value of every
 /// `VICTORY_*` switch it reads, the host facts the device hands it (widest
@@ -216,6 +590,7 @@ pub fn translation_fingerprint() -> Vec<u8> {
         out.push(0);
     }
     out.extend_from_slice(&lower::host_max_wave().to_le_bytes());
+    out.push(u8::from(host_native_16bit()));
     out.extend_from_slice(&shader::view_heap_limit().to_le_bytes());
     out.extend_from_slice(&loop_limit().to_le_bytes());
     out.push(group_sync());
@@ -987,6 +1362,10 @@ fn emit_program(
         }
         _ => 0,
     };
+    let ieee_mode = c
+        .part(FourCC::DXIL)
+        .and_then(|p| crate::native::float_mode_of(p.data, native.stage))
+        .is_some_and(|m| m & (1 << 9) != 0);
     let l = lower::lower(&lower::Parts {
         native,
         p,
@@ -997,6 +1376,7 @@ fn emit_program(
         outputs,
         prims,
         mesh_stride,
+        ieee_mode,
     })?;
     let wave_size = l.wave_size;
     let shader = HostShader {
@@ -1675,6 +2055,7 @@ mod tests {
             outputs: Vec::new(),
             prims: Vec::new(),
             mesh_stride: 0,
+            ieee_mode: false,
         })
         .unwrap();
         let mut dxil = l.dxil;
@@ -2620,6 +3001,7 @@ mod barycentric_tests {
                 outputs: Vec::new(),
                 prims: Vec::new(),
                 mesh_stride: 0,
+                ieee_mode: false,
             })
             .expect("lower")
         };
@@ -2633,5 +3015,132 @@ mod barycentric_tests {
             !without_gid.user_data.iter().any(|u| u.root == spread),
             "compute shader without GroupId(0) must not request USER_DISPATCH_SPREAD"
         );
+    }
+
+    #[test]
+    fn code_table_option_trims_joined_table_and_trailing_padding() {
+        use crate::native::{ComputeIo, RootParam};
+        use crate::{ResourceType, UsedResource};
+        assert!(
+            env!("VICTORY_SHADER_SWITCHES")
+                .split(',')
+                .any(|s| s == "VICTORY_SHADER_CODE_TABLE"),
+            "VICTORY_SHADER_CODE_TABLE must be in translation_fingerprint switches"
+        );
+        // Compute shader with 128 bytes of leading NOPs, then a `code_join` phi
+        // merging two `s_getpc_b64 + const_offset` paths into a dynamic load from
+        // an 8-dword embedded constant table followed by 16 trailing `s_code_end`
+        // dwords (same shape as CS_InterpolateStrands / CS_ReconstructRaymarchClassified).
+        let mut words: Vec<u32> = vec![0xBF80_0000; 32]; // 32 x s_nop 0 (128 bytes of leading code)
+        let getpc_idx = words.len();
+        words.extend_from_slice(&[
+            0xBE82_1F00,                                            // s_getpc_b64 s[2:3]
+            0x8002_FF02,                                            // s_add_u32 s2, s2, lit
+            0,                                                      // literal: byte delta to table (patched below)
+            0x8203_8003,                                            // s_addc_u32 s3, s3, 0
+            0xBE80_0000 | (5 << 16) | (0x03 << 8) | 0x80,           // s_mov_b32 s5, 0
+            (0x3D << 26) | (0x02 << 18) | (8 << 6) | (4 >> 1),      // s_load_dwordx4 s[8:11], s[4:5], 0
+            125 << 25,
+            0x3602_0087,                                            // v_and_b32 v1, 7, v0
+            0x3402_0282,                                            // v_lshlrev_b32 v1, 2, v1
+            0x360C_0083,                                            // v_and_b32 v6, 3, v0
+            0x340C_0C82,                                            // v_lshlrev_b32 v6, 2, v6
+            0xBF06_8006,                                            // s_cmp_eq_u32 s6, 0
+            0xBF85_0005,                                            // s_cbranch_scc1 +5 (to second path)
+            0xD70F_0402,                                            // v_add_co_u32 v2, s4, v1, s2
+            0x0000_0501,
+            0xD528_0403,                                            // v_add_co_ci_u32 v3, s4, 0, s3, s4
+            0x0010_0680,
+            0xBF82_0004,                                            // s_branch +4 (to join)
+            0xD70F_0402,                                            // v_add_co_u32 v2, s4, v6, s2
+            0x0000_0506,
+            0xD528_0403,                                            // v_add_co_ci_u32 v3, s4, 0, s3, s4
+            0x0010_0680,
+            0xDC30_8000,                                            // global_load_dword v4, v[2:3], null
+            0x047D_0002,
+            0x340A_0082,                                            // v_lshlrev_b32 v5, 2, v0
+            0xBF8C_C07F,                                            // s_waitcnt lgkmcnt(0)
+            (0x38 << 26) | (0x1C << 18) | (1 << 12),                // buffer_store_dword v4, v5, s[8:11], 0 offen
+            (0x80 << 24) | ((8 >> 2) << 16) | (4 << 8) | 5,
+            S_ENDPGM,
+        ]);
+        // Fix up the exact byte delta from after s_getpc_b64 to the table start.
+        let after_getpc_bytes = (getpc_idx + 1) * 4;
+        let table_start_bytes = words.len() * 4;
+        words[getpc_idx + 2] = (table_start_bytes - after_getpc_bytes) as u32;
+        // 8-dword constant table + 16 trailing s_code_end dwords.
+        for k in 0..8u32 {
+            words.push(0x1111_0000 + k);
+        }
+        words.extend(std::iter::repeat_n(0xBF9F_0000u32, 16));
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 4,
+                slot: 0,
+            }],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 0,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: (6 << 1) | (1 << 7),
+                threads: [64, 1, 1],
+            }),
+            code,
+        };
+        let lower_and_opt = |on: bool| {
+            with_shader_code_table(on, || {
+                let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+                let st = structure::structure(&p).expect("structure");
+                let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+                let io = io::raise(&p, &native).expect("io::raise");
+                lower::lower(&lower::Parts {
+                    native: &native,
+                    p: &p,
+                    st: &st,
+                    io: &io,
+                    res: &res,
+                    inputs: Vec::new(),
+                    outputs: Vec::new(),
+                    prims: Vec::new(),
+                    mesh_stride: 0,
+                    ieee_mode: false,
+                })
+                .expect("lower")
+            })
+        };
+        let legacy = lower_and_opt(false);
+        let trimmed = lower_and_opt(true);
+        // Legacy copies from byte 0 through all trailing s_code_end padding.
+        assert_eq!(legacy.census.priv_mem_bytes, native.code.len() as u32);
+        assert!(!legacy.all_priv_unnamed);
+        // Trimmed keeps only the 8 referenced table dwords (32 bytes) and marks unnamed_addr.
+        assert_eq!(trimmed.census.priv_mem_bytes, 8 * 4);
+        assert!(trimmed.all_priv_unnamed);
+        let empty_sig = container::signature(&[], true);
+        let bytes = crate::dxbc::build(&[(FourCC::ISG1, &empty_sig), (FourCC::OSG1, &empty_sig)]);
+        let c = Container::parse(&bytes).unwrap();
+        let host = with_shader_code_table(true, || {
+            let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+            let io = io::raise(&p, &native).unwrap();
+            emit(&c, &native, &p, &st, &io, &res).unwrap()
+        });
+        validate(&host);
     }
 }

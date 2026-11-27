@@ -29,6 +29,8 @@ pub(crate) enum Tag {
 enum TypeDef {
     Void,
     Int(u32),
+    /// A 16-bit IEEE-754 float (`half`).
+    Half,
     Float,
     /// A 64-bit float.
     Double,
@@ -58,11 +60,14 @@ struct Global {
     space: u32,
     /// An internal constant with this initialiser (a constant table).
     init: Option<u32>,
+    /// Emit `unnamed_addr` on the LLVM global (matching DXC `static const`).
+    unnamed_addr: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Const {
     Int(i64),
+    Half(u16),
     Float(u32),
     Undef,
     Aggregate(Vec<u32>),
@@ -109,6 +114,7 @@ pub(crate) enum Cast {
     FpToSi = 4,
     UiToFp = 5,
     SiToFp = 6,
+    FpTrunc = 7,
     FpExt = 8,
     Bitcast = 11,
 }
@@ -228,6 +234,18 @@ pub(crate) struct Module {
     named: Vec<(String, Vec<Md>)>,
     /// See [`Tag`]: by instruction.
     tags: HashMap<u32, Tag>,
+    /// True when the console shader runs with RDNA2 `MODE.IEEE = 1`, which
+    /// suppresses fast-math flags and float algebraic simplifications.
+    pub(crate) strict_float: bool,
+    /// True when the module uses native 16-bit types (`half` or `i16`),
+    /// switching `target datalayout` to the native 16-bit alignment layout.
+    pub(crate) native_16bit: bool,
+    /// Diagnostic metadata for [`census`]: true when wave64 compute lowering
+    /// ran two console lanes sequentially per host thread (`with_paired_lanes`).
+    pub(crate) paired: bool,
+    /// Diagnostic metadata for [`census`]: true when wave64 split-LDS mode
+    /// inserted group barriers around LDS accesses.
+    pub(crate) split_lds: bool,
 }
 
 impl Module {
@@ -246,6 +264,9 @@ impl Module {
     }
     pub fn int(&mut self, bits: u32) -> Ty {
         self.ty(TypeDef::Int(bits))
+    }
+    pub fn half(&mut self) -> Ty {
+        self.ty(TypeDef::Half)
     }
     pub fn float(&mut self) -> Ty {
         self.ty(TypeDef::Float)
@@ -290,6 +311,10 @@ impl Module {
         let t = self.int(32);
         self.int_const(t, i64::from(v as i32))
     }
+    pub fn i16(&mut self, v: u16) -> V {
+        let t = self.int(16);
+        self.int_const(t, i64::from(v as i16))
+    }
     pub fn i8(&mut self, v: u8) -> V {
         let t = self.int(8);
         self.int_const(t, i64::from(v as i8))
@@ -297,6 +322,10 @@ impl Module {
     pub fn bool(&mut self, v: bool) -> V {
         let t = self.int(1);
         self.int_const(t, -i64::from(v))
+    }
+    pub fn f16(&mut self, bits: u16) -> V {
+        let t = self.half();
+        self.constant(t, Const::Half(bits))
     }
     pub fn f32(&mut self, bits: u32) -> V {
         let t = self.float();
@@ -317,6 +346,66 @@ impl Module {
         self.constant(ty, Const::Aggregate(ids))
     }
 
+    /// A sound lower bound on the number of trailing zero bits of integer `v`
+    /// (used to prove 16-byte alignment for vectorized dynamic CBV loads).
+    pub fn low_zero_bits(&self, v: V) -> u32 {
+        self.low_zero_bits_depth(v, 6)
+    }
+
+    fn low_zero_bits_depth(&self, v: V, depth: u8) -> u32 {
+        if let Some(x) = self.int_value(v) {
+            return (x as u32).trailing_zeros();
+        }
+        if depth == 0 {
+            return 0;
+        }
+        let V::Inst(i) = v else { return 0 };
+        match self.insts[i as usize].op {
+            Op::Bin(Bin::Shl, a, b) => match self.const_u32_expr(b, 3) {
+                Some(sh) if sh < 32 => {
+                    (self.low_zero_bits_depth(a, depth - 1) + sh).min(32)
+                }
+                _ => 0,
+            },
+            Op::Bin(Bin::And, a, b) => {
+                self.low_zero_bits_depth(a, depth - 1)
+                    .max(self.low_zero_bits_depth(b, depth - 1))
+            }
+            Op::Bin(Bin::Or | Bin::Xor | Bin::Add | Bin::Sub, a, b) => {
+                self.low_zero_bits_depth(a, depth - 1)
+                    .min(self.low_zero_bits_depth(b, depth - 1))
+            }
+            Op::Bin(Bin::Mul, a, b) => {
+                (self.low_zero_bits_depth(a, depth - 1) + self.low_zero_bits_depth(b, depth - 1))
+                    .min(32)
+            }
+            Op::Select(_, t, f) => self
+                .low_zero_bits_depth(t, depth - 1)
+                .min(self.low_zero_bits_depth(f, depth - 1)),
+            _ => 0,
+        }
+    }
+
+    /// Decomposes `v` as `(Option<base>, const_offset)` by peeling one constant `Add`.
+    pub fn split_const_add(&self, v: V) -> (Option<V>, u32) {
+        if let Some(k) = self.int_value(v) {
+            return (None, k as u32);
+        }
+        if let V::Inst(i) = v
+            && let Op::Bin(Bin::Add, a, b) = self.insts[i as usize].op
+        {
+            if let Some(k) = self.int_value(b) {
+                let (base, c) = self.split_const_add(a);
+                return (base, c.wrapping_add(k as u32));
+            }
+            if let Some(k) = self.int_value(a) {
+                let (base, c) = self.split_const_add(b);
+                return (base, c.wrapping_add(k as u32));
+            }
+        }
+        (Some(v), 0)
+    }
+
     /// The value of an integer constant; `None` for anything else.
     pub fn int_value(&self, v: V) -> Option<i64> {
         match v {
@@ -325,6 +414,218 @@ impl Module {
                 _ => None,
             },
             _ => None,
+        }
+    }
+
+    /// Constant-evaluates a tiny integer bit expression (`Const::Int`, `And`, `LShr`)
+    /// as emitted by `half_src` for inline/literal f16 constants.
+    fn const_u32_expr(&self, v: V, depth: u8) -> Option<u32> {
+        if let Some(x) = self.int_value(v) {
+            return Some(x as u32);
+        }
+        if depth == 0 {
+            return None;
+        }
+        let V::Inst(i) = v else { return None };
+        match self.insts[i as usize].op {
+            Op::Bin(Bin::And, a, b) => {
+                Some(self.const_u32_expr(a, depth - 1)? & self.const_u32_expr(b, depth - 1)?)
+            }
+            Op::Bin(Bin::LShr, a, b) => {
+                let sh = self.const_u32_expr(b, depth - 1)?;
+                (sh < 32).then(|| self.const_u32_expr(a, depth - 1).map(|x| x >> sh))?
+            }
+            _ => None,
+        }
+    }
+
+    /// IEEE-754 binary16 bits to binary32 bits (exact for all finite/inf/NaN).
+    pub(crate) fn f16_to_f32_bits(h: u16) -> u32 {
+        let sign = u32::from(h & 0x8000) << 16;
+        let exp = u32::from((h >> 10) & 0x1F);
+        let frac = u32::from(h & 0x03FF);
+        match exp {
+            0 if frac == 0 => sign,
+            0 => {
+                // Subnormal f16 -> normal f32.
+                let mut m = frac;
+                let mut e = 127 - 14;
+                while (m & 0x0400) == 0 {
+                    m <<= 1;
+                    e -= 1;
+                }
+                sign | (e << 23) | ((m & 0x03FF) << 13)
+            }
+            31 if frac == 0 => sign | 0x7F80_0000,
+            31 => sign | 0x7FC0_0000 | (frac << 13),
+            _ => sign | ((exp + (127 - 15)) << 23) | (frac << 13),
+        }
+    }
+
+    /// The raw bits of an f32 constant, looking through lowering-time bitcasts,
+    /// `legacyF16ToF32` of constant halves, and `abs`/`neg` modifiers.
+    pub fn float_value(&self, v: V) -> Option<u32> {
+        self.float_value_depth(v, 4)
+    }
+
+    fn float_value_depth(&self, v: V, depth: u8) -> Option<u32> {
+        match v {
+            V::Const(i) => match self.consts[i as usize] {
+                (ty, Const::Float(bits)) if self.types[ty.0 as usize] == TypeDef::Float => {
+                    Some(bits)
+                }
+                _ => None,
+            },
+            V::Inst(i) if depth > 0 => {
+                let inst = &self.insts[i as usize];
+                if self.types[inst.ty.0 as usize] != TypeDef::Float {
+                    return None;
+                }
+                match &inst.op {
+                    Op::Cast(Cast::Bitcast, inner) => self.int_value(*inner).map(|x| x as u32),
+                    Op::Bin(Bin::Sub, z, inner)
+                        if self.float_value_depth(*z, depth - 1) == Some(0x8000_0000) =>
+                    {
+                        self.float_value_depth(*inner, depth - 1)
+                            .map(|b| b ^ 0x8000_0000)
+                    }
+                    Op::Call(f, args)
+                        if self.funcs[*f as usize].name == "dx.op.unary.f32"
+                            && args.len() == 2
+                            && self.int_value(args[0]) == Some(6) =>
+                    {
+                        self.float_value_depth(args[1], depth - 1)
+                            .map(|b| b & 0x7FFF_FFFF)
+                    }
+                    Op::Call(f, args)
+                        if self.funcs[*f as usize].name == "dx.op.legacyF16ToF32"
+                            && args.len() == 2 =>
+                    {
+                        self.const_u32_expr(args[1], 3)
+                            .map(|h| Self::f16_to_f32_bits(h as u16))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// If `v` is `f32` multiplication of some value `x` by constant `bits`,
+    /// returns `Some(x)`.
+    pub fn mul_by_const_f32(&self, v: V, bits: u32) -> Option<V> {
+        let V::Inst(i) = v else { return None };
+        if self.types[self.insts[i as usize].ty.0 as usize] != TypeDef::Float {
+            return None;
+        }
+        match self.insts[i as usize].op {
+            Op::Bin(Bin::Mul, a, b) if self.float_value(b) == Some(bits) => Some(a),
+            Op::Bin(Bin::Mul, a, b) if self.float_value(a) == Some(bits) => Some(b),
+            _ => None,
+        }
+    }
+
+    /// If `v` is float negation `fsub -0.0, x`, returns `Some(x)`.
+    pub fn fneg_of(&self, v: V) -> Option<V> {
+        let V::Inst(i) = v else { return None };
+        match self.insts[i as usize].op {
+            Op::Bin(Bin::Sub, z, x) if self.float_value(z) == Some(0x8000_0000) => Some(x),
+            _ => None,
+        }
+    }
+
+    /// The raw bits of a `half` constant, looking through lowering-time bitcasts
+    /// and `abs`/`neg` modifiers.
+    pub fn half_value(&self, v: V) -> Option<u16> {
+        self.half_value_depth(v, 4)
+    }
+
+    fn half_value_depth(&self, v: V, depth: u8) -> Option<u16> {
+        match v {
+            V::Const(i) => match self.consts[i as usize] {
+                (ty, Const::Half(bits)) if self.types[ty.0 as usize] == TypeDef::Half => Some(bits),
+                _ => None,
+            },
+            V::Inst(i) if depth > 0 => {
+                let inst = &self.insts[i as usize];
+                if self.types[inst.ty.0 as usize] != TypeDef::Half {
+                    return None;
+                }
+                match &inst.op {
+                    Op::Cast(Cast::Bitcast, inner) => self.int_value(*inner).map(|x| x as u16),
+                    Op::Bin(Bin::Sub, z, inner)
+                        if self.half_value_depth(*z, depth - 1) == Some(0x8000) =>
+                    {
+                        self.half_value_depth(*inner, depth - 1)
+                            .map(|b| b ^ 0x8000)
+                    }
+                    Op::Call(f, args)
+                        if self.funcs[*f as usize].name == "dx.op.unary.f16"
+                            && args.len() == 2
+                            && self.int_value(args[0]) == Some(6) =>
+                    {
+                        self.half_value_depth(args[1], depth - 1)
+                            .map(|b| b & 0x7FFF)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// If `v` is `half` multiplication of some value `x` by constant `bits`,
+    /// returns `Some(x)`.
+    pub fn mul_by_const_f16(&self, v: V, bits: u16) -> Option<V> {
+        let V::Inst(i) = v else { return None };
+        if self.types[self.insts[i as usize].ty.0 as usize] != TypeDef::Half {
+            return None;
+        }
+        match self.insts[i as usize].op {
+            Op::Bin(Bin::Mul, a, b) if self.half_value(b) == Some(bits) => Some(a),
+            Op::Bin(Bin::Mul, a, b) if self.half_value(a) == Some(bits) => Some(b),
+            _ => None,
+        }
+    }
+
+    /// If `v` is `half` negation `fsub -0.0h, x`, returns `Some(x)`.
+    pub fn fneg_of_f16(&self, v: V) -> Option<V> {
+        let V::Inst(i) = v else { return None };
+        match self.insts[i as usize].op {
+            Op::Bin(Bin::Sub, z, x) if self.half_value(z) == Some(0x8000) => Some(x),
+            _ => None,
+        }
+    }
+
+    /// If `v` is `dx.op.unary.f16(6 /* FAbs */, x)`, returns `Some(x)`.
+    pub fn fabs_of_f16(&self, v: V) -> Option<V> {
+        let V::Inst(i) = v else { return None };
+        let Op::Call(f, ref args) = self.insts[i as usize].op else {
+            return None;
+        };
+        if self.funcs[f as usize].name == "dx.op.unary.f16"
+            && args.len() == 2
+            && self.int_value(args[0]) == Some(6)
+        {
+            Some(args[1])
+        } else {
+            None
+        }
+    }
+
+    /// If `v` is `dx.op.unary.f32(6 /* FAbs */, x)`, returns `Some(x)`.
+    pub fn fabs_of(&self, v: V) -> Option<V> {
+        let V::Inst(i) = v else { return None };
+        let Op::Call(f, ref args) = self.insts[i as usize].op else {
+            return None;
+        };
+        if self.funcs[f as usize].name == "dx.op.unary.f32"
+            && args.len() == 2
+            && self.int_value(args[0]) == Some(6)
+        {
+            Some(args[1])
+        } else {
+            None
         }
     }
 
@@ -370,6 +671,7 @@ impl Module {
             ptr,
             space,
             init: None,
+            unnamed_addr: false,
         });
         V::Global(self.globals.len() as u32 - 1)
     }
@@ -385,6 +687,23 @@ impl Module {
             self.globals[n as usize].init = Some(i);
         }
         g
+    }
+
+    /// An internal `unnamed_addr` constant global (matching DXC `static const`).
+    pub fn constant_global_unnamed(&mut self, name: &str, init: V) -> V {
+        let g = self.constant_global(name, init);
+        if let V::Global(n) = g {
+            self.globals[n as usize].unnamed_addr = true;
+        }
+        g
+    }
+
+    #[cfg(test)]
+    pub(crate) fn all_priv_unnamed(&self) -> bool {
+        self.globals
+            .iter()
+            .filter(|g| g.space == 0)
+            .all(|g| g.unnamed_addr)
     }
 
     /// Notes what instruction `v` is for (see [`Tag`]); only when modules
@@ -592,6 +911,7 @@ impl Module {
         for t in &self.types {
             match t {
                 TypeDef::Void => w.record(2, &[]),
+                TypeDef::Half => w.record(10, &[]),
                 TypeDef::Float => w.record(3, &[]),
                 TypeDef::Double => w.record(4, &[]),
                 TypeDef::Int(b) => w.record(7, &[u64::from(*b)]),
@@ -618,32 +938,52 @@ impl Module {
         w.exit();
 
         w.record(2, &chars("dxil-ms-dx"));
-        w.record(
-            3,
-            &chars(
-                "e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64",
-            ),
-        );
+        let datalayout = if self.native_16bit {
+            "e-m:e-p:32:32-i1:32-i8:8-i16:16-i32:32-i64:64-f16:16-f32:32-f64:64-n8:16:32:64"
+        } else {
+            "e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64"
+        };
+        w.record(3, &chars(datalayout));
         let first_const = (self.globals.len() + self.funcs.len()) as u64;
         for g in &self.globals {
             // [type, address space << 2 | explicit type | constant, init id
             // + 1, linkage (external 0, internal 3), log2 alignment + 1,
-            // section]
+            // section, (visibility, threadlocal, unnamed_addr, ext_init, dll, comdat)]
             let (constant, init, linkage) = match g.init {
                 Some(i) => (1, first_const + u64::from(i) + 1, 3),
                 None => (0, 0, 0),
             };
-            w.record(
-                7,
-                &[
-                    u64::from(g.ty.0),
-                    u64::from(g.space) << 2 | 2 | constant,
-                    init,
-                    linkage,
-                    3,
-                    0,
-                ],
-            );
+            if g.unnamed_addr {
+                w.record(
+                    7,
+                    &[
+                        u64::from(g.ty.0),
+                        u64::from(g.space) << 2 | 2 | constant,
+                        init,
+                        linkage,
+                        3,
+                        0,
+                        0,
+                        0,
+                        1,
+                        0,
+                        0,
+                        0,
+                    ],
+                );
+            } else {
+                w.record(
+                    7,
+                    &[
+                        u64::from(g.ty.0),
+                        u64::from(g.space) << 2 | 2 | constant,
+                        init,
+                        linkage,
+                        3,
+                        0,
+                    ],
+                );
+            }
         }
         for f in &self.funcs {
             // [type, cc, isproto, linkage, paramattr, align, section,
@@ -684,6 +1024,7 @@ impl Module {
             match c {
                 Const::Undef => w.record(3, &[]),
                 Const::Int(v) => w.record(4, &[signed(*v)]),
+                Const::Half(bits) => w.record(6, &[u64::from(*bits)]),
                 Const::Float(bits) => w.record(6, &[u64::from(*bits)]),
                 Const::Aggregate(ids) => {
                     let r: Vec<u64> = ids.iter().map(|&i| const_id(i)).collect();
@@ -836,6 +1177,11 @@ impl Module {
         }
         w.exit();
 
+        let fast_bits = if self.strict_float {
+            0
+        } else {
+            super::shader_fast_bits()
+        };
         w.enter(FUNCTION_BLOCK, 4);
         w.record(1, &[layout.len() as u64]);
         let mut inst_id = base;
@@ -850,6 +1196,16 @@ impl Module {
                     u64::from(inst_id - a)
                 };
                 match &inst.op {
+                    Op::Bin(op, a, b)
+                        if fast_bits != 0
+                            && ((self.types[inst.ty.0 as usize] == TypeDef::Float
+                                && !(*op == Bin::Sub && self.float_value(*a) == Some(0x8000_0000)))
+                                || (self.types[inst.ty.0 as usize] == TypeDef::Half
+                                    && !(*op == Bin::Sub
+                                        && self.half_value(*a) == Some(0x8000)))) =>
+                    {
+                        w.record(2, &[rel(*a), rel(*b), *op as u64, fast_bits])
+                    }
                     Op::Bin(op, a, b) => w.record(2, &[rel(*a), rel(*b), *op as u64]),
                     Op::Cast(op, v) => w.record(3, &[rel(*v), u64::from(inst.ty.0), *op as u64]),
                     Op::Cmp(p, a, b) => w.record(28, &[rel(*a), rel(*b), u64::from(*p)]),
