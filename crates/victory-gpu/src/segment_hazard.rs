@@ -11,6 +11,7 @@
 //! This module keeps the per-pass overlap/taint logic and the diagnostic
 //! counters OS-independent so unit tests execute natively on Linux hosts.
 
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Maximum disjoint tainted byte-offset ranges kept per open segment pass
@@ -300,6 +301,171 @@ pub(crate) fn should_sample_check(stride: u64, counter: &AtomicU64) -> bool {
     }
 }
 
+/// Optional synchronization/state emulation (`VICTORY_SEGMENT_SYNC`) inserted
+/// at the position where an inline indirect clamp was skipped by segment or
+/// dispatch gathering (`GatherSource::Segment { recorded: false }`, or
+/// `GatherSource::Prelude` for an indirect dispatch).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SegmentSync {
+    /// Default: no extra barrier or state reset on skipped inline clamps.
+    Off,
+    /// Emit a global UAV barrier (`pResource = NULL`) before the draw/dispatch.
+    Uav,
+    /// Reset host pipeline and compute root signature tracking
+    /// (`host_pipeline = 0; host_roots[1] = 0`) so `State::bind` re-binds.
+    State,
+    /// Emit a global UAV barrier and reset host pipeline / compute root state.
+    Both,
+    /// Emulate all GPU-visible effects of an inline clamp except `Dispatch`:
+    /// pre/post global UAV barriers + `INDIRECT_ARGUMENT <-> UNORDERED_ACCESS`
+    /// transitions on the scratch buffer + compute clamp root/PSO switch +
+    /// `host_pipeline = 0; host_roots[1] = 0`.
+    Full,
+    /// Targeted: emit a global UAV barrier only when a UAV-writing dispatch or
+    /// draw executed on this host list since the last global UAV barrier.
+    AfterWrites,
+}
+
+impl SegmentSync {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            SegmentSync::Off => "off",
+            SegmentSync::Uav => "uav",
+            SegmentSync::State => "state",
+            SegmentSync::Both => "both",
+            SegmentSync::Full => "full",
+            SegmentSync::AfterWrites => "after_writes",
+        }
+    }
+}
+
+/// Parses `VICTORY_SEGMENT_SYNC`. Returns `Err(trimmed)` on an unrecognized
+/// value so the caller can warn and fall back to [`SegmentSync::Off`].
+pub(crate) fn parse_segment_sync(value: Option<&str>) -> Result<SegmentSync, &str> {
+    let Some(raw) = value else {
+        return Ok(SegmentSync::Off);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed == "0"
+        || trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("none")
+    {
+        Ok(SegmentSync::Off)
+    } else if trimmed.eq_ignore_ascii_case("uav") {
+        Ok(SegmentSync::Uav)
+    } else if trimmed.eq_ignore_ascii_case("state") {
+        Ok(SegmentSync::State)
+    } else if trimmed.eq_ignore_ascii_case("both") {
+        Ok(SegmentSync::Both)
+    } else if trimmed.eq_ignore_ascii_case("full") {
+        Ok(SegmentSync::Full)
+    } else if trimmed.eq_ignore_ascii_case("after_writes") {
+        Ok(SegmentSync::AfterWrites)
+    } else {
+        Err(trimmed)
+    }
+}
+
+/// Exact actions to take at one batched indirect record site under
+/// [`SegmentSync`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SegmentSyncAction {
+    pub(crate) uav_barrier: bool,
+    pub(crate) reset_state: bool,
+    pub(crate) full_clamp_emulation: bool,
+}
+
+impl SegmentSyncAction {
+    pub(crate) fn any(self) -> bool {
+        self.uav_barrier || self.reset_state || self.full_clamp_emulation
+    }
+}
+
+/// Decides which emulation steps to emit for a batched indirect record.
+pub(crate) fn decide_segment_sync(
+    mode: SegmentSync,
+    skipped_inline: bool,
+    uav_dirty: bool,
+) -> SegmentSyncAction {
+    if !skipped_inline {
+        return SegmentSyncAction::default();
+    }
+    match mode {
+        SegmentSync::Off => SegmentSyncAction::default(),
+        SegmentSync::Uav => SegmentSyncAction {
+            uav_barrier: true,
+            ..Default::default()
+        },
+        SegmentSync::State => SegmentSyncAction {
+            reset_state: true,
+            ..Default::default()
+        },
+        SegmentSync::Both => SegmentSyncAction {
+            uav_barrier: true,
+            reset_state: true,
+            ..Default::default()
+        },
+        SegmentSync::Full => SegmentSyncAction {
+            uav_barrier: true,
+            reset_state: true,
+            full_clamp_emulation: true,
+        },
+        SegmentSync::AfterWrites => SegmentSyncAction {
+            uav_barrier: uav_dirty,
+            ..Default::default()
+        },
+    }
+}
+
+/// Total syncs inserted by `VICTORY_SEGMENT_SYNC` since process start.
+static SEGMENT_SYNCS: AtomicU64 = AtomicU64::new(0);
+/// `(total_syncs, presented_frames)` at the previous `"segments so far"` log
+/// line, for computing interval syncs/frame.
+static SEGMENT_SYNCS_SNAP: Mutex<(u64, u64)> = Mutex::new((0, 0));
+
+/// Counts one inserted segment sync.
+pub(crate) fn record_segment_sync() {
+    SEGMENT_SYNCS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Formats inserted segment sync totals and interval per-frame rate for the
+/// `"segments so far"` log line.
+pub(crate) fn format_segment_sync(mode: SegmentSync, presented: u64) -> String {
+    let total = SEGMENT_SYNCS.load(Ordering::Relaxed);
+    let mut snap = SEGMENT_SYNCS_SNAP.lock().unwrap_or_else(|e| e.into_inner());
+    let (prev_total, prev_presented) = *snap;
+    let out = format_segment_sync_rate(mode, total, prev_total, presented, prev_presented);
+    if presented > prev_presented {
+        *snap = (total, presented);
+    }
+    out
+}
+
+pub(crate) fn format_segment_sync_rate(
+    mode: SegmentSync,
+    total: u64,
+    prev_total: u64,
+    presented: u64,
+    prev_presented: u64,
+) -> String {
+    let delta_syncs = total.saturating_sub(prev_total);
+    let delta_frames = presented.saturating_sub(prev_presented);
+    let per_frame = if delta_frames > 0 {
+        delta_syncs as f64 / delta_frames as f64
+    } else if presented > 0 {
+        total as f64 / presented as f64
+    } else {
+        0.0
+    };
+    format!(
+        "segment sync ({}): {} total ({:.1}/frame)",
+        mode.as_str(),
+        total,
+        per_frame,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -532,5 +698,136 @@ mod tests {
             before[CloseReason::UavOverlap as usize] + 2
         );
         assert!(format_closures().contains("uav_overlap="));
+    }
+
+    #[test]
+    fn segment_sync_mode_parsing_accepts_all_modes_and_rejects_unknown() {
+        assert_eq!(parse_segment_sync(None), Ok(SegmentSync::Off));
+        assert_eq!(parse_segment_sync(Some("")), Ok(SegmentSync::Off));
+        assert_eq!(parse_segment_sync(Some("0")), Ok(SegmentSync::Off));
+        assert_eq!(parse_segment_sync(Some(" off ")), Ok(SegmentSync::Off));
+        assert_eq!(parse_segment_sync(Some("NONE")), Ok(SegmentSync::Off));
+        assert_eq!(parse_segment_sync(Some("uav")), Ok(SegmentSync::Uav));
+        assert_eq!(parse_segment_sync(Some(" UAV ")), Ok(SegmentSync::Uav));
+        assert_eq!(parse_segment_sync(Some("state")), Ok(SegmentSync::State));
+        assert_eq!(parse_segment_sync(Some("both")), Ok(SegmentSync::Both));
+        assert_eq!(parse_segment_sync(Some("full")), Ok(SegmentSync::Full));
+        assert_eq!(
+            parse_segment_sync(Some("after_writes")),
+            Ok(SegmentSync::AfterWrites)
+        );
+        assert_eq!(
+            parse_segment_sync(Some("AFTER_WRITES")),
+            Ok(SegmentSync::AfterWrites)
+        );
+        assert_eq!(parse_segment_sync(Some(" bogus ")), Err("bogus"));
+    }
+
+    #[test]
+    fn decide_segment_sync_matches_each_mode_and_gates_on_skipped_inline() {
+        // Non-skipped records (e.g. Segment { recorded: true } or Prelude draws) never fire.
+        for mode in [
+            SegmentSync::Off,
+            SegmentSync::Uav,
+            SegmentSync::State,
+            SegmentSync::Both,
+            SegmentSync::Full,
+            SegmentSync::AfterWrites,
+        ] {
+            assert_eq!(
+                decide_segment_sync(mode, false, true),
+                SegmentSyncAction::default()
+            );
+            assert!(!decide_segment_sync(mode, false, true).any());
+        }
+
+        assert_eq!(
+            decide_segment_sync(SegmentSync::Off, true, true),
+            SegmentSyncAction::default()
+        );
+        assert_eq!(
+            decide_segment_sync(SegmentSync::Uav, true, false),
+            SegmentSyncAction {
+                uav_barrier: true,
+                reset_state: false,
+                full_clamp_emulation: false,
+            }
+        );
+        assert_eq!(
+            decide_segment_sync(SegmentSync::State, true, false),
+            SegmentSyncAction {
+                uav_barrier: false,
+                reset_state: true,
+                full_clamp_emulation: false,
+            }
+        );
+        assert_eq!(
+            decide_segment_sync(SegmentSync::Both, true, false),
+            SegmentSyncAction {
+                uav_barrier: true,
+                reset_state: true,
+                full_clamp_emulation: false,
+            }
+        );
+        assert_eq!(
+            decide_segment_sync(SegmentSync::Full, true, false),
+            SegmentSyncAction {
+                uav_barrier: true,
+                reset_state: true,
+                full_clamp_emulation: true,
+            }
+        );
+        // Targeted after_writes fires strictly when uav_dirty is true.
+        assert_eq!(
+            decide_segment_sync(SegmentSync::AfterWrites, true, false),
+            SegmentSyncAction::default()
+        );
+        assert_eq!(
+            decide_segment_sync(SegmentSync::AfterWrites, true, true),
+            SegmentSyncAction {
+                uav_barrier: true,
+                reset_state: false,
+                full_clamp_emulation: false,
+            }
+        );
+    }
+
+    #[test]
+    fn segment_sync_rate_formatting_uses_interval_delta_with_fallbacks() {
+        // Before any frame is presented: 0.0/frame.
+        assert_eq!(
+            format_segment_sync_rate(SegmentSync::Uav, 42, 0, 0, 0),
+            "segment sync (uav): 42 total (0.0/frame)"
+        );
+        // Same frame (delta_frames == 0): falls back to total / presented.
+        assert_eq!(
+            format_segment_sync_rate(SegmentSync::State, 300, 100, 10, 10),
+            "segment sync (state): 300 total (30.0/frame)"
+        );
+        // Normal interval across frames: delta_syncs / delta_frames.
+        assert_eq!(
+            format_segment_sync_rate(SegmentSync::AfterWrites, 10_500, 5_500, 120, 100),
+            "segment sync (after_writes): 10500 total (250.0/frame)"
+        );
+
+        // Stateful global counter + snapshot advance on frame progression.
+        record_segment_sync();
+        record_segment_sync();
+        let line0 = format_segment_sync(SegmentSync::Uav, 0);
+        assert!(line0.starts_with("segment sync (uav): "));
+        assert!(line0.ends_with("(0.0/frame)"));
+        let line1 = format_segment_sync(SegmentSync::Uav, 2);
+        assert!(line1.contains("segment sync (uav): "));
+        assert!(line1.ends_with("(1.0/frame)"));
+        record_segment_sync();
+        record_segment_sync();
+        record_segment_sync();
+        record_segment_sync();
+        // Same frame (2): does not advance snapshot, falls back to total/2 = 3.0/frame.
+        let line2 = format_segment_sync(SegmentSync::Uav, 2);
+        assert!(line2.ends_with("(3.0/frame)"));
+        // Next frame (4): delta is 4 syncs over 2 frames = 2.0/frame.
+        let line3 = format_segment_sync(SegmentSync::Uav, 4);
+        assert!(line3.ends_with("(2.0/frame)"));
     }
 }

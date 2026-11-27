@@ -591,6 +591,7 @@ pub(crate) fn host() -> Option<&'static Host> {
 fn create() -> windows::core::Result<Host> {
     crate::drvwatch::start();
     crate::spread::start();
+    let _ = crate::indirect::segment_sync();
     // SAFETY: plain D3D12 object creation with valid descriptions.
     unsafe {
         // The debug layer only in builds with diagnostics.
@@ -862,6 +863,9 @@ pub(crate) struct HostList {
     /// The records its draws read from slots that its prelude fills
     /// (`crate::indirect::gather`).
     gather: Mutex<Gather>,
+    /// Whether a UAV-writing dispatch or draw executed on this host list since
+    /// the last global UAV barrier (`VICTORY_SEGMENT_SYNC=after_writes`).
+    uav_dirty: std::sync::atomic::AtomicBool,
     /// The texts of the markers `note_op` set, in order (for device-removed
     /// data without marker texts), with the host GPU range a copy reads.
     #[cfg(feature = "diagnostics")]
@@ -4106,6 +4110,7 @@ impl Host {
                 pipeline_meter: AtomicU32::new(u32::MAX),
                 meter_resolves: Mutex::default(),
                 gather: Mutex::default(),
+                uav_dirty: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(feature = "diagnostics")]
                 notes: Mutex::default(),
                 #[cfg(feature = "diagnostics")]
@@ -6410,6 +6415,7 @@ impl HostList {
             fail(format_args!("a host command list did not reset ({e})"));
         }
         self.pipeline_meter.store(u32::MAX, Ordering::Relaxed);
+        self.uav_dirty.store(false, Ordering::Relaxed);
         if crate::cardmeter::on() {
             self.meter_resolves.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
@@ -6878,6 +6884,24 @@ impl HostList {
             .is_empty()
     }
 
+    /// Marks that a UAV-writing dispatch or draw executed on this list since
+    /// the last global UAV barrier (`VICTORY_SEGMENT_SYNC=after_writes`).
+    pub(crate) fn note_uav_write(&self) {
+        self.uav_dirty.store(true, Ordering::Relaxed);
+    }
+
+    /// Clears the pending UAV-write flag after a global UAV barrier is
+    /// recorded on this list.
+    pub(crate) fn clear_uav_dirty(&self) {
+        self.uav_dirty.store(false, Ordering::Relaxed);
+    }
+
+    /// Whether a UAV-writing dispatch or draw ran on this list since the last
+    /// global UAV barrier.
+    pub(crate) fn uav_dirty(&self) -> bool {
+        self.uav_dirty.load(Ordering::Relaxed)
+    }
+
     /// Applies a compute dispatch's potential buffer writes to every open
     /// mid-list segment pass (`crate::indirect::segments_across`), closing
     /// prelude gathering, closing any pass whose gathered args overlap a write
@@ -7141,10 +7165,14 @@ impl HostList {
         let passes = SEGMENT_STATS[1].fetch_add(1, Ordering::Relaxed) + 1;
         if passes.is_power_of_two() {
             tracing::info!(
-                "segments so far (VICTORY_SEGMENTS_ACROSS): {passes} passes took {} records (records per pass is what it saves), {} found no room and were clamped alone; {}",
+                "segments so far (VICTORY_SEGMENTS_ACROSS): {passes} passes took {} records (records per pass is what it saves), {} found no room and were clamped alone; {}; {}",
                 SEGMENT_STATS[0].load(Ordering::Relaxed) + 1,
                 SEGMENT_STATS[2].load(Ordering::Relaxed),
                 crate::segment_hazard::format_closures(),
+                crate::segment_hazard::format_segment_sync(
+                    crate::indirect::segment_sync(),
+                    crate::queue::presented(),
+                ),
             );
         }
         let last = segments.open.len() - 1;

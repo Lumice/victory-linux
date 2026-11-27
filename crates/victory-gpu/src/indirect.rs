@@ -674,7 +674,12 @@ fn record_clamp_inner(
         l.ResourceBarrier(&second[skip..]);
     }
     match host {
-        Some(list) => list.end_meter_deferred(timed),
+        Some(list) => {
+            if waits {
+                list.clear_uav_dirty();
+            }
+            list.end_meter_deferred(timed);
+        }
         None => crate::cardmeter::end(l, timed),
     }
     true
@@ -1030,10 +1035,82 @@ pub(crate) fn record_segment(
         l.ResourceBarrier(&second);
     }
     match host {
-        Some(list) => list.end_meter_deferred(timed),
+        Some(list) => {
+            list.clear_uav_dirty();
+            list.end_meter_deferred(timed);
+        }
         None => crate::cardmeter::end(l, timed),
     }
     true
+}
+
+/// Active `VICTORY_SEGMENT_SYNC` mode (`off` by default). Logged once at
+/// host startup (`Host::create`) or first use.
+pub(crate) fn segment_sync() -> crate::segment_hazard::SegmentSync {
+    use crate::segment_hazard::{SegmentSync, parse_segment_sync};
+    static MODE: std::sync::OnceLock<SegmentSync> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let raw = std::env::var("VICTORY_SEGMENT_SYNC").ok();
+        match parse_segment_sync(raw.as_deref()) {
+            Ok(mode) => {
+                tracing::info!(
+                    mode = mode.as_str(),
+                    "segment sync mode (VICTORY_SEGMENT_SYNC={})",
+                    mode.as_str(),
+                );
+                mode
+            }
+            Err(bad) => {
+                tracing::warn!(
+                    value = bad,
+                    "unknown VICTORY_SEGMENT_SYNC mode; defaulting to off"
+                );
+                SegmentSync::Off
+            }
+        }
+    })
+}
+
+/// Emits a single global UAV barrier (`pResource = NULL`) on `l`.
+pub(crate) fn emit_uav_barrier(l: &ID3D12GraphicsCommandList) {
+    // SAFETY: an open list; global UAV barrier with null resource.
+    unsafe { l.ResourceBarrier(&[uav_barrier()]) };
+}
+
+/// Emulates every GPU-visible command of an inline clamp except `Dispatch`:
+/// pre-clamp `[uav_barrier, transition(scratch, INDIRECT_ARGUMENT -> UAV)]`,
+/// compute root signature + clamp PSO bind, and post-clamp
+/// `[uav_barrier, transition(scratch, UAV -> INDIRECT_ARGUMENT)]`.
+/// Leaves `scratch` in `INDIRECT_ARGUMENT`; caller must reset `host_pipeline`
+/// and `host_roots[1]`.
+pub(crate) fn emit_segment_sync_full(l: &ID3D12GraphicsCommandList, scratch: &ID3D12Resource) {
+    let first = [
+        uav_barrier(),
+        transition(
+            scratch,
+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        ),
+    ];
+    let second = [
+        uav_barrier(),
+        transition(
+            scratch,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+        ),
+    ];
+    // SAFETY: an open list; `scratch` is a live UAV-capable buffer currently in
+    // `INDIRECT_ARGUMENT` (segment or prelude scratch), restored to
+    // `INDIRECT_ARGUMENT`; `c.root` and `c.pso` are our live compute objects.
+    unsafe {
+        l.ResourceBarrier(&first);
+        if let Some(c) = clamp() {
+            l.SetComputeRootSignature(&c.root);
+            l.SetPipelineState(&c.pso);
+        }
+        l.ResourceBarrier(&second);
+    }
 }
 
 /// Since the last line: records that got no slot because they do not fit

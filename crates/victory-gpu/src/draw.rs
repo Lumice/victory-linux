@@ -2503,6 +2503,30 @@ impl State {
         crate::pipeline::host_pipeline(self.pipeline as This).is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores))
     }
 
+    /// Whether `p` may write any UAV (buffer or texture) on the GPU, for
+    /// targeted `VICTORY_SEGMENT_SYNC=after_writes` barrier tracking.
+    /// Compute pipelines also treat bindless/dynamic-index/raw-memory slots as
+    /// potential writers; graphics pipelines check explicit buffer stores and
+    /// table/root UAVs so read-only bindless mesh draws stay barrier-free.
+    fn pipeline_writes_uav(p: &HostPipeline) -> bool {
+        p.stages.iter().any(|stage| {
+            let t = stage.translated();
+            let explicit = t.stores
+                || stage
+                    .root_uavs
+                    .iter()
+                    .any(|&(slot, _)| slot != victory_shader::emit::SLOT_FAULTS)
+                || t.used.iter().any(|u| u.kind == ResourceType::Uav);
+            if explicit {
+                return true;
+            }
+            p.compute
+                && (!t.host.root_indexed_views.is_empty()
+                    || t.host.root_srvs.contains(&victory_shader::emit::SLOT_STRIDES)
+                    || t.host.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY))
+        })
+    }
+
     /// Inspects the UAVs, root UAVs, and root-indexed views bound for compute
     /// pipeline `p` to collect every buffer byte range it may write. Returns
     /// `Err(())` when the dispatch can write an unknown or unbounded set of
@@ -2718,12 +2742,17 @@ impl State {
         list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(gx, gy, gz) };
-        if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
-            && crate::ambient::on()
-            && self.ambient(list, p, role)
-        {
+        let ambient_ran = p
+            .stages
+            .first()
+            .and_then(|s| s.shader.ambient)
+            .is_some_and(|role| crate::ambient::on() && self.ambient(list, p, role));
+        if ambient_ran {
             self.host_pipeline = 0;
             self.host_roots[1] = 0;
+        }
+        if ambient_ran || Self::pipeline_writes_uav(p) {
+            list.note_uav_write();
         }
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
     }
@@ -3077,6 +3106,11 @@ impl State {
                     // SAFETY: an open list with everything set.
                     unsafe { l6.DispatchMesh(x, 1, 1) };
                     self.mesh_scissor(list, false);
+                    if crate::pipeline::host_pipeline(self.pipeline as This)
+                        .is_none_or(Self::pipeline_writes_uav)
+                    {
+                        list.note_uav_write();
+                    }
                     DRAWN.fetch_add(1, Ordering::Relaxed);
                     true
                 }
@@ -3496,6 +3530,11 @@ impl State {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            if crate::pipeline::host_pipeline(self.pipeline as This)
+                .is_none_or(Self::pipeline_writes_uav)
+            {
+                list.note_uav_write();
+            }
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
@@ -3599,6 +3638,11 @@ impl State {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
+            if crate::pipeline::host_pipeline(self.pipeline as This)
+                .is_none_or(Self::pipeline_writes_uav)
+            {
+                list.note_uav_write();
+            }
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
@@ -3846,6 +3890,7 @@ impl State {
                 {
                     self.host_pipeline = 0;
                     self.host_roots[1] = 0;
+                    list.clear_uav_dirty();
                 }
                 #[cfg(feature = "diagnostics")]
                 WINDOW_WHY[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3863,6 +3908,34 @@ impl State {
                 if matches!(source, crate::indirect::GatherSource::Segment { recorded: true }) {
                     self.host_pipeline = 0;
                     self.host_roots[1] = 0;
+                }
+                // Optional bisect / targeted sync (`VICTORY_SEGMENT_SYNC`) at
+                // the position where a batched record skipped its inline clamp:
+                // records 2..N of a segment (`Segment { recorded: false }`), or
+                // an indirect dispatch gathered into the list's prelude.
+                let skipped_inline = matches!(
+                    source,
+                    crate::indirect::GatherSource::Segment { recorded: false }
+                ) || (kind == DISPATCH
+                    && matches!(source, crate::indirect::GatherSource::Prelude));
+                let sync_action = crate::segment_hazard::decide_segment_sync(
+                    crate::indirect::segment_sync(),
+                    skipped_inline,
+                    list.uav_dirty(),
+                );
+                if sync_action.any() {
+                    if sync_action.full_clamp_emulation {
+                        crate::indirect::emit_segment_sync_full(&list.list, &scratch);
+                        list.clear_uav_dirty();
+                    } else if sync_action.uav_barrier {
+                        crate::indirect::emit_uav_barrier(&list.list);
+                        list.clear_uav_dirty();
+                    }
+                    if sync_action.reset_state {
+                        self.host_pipeline = 0;
+                        self.host_roots[1] = 0;
+                    }
+                    crate::segment_hazard::record_segment_sync();
                 }
                 // The record's bytes are up to date when the list is
                 // submitted, as for a record clamped in the list.
@@ -3888,6 +3961,7 @@ impl State {
                 {
                     self.host_pipeline = 0;
                     self.host_roots[1] = 0;
+                    list.clear_uav_dirty();
                 }
                 (scratch, at)
             }
@@ -4040,15 +4114,23 @@ impl State {
             if is_spread {
                 SPREAD[1].fetch_add(1, Ordering::Relaxed);
             }
-            if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
-                && crate::ambient::on()
-                && self.ambient(list, p, role)
-            {
+            let ambient_ran = p
+                .stages
+                .first()
+                .and_then(|s| s.shader.ambient)
+                .is_some_and(|role| crate::ambient::on() && self.ambient(list, p, role));
+            if ambient_ran {
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;
             }
+            if ambient_ran || Self::pipeline_writes_uav(p) {
+                list.note_uav_write();
+            }
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);
+            if Self::pipeline_writes_uav(p) {
+                list.note_uav_write();
+            }
         }
         true
     }
