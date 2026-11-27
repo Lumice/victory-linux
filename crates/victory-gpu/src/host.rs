@@ -11463,6 +11463,13 @@ impl Meter {
                     held as f64 / frames
                 );
             }
+            let rt_skin = crate::pipeline::RT_SKIN_SKIPPED.swap(0, Ordering::Relaxed);
+            if rt_skin > 0 {
+                tracing::info!(
+                    "RT skinning dispatches skipped per frame (VICTORY_SKIP_RT_SKIN=1; BVH builder off): {:.1}",
+                    rt_skin as f64 / frames
+                );
+            }
         }
         crate::shadow::back_line(frames);
         {

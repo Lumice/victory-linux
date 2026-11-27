@@ -213,10 +213,53 @@ fn denied(shaders: &[Arc<Shader>]) -> Option<&str> {
     match_denied(shaders, list)
 }
 
-/// If `p` contains a shader in `VICTORY_DENY_PIPELINES`, resolves it to `None`
-/// once (logging once) without queueing or compiling it.
+/// `VICTORY_LEAVE_OUT=<16-hex shader hash>,...` (opt-in, default empty):
+/// release-build shader leave-out list (after foxhound `672442b7`), e.g.
+/// `02384a60fda6f2d0` (`CS_DefragHeap_ComputeRelocations`) and
+/// `731a39171b568298` (`CS_IndirectApplyDiffusionInScattering_HeatHaze`).
+fn left_out_list(shaders: &[Arc<Shader>]) -> Option<&str> {
+    static LIST: OnceLock<HashSet<String>> = OnceLock::new();
+    let list = LIST.get_or_init(|| {
+        let raw = std::env::var("VICTORY_LEAVE_OUT").unwrap_or_default();
+        let set = super::parse_leave_out(&raw);
+        if !set.is_empty() {
+            let mut sorted: Vec<&str> = set.iter().map(String::as_str).collect();
+            sorted.sort_unstable();
+            tracing::info!(
+                count = sorted.len(),
+                hashes = ?sorted,
+                "pipeline leave-out list active (VICTORY_LEAVE_OUT)"
+            );
+        }
+        set
+    });
+    super::match_leave_out(shaders, list)
+}
+
+enum SkipReason<'a> {
+    Denied(&'a str),
+    LeftOut(&'a str),
+    RtSkin,
+}
+
+fn skip_reason(shaders: &[Arc<Shader>]) -> Option<SkipReason<'_>> {
+    if let Some(hash) = denied(shaders) {
+        return Some(SkipReason::Denied(hash));
+    }
+    if let Some(hash) = left_out_list(shaders) {
+        return Some(SkipReason::LeftOut(hash));
+    }
+    if super::skip_rt_skin_enabled() && super::is_rt_skin_shaders(shaders) {
+        return Some(SkipReason::RtSkin);
+    }
+    None
+}
+
+/// If `p` is denied, listed in `VICTORY_LEAVE_OUT`, or a skipped RT skinning
+/// pass (`VICTORY_SKIP_RT_SKIN=1`), resolves it to `None` once (logging once)
+/// without queueing, translating, or compiling it.
 fn deny_if_listed(p: &Pending) -> bool {
-    let Some(hash) = denied(&p.shaders) else {
+    let Some(reason) = skip_reason(&p.shaders) else {
         return false;
     };
     let first = {
@@ -224,12 +267,25 @@ fn deny_if_listed(p: &Pending) -> bool {
         p.made.set(None).is_ok()
     };
     if first {
-        tracing::warn!(
-            hash,
-            key = %p.key,
-            shaders = ?p.shaders,
-            "pipeline not built: its shader is in VICTORY_DENY_PIPELINES"
-        );
+        match reason {
+            SkipReason::Denied(hash) => tracing::warn!(
+                hash,
+                key = %p.key,
+                shaders = ?p.shaders,
+                "pipeline not built: its shader is in VICTORY_DENY_PIPELINES"
+            ),
+            SkipReason::LeftOut(hash) => tracing::info!(
+                hash,
+                key = %p.key,
+                shaders = ?p.shaders,
+                "pipeline not built: its shader is in VICTORY_LEAVE_OUT"
+            ),
+            SkipReason::RtSkin => tracing::info!(
+                key = %p.key,
+                shaders = ?p.shaders,
+                "pipeline not built: RT skinning pass left out without BVH (VICTORY_SKIP_RT_SKIN=1)"
+            ),
+        }
         let (lock, done) = &DONE;
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
         done.notify_all();
@@ -487,13 +543,26 @@ impl Pending {
                 hook(attempt);
             }
             if self.made.get().is_none() {
-                let built = if let Some(hash) = denied(&self.shaders) {
-                    tracing::warn!(
-                        hash,
-                        key = %self.key,
-                        shaders = ?self.shaders,
-                        "pipeline not built: its shader is in VICTORY_DENY_PIPELINES"
-                    );
+                let built = if let Some(reason) = skip_reason(&self.shaders) {
+                    match reason {
+                        SkipReason::Denied(hash) => tracing::warn!(
+                            hash,
+                            key = %self.key,
+                            shaders = ?self.shaders,
+                            "pipeline not built: its shader is in VICTORY_DENY_PIPELINES"
+                        ),
+                        SkipReason::LeftOut(hash) => tracing::info!(
+                            hash,
+                            key = %self.key,
+                            shaders = ?self.shaders,
+                            "pipeline not built: its shader is in VICTORY_LEAVE_OUT"
+                        ),
+                        SkipReason::RtSkin => tracing::info!(
+                            key = %self.key,
+                            shaders = ?self.shaders,
+                            "pipeline not built: RT skinning pass left out without BVH (VICTORY_SKIP_RT_SKIN=1)"
+                        ),
+                    }
                     None
                 } else {
                     HostPipeline::new(&self.shaders, self.graphics.as_deref())
@@ -541,8 +610,12 @@ pub(crate) fn missing(p: &Pending) -> Option<String> {
         Some(Some(_)) => None,
         None => Some("being made".into()),
         Some(None) => {
-            if let Some(hash) = denied(&p.shaders) {
-                return Some(format!("denied shader {hash}"));
+            if let Some(reason) = skip_reason(&p.shaders) {
+                return Some(match reason {
+                    SkipReason::Denied(hash) => format!("denied shader {hash}"),
+                    SkipReason::LeftOut(hash) => format!("left out shader {hash} (VICTORY_LEAVE_OUT)"),
+                    SkipReason::RtSkin => "RT skinning without BVH (VICTORY_SKIP_RT_SKIN=1)".into(),
+                });
             }
             let failed: Vec<String> = p
                 .shaders
@@ -1430,7 +1503,7 @@ fn warm_batch(batch: Vec<Arc<Pending>>, listed: usize, opts: WarmOptions) -> War
                 }
                 Some(None) => {
                     resolved += 1;
-                    if denied(&p.shaders).is_some() {
+                    if skip_reason(&p.shaders).is_some() {
                         denied_n += 1;
                     }
                 }

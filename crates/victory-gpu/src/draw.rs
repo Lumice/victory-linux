@@ -2813,6 +2813,12 @@ impl State {
             crate::pipeline::note_why("a walk of ray-tracing structures that are not built (VICTORY_BVH_HOLD=1)".to_owned());
             return;
         }
+        // Dead RT skinning pass (`CSComputeSkinning*`) with BVH builder off.
+        if crate::pipeline::skips_rt_skin(self.pipeline as This) {
+            #[cfg(feature = "diagnostics")]
+            crate::pipeline::note_why("RT skinning without BVH (VICTORY_SKIP_RT_SKIN=1)".to_owned());
+            return;
+        }
         // The ray-tracing structure builder's stages run all or none.
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -4083,6 +4089,11 @@ impl State {
         if crate::pipeline::walk_held(self.pipeline as This) {
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_why("a walk of ray-tracing structures that are not built (VICTORY_BVH_HOLD=1)".to_owned());
+            return false;
+        }
+        if crate::pipeline::skips_rt_skin(self.pipeline as This) {
+            #[cfg(feature = "diagnostics")]
+            crate::pipeline::note_why("RT skinning without BVH (VICTORY_SKIP_RT_SKIN=1)".to_owned());
             return false;
         }
         const DRAW: u32 = 0;
