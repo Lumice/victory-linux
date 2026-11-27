@@ -20,9 +20,9 @@ use std::sync::{Mutex, OnceLock};
 
 use victory_shader::gfx10::{Encoding, decode};
 use victory_shader::native::{NativeProgram, ResourceType, RootType};
-use victory_shader::resource::{self, Address, Role, Site, Source};
+use victory_shader::resource::{self, Address, Role, RootIndexedView, Site, Source};
 
-use crate::segment_hazard::{WriteFlags, classify_gfx10_writes};
+use crate::segment_hazard::{WriteFlags, classify_gfx10_writes_with};
 
 /// Granularity of per-flight GPU write tracking (4 KiB hardware/virtual page).
 pub(crate) const WRITE_PAGE: usize = 4096;
@@ -409,6 +409,12 @@ pub(crate) struct BufferWriteBindings {
     /// True if any buffer store or atomic targets raw 40-bit title memory
     /// (`resource::MEMORY` / `SLOT_MEMORY`).
     pub(crate) writes_memory: bool,
+    /// Buffer stores or atomics through a descriptor picked from a table at a
+    /// byte offset the draw knows (`table base + byte_offset + (root constant
+    /// << shift)`, [`RootIndexedView`]): only the descriptor the draw selects
+    /// is written, not every UAV of the table (with [`s2b`]; off, they fold
+    /// back into [`Self::dynamic_table_slots`]).
+    pub(crate) root_indexed: Vec<RootIndexedView>,
 }
 
 impl BufferWriteBindings {
@@ -448,6 +454,29 @@ impl BufferWriteBindings {
             || !self.dynamic_table_slots.is_empty()
             || !self.root_uavs.is_empty()
             || self.writes_memory
+            || !self.root_indexed.is_empty()
+    }
+
+    /// The written root-indexed descriptors as one draw selects them, given
+    /// the draw's root constants (`constant(slot, dword)`).
+    pub(crate) fn bind<'a>(&'a self, constant: impl Fn(u8, u32) -> u32) -> BindWrites<'a> {
+        let indexed = self
+            .root_indexed
+            .iter()
+            .map(|v| {
+                let c = constant(v.constant_slot, v.constant_dword);
+                let byte = v.byte_offset.wrapping_add(c.wrapping_shl(u32::from(v.shift)));
+                (v.table_slot, (byte % 32 == 0).then_some(byte / 32))
+            })
+            .collect();
+        BindWrites { b: self, indexed }
+    }
+
+    /// True if every dynamically indexed store goes through a root-indexed
+    /// view (census only).
+    #[cfg(test)]
+    pub(crate) fn root_indexed_dynamic_only(&self) -> bool {
+        self.dynamic_table_slots.is_empty() && !self.root_indexed.is_empty()
     }
 
     fn merge_from(&mut self, other: BufferWriteBindings) {
@@ -469,19 +498,101 @@ impl BufferWriteBindings {
                 self.root_uavs.push(slot);
             }
         }
+        for view in other.root_indexed {
+            if !self.root_indexed.contains(&view) {
+                self.root_indexed.push(view);
+            }
+        }
         self.writes_memory |= other.writes_memory;
     }
+}
+
+/// Where a table UAV binding of a draw sits: a `used` entry at a dword
+/// offset in its table, or a descriptor a root-indexed view selected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TableAt {
+    Entry(u32),
+    Selected(u32),
+}
+
+/// [`BufferWriteBindings`] of one stage as one draw binds it: its written
+/// root-indexed descriptors evaluated with the draw's root constants.
+#[derive(Clone, Debug)]
+pub(crate) struct BindWrites<'a> {
+    pub(crate) b: &'a BufferWriteBindings,
+    /// `(table slot, descriptor index)`; `None` when the evaluated byte
+    /// offset is not on a 32-byte descriptor (the whole table then counts).
+    pub(crate) indexed: Vec<(u8, Option<u32>)>,
+}
+
+impl<'a> BindWrites<'a> {
+    /// These bindings with every written root-indexed descriptor of a table
+    /// slot `whole(slot)` picks counted as the whole table: for tables bound
+    /// from the title's own slots, where the selected descriptor itself is
+    /// not declared, so its entries stay as conservative as in S2.
+    pub(crate) fn with_whole_slots(&self, whole: impl Fn(u8) -> bool) -> BindWrites<'a> {
+        BindWrites {
+            b: self.b,
+            indexed: self
+                .indexed
+                .iter()
+                .map(|&(s, k)| (s, if whole(s) { None } else { k }))
+                .collect(),
+        }
+    }
+
+    fn indexed_hits(&self, slot: u8, index: u32) -> bool {
+        self.indexed
+            .iter()
+            .any(|&(s, k)| s == slot && k.is_none_or(|k| k == index))
+    }
+
+    /// True if the table UAV binding at `at` in table `slot` may be written.
+    pub(crate) fn table_written(&self, slot: u8, at: TableAt) -> bool {
+        match at {
+            TableAt::Entry(off) => {
+                self.b.table_uav_written(slot, off) || self.indexed_hits(slot, off / 8)
+            }
+            TableAt::Selected(k) => {
+                self.b.root_indexed_table_written(slot)
+                    || self.b.table_uavs.contains(&(slot, k.saturating_mul(8)))
+                    || self.indexed_hits(slot, k)
+            }
+        }
+    }
+}
+
+/// The S2b narrowings of the static analysis (`VICTORY_S2B`; default on,
+/// `0` gives the S2 analysis back): root-indexed stores mark only the
+/// descriptor the draw selects, and a vertex fetch call (`s_swappc_b64`,
+/// dropped by the translation) no longer makes a stage conservative.
+pub(crate) fn s2b() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_default_on(std::env::var("VICTORY_S2B").ok().as_deref()))
+}
+
+/// Pure parser for a default-on switch: anything but `0` / `off` is on.
+pub(crate) fn parse_default_on(val: Option<&str>) -> bool {
+    !matches!(val.map(str::trim), Some("0" | "off"))
 }
 
 /// Analyzes all native programs in a shader container and returns the merged
 /// per-binding buffer-write classification.
 pub(crate) fn analyze_programs_buffer_writes(programs: &[NativeProgram]) -> BufferWriteBindings {
+    analyze_programs_buffer_writes_with(programs, s2b())
+}
+
+/// [`analyze_programs_buffer_writes`] with the S2b narrowings chosen.
+pub(crate) fn analyze_programs_buffer_writes_with(
+    programs: &[NativeProgram],
+    narrow_indexed: bool,
+) -> BufferWriteBindings {
     if programs.is_empty() {
         return BufferWriteBindings::conservative(ShaderFallbackReason::NoNativePrograms);
     }
     let mut merged = BufferWriteBindings::default();
     for p in programs {
-        merged.merge_from(analyze_program_buffer_writes(p));
+        merged.merge_from(analyze_program_buffer_writes_with(p, narrow_indexed));
         if merged.fallback.is_some() {
             break;
         }
@@ -497,14 +608,25 @@ pub(crate) fn analyze_programs_buffer_writes(programs: &[NativeProgram]) -> Buff
 ///
 /// Soundness invariants:
 /// - Any decode error, unknown memory/DS/SOP1 opcode, indirect jump
-///   (`s_setpc_b64`/`s_swappc_b64`), GDS/append/consume/GWS op, IR build
+///   (`s_setpc_b64`; `s_swappc_b64` too unless it is excused as the vertex
+///   fetch call the translation drops, [`s2b`]), GDS/append/consume/GWS op, IR build
 ///   failure, resource tracking failure, untracked store site, or `ResourceHeap`
 ///   bindless store conservatively returns `fallback: Some(...)`.
 /// - Pure reads and image-only stores (`Mimg` only, zero `BUFFER_STORE` and
 ///   zero `UNKNOWN` in [`classify_gfx10_writes`]) return an empty
 ///   [`BufferWriteBindings`] with `fallback: None`.
 pub(crate) fn analyze_program_buffer_writes(program: &NativeProgram) -> BufferWriteBindings {
-    let flags = classify_gfx10_writes(&program.code);
+    analyze_program_buffer_writes_with(program, true)
+}
+
+/// [`analyze_program_buffer_writes`]; `narrow_indexed` false (S2) keeps
+/// root-indexed stores as whole dynamic table slots and a fetch call
+/// conservative.
+pub(crate) fn analyze_program_buffer_writes_with(
+    program: &NativeProgram,
+    narrow_indexed: bool,
+) -> BufferWriteBindings {
+    let flags = classify_gfx10_writes_with(&program.code, narrow_indexed);
     if flags.contains(WriteFlags::UNKNOWN) {
         return BufferWriteBindings::conservative(ShaderFallbackReason::UnknownOrIndirectOp);
     }
@@ -549,6 +671,11 @@ pub(crate) fn analyze_program_buffer_writes(program: &NativeProgram) -> BufferWr
     };
 
     let scalar_map: HashMap<Site, Address> = res.scalar.iter().copied().collect();
+    let indexed_map: HashMap<Site, RootIndexedView> = if narrow_indexed {
+        res.root_indexed_sites.iter().copied().collect()
+    } else {
+        HashMap::new()
+    };
     let mut desc_map: HashMap<Site, Vec<&Source>> = HashMap::new();
     for d in &res.descriptors {
         if d.role == Role::Resource {
@@ -583,6 +710,14 @@ pub(crate) fn analyze_program_buffer_writes(program: &NativeProgram) -> BufferWr
                         ShaderFallbackReason::UntrackedStoreSite,
                     );
                 };
+                // One descriptor, loaded directly from a table at an offset
+                // the draw evaluates: only the selected descriptor is written.
+                if let ([Source::Loaded { .. }], Some(view)) =
+                    (sources.as_slice(), indexed_map.get(&site))
+                {
+                    out.root_indexed.push(*view);
+                    continue;
+                }
                 for src in sources {
                     for leaf in src.leaves() {
                         if let Err(reason) = record_source_write(
@@ -613,6 +748,7 @@ pub(crate) fn analyze_program_buffer_writes(program: &NativeProgram) -> BufferWr
     out.dynamic_table_slots.dedup();
     out.root_uavs.sort_unstable();
     out.root_uavs.dedup();
+    out.root_indexed.dedup();
     out
 }
 
@@ -871,6 +1007,52 @@ impl HotOverlapTracker {
 
 static HOT_OVERLAPS: Mutex<Option<HotOverlapTracker>> = Mutex::new(None);
 
+thread_local! {
+    /// The shader (16-hex hash as a number) whose bindings the recording
+    /// thread is declaring now, for [`note_whole_table_shader`].
+    static CURRENT_SHADER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Names the shader whose table bindings follow on this thread.
+pub(crate) fn set_current_shader(hash: &str) {
+    CURRENT_SHADER.set(u64::from_str_radix(hash, 16).unwrap_or(0));
+}
+
+/// Whole-table UAV fallbacks by shader since the last frame line.
+static WHOLE_BY_SHADER: Mutex<Option<HashMap<u64, u64>>> = Mutex::new(None);
+
+/// A whole-table UAV fallback of the current shader ([`set_current_shader`]).
+pub(crate) fn note_whole_table_shader() {
+    let shader = CURRENT_SHADER.get();
+    let mut guard = WHOLE_BY_SHADER.lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(HashMap::new);
+    if map.len() < 4096 || map.contains_key(&shader) {
+        *map.entry(shader).or_insert(0) += 1;
+    }
+}
+
+/// The `k` shaders with the most whole-table fallbacks, taken (reset).
+fn take_whole_by_shader(k: usize) -> Vec<(u64, u64)> {
+    let mut guard = WHOLE_BY_SHADER.lock().unwrap_or_else(|e| e.into_inner());
+    let mut v: Vec<(u64, u64)> = guard.take().unwrap_or_default().into_iter().collect();
+    drop(guard);
+    v.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    v.truncate(k);
+    v
+}
+
+/// `; whole-table-uav by shader per frame: <hash> <n>, ...` for the frame line.
+pub(crate) fn format_whole_by_shader(frames: f64, top: &[(u64, u64)]) -> String {
+    if top.is_empty() || frames <= 0.0 {
+        return String::new();
+    }
+    let parts: Vec<String> = top
+        .iter()
+        .map(|&(h, n)| format!("{h:016x} {:.1}", n as f64 / frames))
+        .collect();
+    format!("; whole-table-uav by shader per frame: {}", parts.join(", "))
+}
+
 /// Records genuine CPU+GPU overlap on `page_addr` inside buffer `[buf_start, buf_start + buf_len)`.
 pub(crate) fn record_hot_overlap(buf_start: u64, buf_len: u64, page_addr: usize) {
     let mut guard = HOT_OVERLAPS.lock().unwrap_or_else(|e| e.into_inner());
@@ -937,8 +1119,9 @@ pub(crate) fn log_frame_line(frames: f64) {
     }
     let snap = take_stats();
     let guard = HOT_OVERLAPS.lock().unwrap_or_else(|e| e.into_inner());
-    let line = format_frame_line(frames, snap, guard.as_ref());
+    let mut line = format_frame_line(frames, snap, guard.as_ref());
     drop(guard);
+    line.push_str(&format_whole_by_shader(frames, &take_whole_by_shader(6)));
     tracing::info!("{line}");
 }
 
@@ -1309,12 +1492,101 @@ mod tests {
             code: words_to_bytes(&words),
         };
 
-        let bindings = analyze_program_buffer_writes(&prog);
+        // S2 (no root-indexed narrowing): the whole table slot 1 is written.
+        let bindings = analyze_program_buffer_writes_with(&prog, false);
         assert_eq!(bindings.fallback, None);
         assert!(!bindings.table_uav_written(0, 0), "untouched table slot 0 stays clean");
         assert!(bindings.table_uav_written(1, 0), "dynamically stored table slot 1 is marked");
         assert!(bindings.root_indexed_table_written(1));
         assert!(!bindings.root_indexed_table_written(0));
+        assert!(bindings.root_indexed.is_empty());
+
+        // S2b: the store's descriptor is `table 1 + (s4 << 5)`, which the draw
+        // evaluates: only the selected descriptor is written.
+        let b = analyze_program_buffer_writes_with(&prog, true);
+        assert_eq!(b.fallback, None);
+        assert!(b.dynamic_table_slots.is_empty());
+        assert_eq!(
+            b.root_indexed,
+            vec![RootIndexedView {
+                table_slot: 1,
+                constant_slot: 2,
+                constant_dword: 0,
+                byte_offset: 0,
+                shift: 5,
+            }]
+        );
+        assert!(b.any_buffer_write());
+        let at3 = b.bind(|slot, dword| if (slot, dword) == (2, 0) { 3 } else { 99 });
+        assert_eq!(at3.indexed, vec![(1, Some(3))]);
+        assert!(at3.table_written(1, TableAt::Selected(3)), "selected descriptor 3");
+        assert!(!at3.table_written(1, TableAt::Selected(2)));
+        assert!(!at3.table_written(1, TableAt::Entry(0)), "entry 0 is only read");
+        assert!(at3.table_written(1, TableAt::Entry(24)), "entry at descriptor 3");
+        assert!(!at3.table_written(0, TableAt::Entry(0)));
+        let at0 = b.bind(|_, _| 0);
+        assert!(at0.table_written(1, TableAt::Entry(0)));
+        // Bound from the title's slots (not made fresh): the whole table counts.
+        let whole = at3.with_whole_slots(|slot| slot == 1);
+        assert_eq!(whole.indexed, vec![(1, None)]);
+        assert!(whole.table_written(1, TableAt::Entry(0)));
+        assert!(!at3.with_whole_slots(|slot| slot == 0).table_written(1, TableAt::Entry(0)));
+    }
+
+    #[test]
+    fn bind_writes_unaligned_index_marks_whole_table_and_fallback_marks_all() {
+        let b = BufferWriteBindings {
+            root_indexed: vec![RootIndexedView {
+                table_slot: 4,
+                constant_slot: 0,
+                constant_dword: 1,
+                byte_offset: 16,
+                shift: 0,
+            }],
+            ..BufferWriteBindings::default()
+        };
+        // 16 + 0 is not on a 32-byte descriptor: every UAV of table 4 counts.
+        let w = b.bind(|_, _| 0);
+        assert_eq!(w.indexed, vec![(4, None)]);
+        assert!(w.table_written(4, TableAt::Entry(0)));
+        assert!(w.table_written(4, TableAt::Selected(7)));
+        assert!(!w.table_written(3, TableAt::Entry(0)));
+        // 16 + 48 = 64: descriptor 2 exactly.
+        let w = b.bind(|slot, dword| if (slot, dword) == (0, 1) { 48 } else { 0 });
+        assert_eq!(w.indexed, vec![(4, Some(2))]);
+        assert!(w.table_written(4, TableAt::Selected(2)));
+        assert!(!w.table_written(4, TableAt::Selected(1)));
+        // A conservative stage writes everything.
+        let all = BufferWriteBindings::conservative(ShaderFallbackReason::ResourceHeapStore);
+        let w = all.bind(|_, _| 0);
+        assert!(w.table_written(9, TableAt::Entry(0)));
+        assert!(w.table_written(9, TableAt::Selected(5)));
+        // Exact entries stay exact through the selected path too.
+        let exact = BufferWriteBindings {
+            table_uavs: vec![(1, 16)],
+            ..BufferWriteBindings::default()
+        };
+        let w = exact.bind(|_, _| 0);
+        assert!(w.table_written(1, TableAt::Entry(16)));
+        assert!(w.table_written(1, TableAt::Selected(2)));
+        assert!(!w.table_written(1, TableAt::Selected(1)));
+    }
+
+    #[test]
+    fn whole_by_shader_line() {
+        assert_eq!(format_whole_by_shader(10.0, &[]), "");
+        assert_eq!(
+            format_whole_by_shader(10.0, &[(0x6297_43ca_4122_96d4, 250), (1, 5)]),
+            "; whole-table-uav by shader per frame: 629743ca412296d4 25.0, 0000000000000001 0.5"
+        );
+    }
+
+    #[test]
+    fn default_on_parser() {
+        assert!(parse_default_on(None));
+        assert!(parse_default_on(Some("1")));
+        assert!(!parse_default_on(Some("0")));
+        assert!(!parse_default_on(Some(" off ")));
     }
 
     #[test]
@@ -1401,9 +1673,41 @@ mod tests {
         assert!(bindings.memory_written());
 
         // Empty programs slice -> conservative fallback.
-        let empty = analyze_programs_buffer_writes(&[]);
+        let empty = analyze_programs_buffer_writes_with(&[], true);
         assert_eq!(empty.fallback, Some(ShaderFallbackReason::NoNativePrograms));
         assert!(empty.any_buffer_write());
+    }
+
+    #[test]
+    fn fetch_call_is_excused_only_with_s2b() {
+        // `s_swappc_b64 s[24:25], s[24:25]` (SOP1 op 0x21): the vertex fetch call.
+        let swappc = 0xBE98_2118u32;
+        let vs = |code: &[u32]| NativeProgram {
+            stage: HwStage::Vs,
+            wave64: false,
+            vgprs: 4,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::None,
+            code: words_to_bytes(code),
+        };
+        let fetch_only = vs(&[swappc, S_ENDPGM]);
+        let s2 = analyze_program_buffer_writes_with(&fetch_only, false);
+        assert_eq!(s2.fallback, Some(ShaderFallbackReason::UnknownOrIndirectOp));
+        let s2b = analyze_program_buffer_writes_with(&fetch_only, true);
+        assert_eq!(s2b, BufferWriteBindings::default(), "no stores: nothing written");
+        assert!(!s2b.any_buffer_write());
+        // A real indirect jump stays conservative with S2b too.
+        let jump = vs(&[swappc, 0xBE80_2008, S_ENDPGM]);
+        assert_eq!(
+            analyze_program_buffer_writes_with(&jump, true).fallback,
+            Some(ShaderFallbackReason::UnknownOrIndirectOp)
+        );
+        // The segment-hazard classification keeps the fetch call unknown.
+        assert!(classify_gfx10_writes_with(&words_to_bytes(&[swappc, S_ENDPGM]), false)
+            .contains(WriteFlags::UNKNOWN));
+        assert!(!classify_gfx10_writes_with(&words_to_bytes(&[swappc, S_ENDPGM]), true)
+            .contains(WriteFlags::UNKNOWN));
     }
 
     #[test]
@@ -1478,6 +1782,274 @@ mod tests {
         assert!(
             conflicting_flights_for_pages(in_hand_vec.iter().chain(queued_vec.iter()), &disjoint)
                 .is_none()
+        );
+    }
+}
+
+/// Offline census of the per-binding buffer-write analysis over a shader
+/// corpus (`VES1` `early-shaders.bin` files from a `victory-cache-*` dir):
+/// `VICTORY_S2B_CORPUS=<file>[:<file>...] cargo test -p victory-gpu --lib
+/// page_writes::corpus -- --ignored --nocapture`. Read-only measurement.
+#[cfg(test)]
+mod corpus {
+    use super::*;
+    use std::collections::{BTreeMap, HashSet};
+    use victory_shader::gfx10::Fields;
+    use victory_shader::ir::{Program, Reg, Value};
+    use victory_shader::{Container, FourCC};
+
+    fn load_ves1(data: &[u8], seen: &mut HashSet<[u8; 32]>, out: &mut Vec<Vec<u8>>) {
+        let mut pos = 4usize;
+        while pos + 37 <= data.len() {
+            let len = u32::from_le_bytes(data[pos + 33..pos + 37].try_into().unwrap()) as usize;
+            pos += 37;
+            if pos + len > data.len() {
+                break;
+            }
+            let bytes = data[pos..pos + len].to_vec();
+            if seen.insert(*blake3::hash(&bytes).as_bytes()) {
+                out.push(bytes);
+            }
+            pos += len;
+        }
+    }
+
+    /// Values whose bits depend on the result of a vector memory or LDS
+    /// load (or atomic with return): data-dependent addresses.
+    pub(super) fn loaded_taint(p: &Program) -> Vec<bool> {
+        let n = p
+            .blocks
+            .iter()
+            .flat_map(|b| {
+                b.phis
+                    .iter()
+                    .map(|ph| ph.value.0)
+                    .chain(b.insts.iter().flat_map(|i| i.writes.iter().map(|w| w.1.0)))
+            })
+            .chain(p.inputs.iter().map(|i| i.1.0))
+            .max()
+            .map_or(0, |m| m as usize + 1);
+        let mut t = vec![false; n];
+        let is = |t: &[bool], v: Value| t.get(v.0 as usize).copied().unwrap_or(false);
+        loop {
+            let mut changed = false;
+            for b in &p.blocks {
+                for ph in &b.phis {
+                    if !is(&t, ph.value) && ph.args.iter().any(|&a| is(&t, a)) {
+                        t[ph.value.0 as usize] = true;
+                        changed = true;
+                    }
+                }
+                for inst in &b.insts {
+                    let enc = inst.machine.encoding;
+                    let name = inst.name();
+                    let vmem_load = matches!(
+                        enc,
+                        Encoding::Mubuf
+                            | Encoding::Mtbuf
+                            | Encoding::Mimg
+                            | Encoding::Flat
+                            | Encoding::Global
+                            | Encoding::Ds
+                    ) && !name.contains("store");
+                    let src = vmem_load
+                        || inst
+                            .reads
+                            .iter()
+                            .any(|&(r, v)| r != Reg::S(victory_shader::ir::EXEC) && is(&t, v));
+                    if src {
+                        for &(_, w) in &inst.writes {
+                            if !is(&t, w) {
+                                t[w.0 as usize] = true;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if !changed {
+                return t;
+            }
+        }
+    }
+
+    /// Per buffer store site: whether its address registers hold a value
+    /// that depends on loaded data.
+    fn store_address_loaded(p: &Program, t: &[bool]) -> (u32, u32) {
+        let is = |v: Value| t.get(v.0 as usize).copied().unwrap_or(false);
+        let (mut uniform, mut loaded) = (0, 0);
+        for b in &p.blocks {
+            for inst in &b.insts {
+                let name = inst.name();
+                if !(name.contains("store") || name.contains("atomic")) || name.contains("scratch") {
+                    continue;
+                }
+                let regs: Vec<Reg> = match &inst.fields {
+                    Fields::Buffer { addr, offen, idxen, soffset, .. } => {
+                        let mut r = Vec::new();
+                        if let victory_shader::gfx10::Operand::Vector { reg, dwords } = addr
+                            && (*offen || *idxen)
+                        {
+                            r.extend((0..*dwords).map(|d| Reg::V(reg + d)));
+                        }
+                        if let victory_shader::gfx10::Operand::Scalar { code, .. } = soffset {
+                            r.push(Reg::S(*code));
+                        }
+                        r
+                    }
+                    Fields::Flat { addr, saddr, .. } => {
+                        let mut r = Vec::new();
+                        if let Some(victory_shader::gfx10::Operand::Vector { reg, dwords }) = addr {
+                            r.extend((0..*dwords).map(|d| Reg::V(reg + d)));
+                        }
+                        if let Some(victory_shader::gfx10::Operand::Scalar { code, dwords }) = saddr {
+                            r.extend((0..*dwords).map(|d| Reg::S(code + d)));
+                        }
+                        r
+                    }
+                    _ => continue,
+                };
+                if regs.iter().any(|&r| inst.read(r).is_some_and(is)) {
+                    loaded += 1;
+                } else {
+                    uniform += 1;
+                }
+            }
+        }
+        (uniform, loaded)
+    }
+
+    #[test]
+    #[ignore = "needs VICTORY_S2B_CORPUS"]
+    fn census() {
+        let Ok(paths) = std::env::var("VICTORY_S2B_CORPUS") else {
+            return;
+        };
+        let mut seen = HashSet::new();
+        let mut containers = Vec::new();
+        for p in paths.split(':') {
+            let data = std::fs::read(p).expect("corpus file");
+            assert!(data.starts_with(b"VES1"), "{p}: not VES1");
+            load_ves1(&data, &mut seen, &mut containers);
+        }
+        let mut classes: BTreeMap<String, u32> = BTreeMap::new();
+        let (mut sites_uniform, mut sites_loaded) = (0u32, 0u32);
+        let (mut dyn_shaders, mut dyn_root_indexed) = (0u32, 0u32);
+        let mut rows: Vec<String> = Vec::new();
+        for bytes in &containers {
+            let Ok(c) = Container::parse(bytes) else {
+                *classes.entry("unparsed".into()).or_default() += 1;
+                continue;
+            };
+            let Some(part) = c.part(FourCC::DXIL) else {
+                *classes.entry("no-dxil".into()).or_default() += 1;
+                continue;
+            };
+            let Ok(programs) = victory_shader::native_programs(part.data) else {
+                *classes.entry("no-native".into()).or_default() += 1;
+                continue;
+            };
+            let hash16 = blake3::hash(bytes).to_hex()[..16].to_owned();
+            if std::env::var("VICTORY_S2B_DUMP").is_ok_and(|d| d.split(',').any(|h| h == hash16)) {
+                for p in &programs {
+                    eprintln!("== {hash16} {:?} layout {:?}", p.stage, p.layout);
+                    eprintln!("   used {:?}", p.used);
+                    let Ok(ir) = victory_shader::spill::build(p) else {
+                        eprintln!("   (no IR)");
+                        continue;
+                    };
+                    let t = loaded_taint(&ir);
+                    eprintln!("   inputs {:?}", ir.inputs);
+                    for (bi, blk) in ir.blocks.iter().enumerate() {
+                        eprintln!("  block {bi} preds {:?} phis {:?}", blk.preds, blk.phis);
+                        for inst in &blk.insts {
+                            let tw = inst.writes.iter().any(|w| t.get(w.1.0 as usize).copied().unwrap_or(false));
+                            eprintln!(
+                                "    {}{:<24} {:?} r{:?} w{:?}",
+                                if tw { "*" } else { " " },
+                                inst.name(),
+                                inst.fields,
+                                inst.reads,
+                                inst.writes
+                            );
+                        }
+                    }
+                }
+            }
+            let b = analyze_programs_buffer_writes_with(&programs, true);
+            let old = analyze_programs_buffer_writes_with(&programs, false);
+            if !old.dynamic_table_slots.is_empty() {
+                *classes.entry("(S2: had dynamic-table)".into()).or_default() += 1;
+            }
+            let class = match (&b.fallback, b.any_buffer_write()) {
+                (Some(r), _) => format!("fallback {r:?}"),
+                (None, false) => "no buffer store".into(),
+                (None, true) => {
+                    let mut k = Vec::new();
+                    if !b.table_uavs.is_empty() {
+                        k.push("exact-table");
+                    }
+                    if !b.dynamic_table_slots.is_empty() {
+                        k.push("dynamic-table");
+                    }
+                    if !b.root_uavs.is_empty() {
+                        k.push("root-uav");
+                    }
+                    if b.writes_memory {
+                        k.push("memory");
+                    }
+                    if !b.root_indexed.is_empty() {
+                        k.push("root-indexed");
+                    }
+                    k.join("+")
+                }
+            };
+            *classes.entry(class).or_default() += 1;
+            if !b.dynamic_table_slots.is_empty() {
+                dyn_shaders += 1;
+                if b.root_indexed_dynamic_only() {
+                    dyn_root_indexed += 1;
+                }
+            }
+            if b.any_buffer_write() {
+                let (mut su, mut sl) = (0, 0);
+                let mut stages = Vec::new();
+                for p in &programs {
+                    stages.push(format!("{:?}", p.stage));
+                    let Ok(ir) = victory_shader::spill::build(p) else {
+                        continue;
+                    };
+                    let t = loaded_taint(&ir);
+                    let (u, l) = store_address_loaded(&ir, &t);
+                    su += u;
+                    sl += l;
+                }
+                sites_uniform += su;
+                sites_loaded += sl;
+                rows.push(format!(
+                    "{}\t{}\t{}\t{:?}\t{:?}\t{}\t{}",
+                    &blake3::hash(bytes).to_hex()[..16],
+                    stages.join("+"),
+                    b.fallback.map_or("-".to_owned(), |r| format!("{r:?}")),
+                    b.table_uavs,
+                    b.root_uavs,
+                    su,
+                    sl
+                ));
+            }
+        }
+        if let Ok(out) = std::env::var("VICTORY_S2B_CENSUS_OUT") {
+            std::fs::write(out, rows.join("\n") + "\n").expect("census out");
+        }
+        eprintln!("containers: {}", containers.len());
+        for (k, v) in &classes {
+            eprintln!("  {v:6}  {k}");
+        }
+        eprintln!(
+            "dynamic-table shaders: {dyn_shaders} ({dyn_root_indexed} only through root-indexed views)"
+        );
+        eprintln!(
+            "buffer store sites in storing shaders: address from uniform/thread terms {sites_uniform}, from loaded data {sites_loaded}"
         );
     }
 }

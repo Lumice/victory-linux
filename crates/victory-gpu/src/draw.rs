@@ -1308,6 +1308,12 @@ impl State {
         for stage in &p.stages {
             let t = stage.translated();
             let uav_bindings = page_writes.then(|| stage.shader.uav_writes());
+            if page_writes {
+                crate::page_writes::set_current_shader(stage.shader.hash.as_str());
+            }
+            let bind_writes = uav_bindings.map(|b| {
+                b.bind(|slot, dword| self.user_value(compute, slot, RootType::Constants, dword))
+            });
             STORES.set(t.stores);
             let made = self.tables(
                 list,
@@ -1315,7 +1321,7 @@ impl State {
                 &t.host.root_indexed_views,
                 &t.host.half_views,
                 compute,
-                uav_bindings,
+                bind_writes.as_ref(),
             );
             STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
@@ -4120,7 +4126,7 @@ impl State {
         list: &HostList,
         u: &UsedResource,
         compute: bool,
-        uav_bindings: Option<&crate::page_writes::BufferWriteBindings>,
+        uav_bindings: Option<&crate::page_writes::BindWrites<'_>>,
     ) {
         let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
             return;
@@ -4133,7 +4139,12 @@ impl State {
             return;
         };
         if let Some(view) = host.mirror(index, handle, true) {
-            let mode = table_uav_mode(uav_bindings, u.kind, u.slot, Some(u.table_offset_dwords));
+            let mode = table_uav_mode(
+                uav_bindings,
+                u.kind,
+                u.slot,
+                crate::page_writes::TableAt::Entry(u.table_offset_dwords),
+            );
             readable_uav(list, u.kind, &view, mode);
             // Up to date by this draw: not the texture pass's to make.
             if crate::descriptor::host::is_texture_view(&view) {
@@ -4166,7 +4177,7 @@ impl State {
         indexed: &[RootIndexedView],
         half: &[(u8, u32)],
         compute: bool,
-        uav_bindings: Option<&crate::page_writes::BufferWriteBindings>,
+        uav_bindings: Option<&crate::page_writes::BindWrites<'_>>,
     ) -> Vec<(u8, u32)> {
         let tables = |u: &&UsedResource| u.root == RootType::Table;
         let mut fresh: Vec<u8> = used
@@ -4225,6 +4236,17 @@ impl State {
         }
         fresh.sort_unstable();
         fresh.dedup();
+        // A root-indexed store into a table bound from the title's own slots:
+        // the selected descriptor is not declared there, so that table's
+        // entries count as written as a whole (as without `VICTORY_S2B`).
+        let adjusted;
+        let uav_bindings = match uav_bindings {
+            Some(b) if b.indexed.iter().any(|(s, _)| !fresh.contains(s)) => {
+                adjusted = b.with_whole_slots(|s| !fresh.contains(&s));
+                Some(&adjusted)
+            }
+            other => other,
+        };
         for u in used.iter().filter(tables) {
             if !fresh.contains(&u.slot) {
                 self.table_entry(list, u, compute, uav_bindings);
@@ -4306,7 +4328,7 @@ impl State {
                             uav_bindings,
                             u.kind,
                             u.slot,
-                            Some(u.table_offset_dwords),
+                            crate::page_writes::TableAt::Entry(u.table_offset_dwords),
                         );
                         readable_uav(list, u.kind, &view, mode);
                     }
@@ -4319,7 +4341,12 @@ impl State {
                     if let Some(view) = crate::descriptor::view(handle)
                         && let Some(kind) = view_kind(&view)
                     {
-                        let mode = table_uav_mode(uav_bindings, kind, slot, None);
+                        let mode = table_uav_mode(
+                            uav_bindings,
+                            kind,
+                            slot,
+                            crate::page_writes::TableAt::Selected(k),
+                        );
                         readable_uav(list, kind, &view, mode);
                     }
                 }
@@ -4409,7 +4436,12 @@ impl State {
                                 uav_bindings,
                                 kind,
                                 slot,
-                                used.map(|u| u.table_offset_dwords),
+                                match used {
+                                    Some(u) => {
+                                        crate::page_writes::TableAt::Entry(u.table_offset_dwords)
+                                    }
+                                    None => crate::page_writes::TableAt::Selected(k),
+                                },
                             );
                             readable_uav(list, kind, &view, mode);
                         }
@@ -5526,10 +5558,10 @@ enum UavWriteMode {
 }
 
 fn table_uav_mode(
-    bindings: Option<&crate::page_writes::BufferWriteBindings>,
+    bindings: Option<&crate::page_writes::BindWrites<'_>>,
     kind: ResourceType,
     slot: u8,
-    table_offset_dwords: Option<u32>,
+    at: crate::page_writes::TableAt,
 ) -> UavWriteMode {
     if kind != ResourceType::Uav {
         return UavWriteMode::Legacy;
@@ -5537,13 +5569,9 @@ fn table_uav_mode(
     let Some(b) = bindings else {
         return UavWriteMode::Legacy;
     };
-    let written = match table_offset_dwords {
-        Some(off) => b.table_uav_written(slot, off),
-        None => b.root_indexed_table_written(slot),
-    };
     UavWriteMode::Tracked {
-        written,
-        shader_fallback: b.fallback.is_some(),
+        written: b.table_written(slot, at),
+        shader_fallback: b.b.fallback.is_some(),
     }
 }
 
@@ -5608,6 +5636,7 @@ fn readable_uav(list: &HostList, kind: ResourceType, view: &View, uav_mode: UavW
                             crate::page_writes::note_fallback(
                                 crate::page_writes::FallbackSource::WholeTableUav,
                             );
+                            crate::page_writes::note_whole_table_shader();
                         }
                     } else {
                         crate::page_writes::note_readonly_uav_skipped(1);

@@ -655,6 +655,15 @@ impl std::ops::BitOrAssign for WriteFlags {
 /// - `Sop1` indirect jumps (`s_setpc_b64`, `s_swappc_b64`) or unknown opcodes -> `UNKNOWN`.
 /// - Decode errors -> `UNKNOWN`.
 pub(crate) fn classify_gfx10_writes(code: &[u8]) -> WriteFlags {
+    classify_gfx10_writes_with(code, false)
+}
+
+/// [`classify_gfx10_writes`]; with `fetch_call` an `s_swappc_b64` is not
+/// `UNKNOWN`: it is the vertex fetch call, which the translation drops (its
+/// results arrive as inputs, `emit::lower`), so the host shader stores
+/// nothing through it. Only for questions about what the host shader writes
+/// (`page_writes`), not about the console program's control flow.
+pub(crate) fn classify_gfx10_writes_with(code: &[u8], fetch_call: bool) -> WriteFlags {
     use victory_shader::gfx10::{Encoding, decode};
     let Ok(insts) = decode(code) else {
         return WriteFlags::UNKNOWN;
@@ -697,6 +706,7 @@ pub(crate) fn classify_gfx10_writes(code: &[u8]) -> WriteFlags {
                 }
             },
             Encoding::Sop1 => match name {
+                Some("s_swappc_b64") if fetch_call => {}
                 None | Some("s_setpc_b64" | "s_swappc_b64") => flags |= WriteFlags::UNKNOWN,
                 Some(_) => {}
             },

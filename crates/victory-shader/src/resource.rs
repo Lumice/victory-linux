@@ -144,6 +144,9 @@ pub struct Resources {
     pub descriptors: Vec<Descriptor>,
     /// Direct descriptor sources with a draw-evaluable index.
     pub root_indexed_views: Vec<RootIndexedView>,
+    /// [`Self::root_indexed_views`] by the site of the access that uses the
+    /// descriptor (analysis only: the translation does not read it).
+    pub root_indexed_sites: Vec<(Site, RootIndexedView)>,
     /// User SGPRs holding root parameters: value on entry, layout index,
     /// dword within the parameter.
     pub params: Vec<(Value, usize, u32)>,
@@ -366,11 +369,12 @@ pub fn track(
     out.lane_copied = t.lane_copied.take();
     out.lane_copied.sort_unstable();
     out.lane_copied.dedup();
-    out.root_indexed_views = out
+    out.root_indexed_sites = out
         .descriptors
         .iter()
-        .filter_map(|d| t.root_indexed_view(d, &out.scalar))
+        .filter_map(|d| Some((d.site, t.root_indexed_view(d, &out.scalar)?)))
         .collect();
+    out.root_indexed_views = out.root_indexed_sites.iter().map(|&(_, v)| v).collect();
     Ok(out)
 }
 
