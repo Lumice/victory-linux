@@ -2536,8 +2536,12 @@ pub fn remap_retry_stats() -> RemapRetryStats {
     }
 }
 
-fn note_remap_retry(at: usize, access: usize, waited: bool) {
+fn note_remap_retry(at: usize, access: usize, waited: bool, from: (u64, u64)) {
     use std::sync::atomic::Ordering::Relaxed;
+    if crate::remapdiag::on() {
+        let active = REMAP_SEQ.load(std::sync::atomic::Ordering::SeqCst) & 1 == 1;
+        crate::remapdiag::note_retry(at, access, waited, from.0, from.1, active);
+    }
     REMAP_RETRIES[0].fetch_add(1, Relaxed);
     REMAP_RETRIES[if waited { 1 } else { 2 }].fetch_add(1, Relaxed);
     REMAP_RETRIES[if access == 1 { 4 } else { 3 }].fetch_add(1, Relaxed);
@@ -2789,7 +2793,9 @@ fn install() {
                 }
             }
         }
-        if retry_remapped(at, access) {
+        // SAFETY: the system passes the faulting thread's context.
+        let from = unsafe { ((*(*info).ContextRecord).Rip, (*(*info).ContextRecord).Rsp) };
+        if retry_remapped(at, access, from) {
             EXCEPTION_CONTINUE_EXECUTION
         } else {
             EXCEPTION_CONTINUE_SEARCH
@@ -2850,7 +2856,7 @@ fn access_allowed(protect: u32, access: usize) -> bool {
 /// Retries a `READ` (`0`) or `WRITE` (`1`) access violation caused by a
 /// transient `MEM_RESERVE` gap while `xmem` tears down and re-maps a coalesced
 /// host view. Must be called without holding `GUARDS`.
-fn retry_remapped(at: usize, access: usize) -> bool {
+fn retry_remapped(at: usize, access: usize, from: (u64, u64)) -> bool {
     use std::sync::atomic::Ordering;
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE};
     const WRITE: usize = 1;
@@ -2872,7 +2878,7 @@ fn retry_remapped(at: usize, access: usize) -> bool {
     // Timing 2: `xmem` finished re-mapping the surviving page between the CPU
     // fault and this VEH.
     if info.State == MEM_COMMIT && access_allowed(info.Protect, access) {
-        note_remap_retry(at, access, false);
+        note_remap_retry(at, access, false, from);
         return true;
     }
     if info.State != MEM_RESERVE {
@@ -2891,7 +2897,7 @@ fn retry_remapped(at: usize, access: usize) -> bool {
     let ok = after.is_some_and(|m| m.State == MEM_COMMIT && access_allowed(m.Protect, access));
     drop(reading);
     if ok {
-        note_remap_retry(at, access, true);
+        note_remap_retry(at, access, true, from);
         return true;
     }
     // If a GPU thread immediately guarded the newly restored block read-only
@@ -2903,11 +2909,11 @@ fn retry_remapped(at: usize, access: usize) -> bool {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::GuardFaults, 1);
             crate::framelog::add(crate::framelog::T::GuardFaults, 1);
-            note_remap_retry(at, access, true);
+            note_remap_retry(at, access, true, from);
             return true;
         }
         if writable(at) {
-            note_remap_retry(at, access, true);
+            note_remap_retry(at, access, true, from);
             return true;
         }
     }
@@ -3755,20 +3761,20 @@ mod mapping_tests {
         {
             let changing = title_memory_remapping();
             changing.cover(reserved, reserved + super::PAGE);
-            assert!(!retry_remapped(reserved, 0));
-            assert!(!retry_remapped(reserved, 1));
+            assert!(!retry_remapped(reserved, 0, (0, 0)));
+            assert!(!retry_remapped(reserved, 1, (0, 0)));
         }
         // While holding `title_memory_reading`, `retry_remapped` must also
         // refuse to avoid recursive read-lock deadlock.
         {
             let _reading = title_memory_reading();
-            assert!(!retry_remapped(reserved, 0));
+            assert!(!retry_remapped(reserved, 0, (0, 0)));
         }
         // Outside any active remap, a genuinely unmapped MEM_RESERVE page
         // (even inside a registered placeholder) must not be retried.
         title_memory_placeholder(reserved, super::PAGE);
-        assert!(!retry_remapped(reserved, 0));
-        assert!(!retry_remapped(reserved, 1));
+        assert!(!retry_remapped(reserved, 0, (0, 0)));
+        assert!(!retry_remapped(reserved, 1, (0, 0)));
         // SAFETY: our reservation.
         unsafe { VirtualFree(reserved as *mut _, 0, MEM_RELEASE) };
     }

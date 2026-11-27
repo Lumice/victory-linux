@@ -42,6 +42,18 @@ pub fn save_on_crash(ranges: Vec<(usize, usize, std::path::PathBuf)>) {
     let _ = SAVE.set(ranges);
 }
 
+/// Extra text for an unhandled-exception report, given the fault address
+/// (an access violation's, else the instruction's) and the general
+/// registers rax, rbx, rcx, rdx, rsi, rdi, rsp, rbp, r8..r15. It prints its
+/// own lines and returns them for the crash log.
+pub type CrashDump = fn(usize, &[u64]) -> String;
+static DUMP: std::sync::OnceLock<CrashDump> = std::sync::OnceLock::new();
+
+/// Runs `dump` first on every unhandled exception (`VICTORY_REMAP_DIAG`).
+pub fn dump_on_crash(dump: CrashDump) {
+    let _ = DUMP.set(dump);
+}
+
 /// The file crash reports are appended to, besides being printed.
 static LOG: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
@@ -474,6 +486,18 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     // Printed line by line (a fault while unwinding must not lose the
     // lines before it), and kept for the file.
     let mut text = String::new();
+    // First, before anything below can fault again: the registered dump.
+    if to_file && let Some(dump) = DUMP.get() {
+        let fault = if code == EXCEPTION_ACCESS_VIOLATION { p[1] } else { at };
+        let c = context;
+        text.push_str(&dump(
+            fault,
+            &[
+                c.Rax, c.Rbx, c.Rcx, c.Rdx, c.Rsi, c.Rdi, c.Rsp, c.Rbp, c.R8, c.R9, c.R10, c.R11,
+                c.R12, c.R13, c.R14, c.R15,
+            ],
+        ));
+    }
     let mut line = |l: String| {
         eprintln!("{l}");
         text.push_str(&l);

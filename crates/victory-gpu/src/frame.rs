@@ -163,7 +163,8 @@ pub(crate) extern "system" fn wait(
         add(C::PaceUs, wait.min(limit).as_micros() as u64);
     }
     // A frame begun on a time-out takes no tick: its flip still does.
-    if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
+    let new_token = origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0);
+    if new_token {
         // Tokens count frames (consecutive), not ticks.
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
         if !token.is_null() {
@@ -171,6 +172,7 @@ pub(crate) extern "system" fn wait(
             unsafe { token.write(frame) };
         }
     }
+    crate::remapdiag::note_frame_wait(kind, hr == S_OK, new_token);
     #[cfg(feature = "diagnostics")]
     tracing::debug!(
         kind,

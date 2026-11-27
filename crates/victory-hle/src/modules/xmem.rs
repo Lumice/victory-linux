@@ -1119,6 +1119,15 @@ pub extern "system" fn XMemMapPhysicalPages(
         return std::ptr::null_mut();
     };
     let base = address as usize;
+    victory_gpu::remapdiag::record(
+        if pages.is_null() {
+            victory_gpu::remapdiag::Op::XMemUnmap
+        } else {
+            victory_gpu::remapdiag::Op::XMemMap
+        },
+        base as u64,
+        base.saturating_add(total_len) as u64,
+    );
     let out = {
         let mut physical = physical();
         // Until the pages are mapped again: `unmap` takes whole views away and
@@ -1234,12 +1243,22 @@ fn scatter_with(
                 {
                     run += 1;
                 }
+                victory_gpu::remapdiag::record(
+                    victory_gpu::remapdiag::Op::ScatterUnmap,
+                    base as u64,
+                    base.saturating_add(run * PAGE) as u64,
+                );
                 changing.cover(base, base.saturating_add(run * PAGE));
                 unmap(&mut physical, &changing, base, run * PAGE);
                 i += run;
                 continue;
             }
             let Some(first) = physical.pages.get(&page_num).cloned() else {
+                victory_gpu::remapdiag::record(
+                    victory_gpu::remapdiag::Op::ScatterUnmap,
+                    base as u64,
+                    base.saturating_add(PAGE) as u64,
+                );
                 changing.cover(base, base.saturating_add(PAGE));
                 unmap(&mut physical, &changing, base, PAGE);
                 tracing::warn!(page = page_num, "XMemMapPhysicalPagesScatter: unknown page");
@@ -1260,6 +1279,11 @@ fn scatter_with(
             {
                 run += 1;
             }
+            victory_gpu::remapdiag::record(
+                victory_gpu::remapdiag::Op::ScatterMap,
+                base as u64,
+                base.saturating_add(run * PAGE) as u64,
+            );
             changing.cover(base, base.saturating_add(run * PAGE));
             unmap(&mut physical, &changing, base, run * PAGE);
             victory_gpu::framelog::add(victory_gpu::framelog::T::RemapPages, run as u64);
@@ -1516,6 +1540,8 @@ fn maybe_log_remap_stats() {
     static LAST_MS: AtomicU64 = AtomicU64::new(0);
     static PREV: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
     static LOGGED_RETRIES: AtomicU64 = AtomicU64::new(0);
+
+    victory_gpu::remapdiag::poll();
 
     // Log VEH remap-race retries outside the VEH and outside all remap locks:
     // immediately on the first retry and then on powers of two (plus in the
@@ -1798,6 +1824,21 @@ fn unmap(
             }
         }
         victory_gpu::title_memory_remapped(at, size);
+        // What stays of the view goes away with it and is mapped back below.
+        if at < base {
+            victory_gpu::remapdiag::record(
+                victory_gpu::remapdiag::Op::Survivor,
+                at as u64,
+                base as u64,
+            );
+        }
+        if at + size > end {
+            victory_gpu::remapdiag::record(
+                victory_gpu::remapdiag::Op::Survivor,
+                end as u64,
+                (at + size) as u64,
+            );
+        }
         // SAFETY: a view we mapped; it becomes a placeholder again.
         victory_gpu::framelog::add(victory_gpu::framelog::T::RemapHostUnmaps, 1);
         unsafe {

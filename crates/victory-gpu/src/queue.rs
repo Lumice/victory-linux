@@ -1279,6 +1279,7 @@ extern "system" fn present(
     #[cfg(windows)]
     let presenting = std::time::Instant::now();
     let hr = present_now(this, planes, plane_parameters);
+    crate::remapdiag::note_present();
     #[cfg(windows)]
     {
         crate::framelog::add(crate::framelog::T::PresentUs, presenting.elapsed().as_micros() as u64);
@@ -1801,6 +1802,23 @@ extern "system" fn copy_page_mappings(
     } else {
         &[]
     };
+    if crate::remapdiag::enabled() {
+        crate::remapdiag::record_batches(
+            batches
+                .iter()
+                .filter(|b| !b.ranges.is_null() && b.count > 0)
+                .flat_map(|b| {
+                    // SAFETY: each batch holds `count` ranges (as below).
+                    let ranges = unsafe { std::slice::from_raw_parts(b.ranges, b.count as usize) };
+                    ranges.iter().scan(b.destination, |at, r| {
+                        let here = *at;
+                        *at = at.wrapping_add(u64::from(r.count) * PAGE);
+                        Some((here, r.count, r.kind))
+                    })
+                }),
+            PAGE,
+        );
+    }
     let (ok, requested, dispatched) =
         apply_page_batches_with(batches, pool, pool_pages, remap_coalesce(), map);
     #[cfg(windows)]
