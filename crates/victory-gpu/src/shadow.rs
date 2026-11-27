@@ -38,6 +38,18 @@ thread_local! {
     static WIDE_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Outcome of [`Shadow::merge_under_writes_tracked`] (`VICTORY_PAGE_WRITES_TRACK=1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TrackedMergeOutcome {
+    /// Refreshed ranges did not overlap any pending GPU-written bytes on this copy.
+    Disjoint,
+    /// Overlapping pages were either unchanged or cleanly merged sparsely without settling.
+    CleanOrMerged,
+    /// Genuine CPU+GPU overlap (or unwatched/missing snapshot) requires waiting for the
+    /// conflicting in-flight submission(s) recorded in `conflicts`.
+    NeedsSettle,
+}
+
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
     pub(crate) buffer: ID3D12Resource,
@@ -2807,6 +2819,18 @@ impl Shadow {
     /// before the submission (a copy per declared range and submission);
     /// a GPU-side dirty mask would save that if big ranges make it slow.
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        self.gpu_writes_sourced(list, address, len, crate::page_writes::WriteSource::Other);
+    }
+
+    /// Same as [`Shadow::gpu_writes`], tagged with [`crate::page_writes::WriteSource`]
+    /// for per-flight page-level GPU-write tracking (`VICTORY_PAGE_WRITES_TRACK=1`).
+    pub(crate) fn gpu_writes_sourced(
+        self: &Arc<Self>,
+        list: &HostList,
+        address: u64,
+        len: u64,
+        source: crate::page_writes::WriteSource,
+    ) {
         // In place the shaders write title memory itself: no snapshot, no
         // compare, nothing to copy back, and no wait on its account.
         // shortcut: another host copy of the same bytes (a title buffer
@@ -2817,7 +2841,7 @@ impl Shadow {
         }
         self.written.store(true, Ordering::Relaxed);
         let len = len.min(self.left(address));
-        list.defer_gpu_write(self, address as usize, len as usize);
+        list.defer_gpu_write_sourced(self, address as usize, len as usize, source);
     }
 
     /// Whether shaders or GPU-side copies were ever declared to write this copy.
@@ -3808,6 +3832,491 @@ impl Shadow {
             }
         }
         false
+    }
+
+    /// Computes sorted disjoint intersections of exact refresh `ranges` with
+    /// `self.pending`, clamped to `[self.start, self.start + self.len)`.
+    /// Never widens outside `self.pending` so PC-memory `snapshot` reads remain
+    /// strictly within initialized snapshot bytes.
+    fn busy_for_ranges(&self, ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if pending.is_empty() {
+            return Vec::new();
+        }
+        let mut busy = Vec::new();
+        for &(from, to) in ranges {
+            let from = from.max(start);
+            let to = to.min(end);
+            if from >= to {
+                continue;
+            }
+            for &(a, e) in pending.iter() {
+                if a < to && e > from {
+                    crate::page_writes::insert_byte_range(&mut busy, a.max(from), e.min(to));
+                }
+            }
+        }
+        busy
+    }
+
+    /// Records 4 KiB page overlap stats and up to 16 representative hot pages
+    /// for `[a, e)` into `crate::page_writes`.
+    fn record_hot_bytes(&self, a: usize, e: usize) {
+        if a >= e {
+            return;
+        }
+        let p0 = a / crate::page_writes::WRITE_PAGE;
+        let p1 = e.div_ceil(crate::page_writes::WRITE_PAGE);
+        crate::page_writes::note_gpu_page_overlap((p1 - p0) as u64);
+        for p in p0..p1.min(p0 + 16) {
+            crate::page_writes::record_hot_overlap(
+                self.start,
+                self.len,
+                p * crate::page_writes::WRITE_PAGE,
+            );
+        }
+    }
+
+    /// Bounded direct check for an unwatched copy under `VICTORY_PAGE_WRITES_TRACK=1`
+    /// with `VICTORY_LATE_WAIT=1` (non-exact): settles only if `busy` exceeds
+    /// `UNWATCHED_MERGE_MAX_BYTES`, a snapshot is missing, or title memory actually
+    /// differs from what the copy held, populating `conflicts` with exact 4 KiB pages.
+    fn unwatched_has_changes_tracked(
+        &self,
+        busy: &[(usize, usize)],
+        busy_bytes: usize,
+        conflicts: &mut crate::page_writes::PageSet,
+    ) -> bool {
+        if busy_bytes > crate::guard_reentry::UNWATCHED_MERGE_MAX_BYTES {
+            for &(a, e) in busy {
+                conflicts.insert_bytes(a, e);
+                self.record_hot_bytes(a, e);
+            }
+            return true;
+        }
+        let start = self.start as usize;
+        let mut title = vec![0u8; PAGE];
+        let mut any_conflict = false;
+        for &(a, e) in busy {
+            for page in a / PAGE..e.div_ceil(PAGE) {
+                let (lo, hi) = ((page * PAGE).max(a), ((page + 1) * PAGE).min(e));
+                if lo >= hi {
+                    continue;
+                }
+                let n = hi - lo;
+                let title_slice = &mut title[..n];
+                let before = self.before.lock().unwrap_or_else(|e| e.into_inner());
+                if self.card.is_none() && before.is_none() {
+                    drop(before);
+                    for &(ba, be) in busy {
+                        conflicts.insert_bytes(ba, be);
+                        self.record_hot_bytes(ba, be);
+                    }
+                    return true;
+                }
+                if !crate::host::read_into(lo as *const u8, title_slice) {
+                    continue;
+                }
+                let at = lo - start;
+                let differs = if self.card.is_some() {
+                    // SAFETY: inside the copy's mapping, read under `self.before`.
+                    let held = unsafe { std::slice::from_raw_parts(self.data.add(at).cast_const(), n) };
+                    title_slice != held
+                } else {
+                    let Some(snapshot) = before.as_ref() else {
+                        drop(before);
+                        for &(ba, be) in busy {
+                            conflicts.insert_bytes(ba, be);
+                            self.record_hot_bytes(ba, be);
+                        }
+                        return true;
+                    };
+                    // SAFETY: `snapshot` holds `self.len` bytes (`writing`).
+                    let held = unsafe { std::slice::from_raw_parts(snapshot.as_ptr().add(at), n) };
+                    title_slice != held
+                };
+                if differs {
+                    conflicts.insert_bytes(lo, hi);
+                    self.record_hot_bytes(lo, hi);
+                    any_conflict = true;
+                }
+            }
+        }
+        any_conflict
+    }
+
+    /// Tracked variant of [`Shadow::merge_page_slice`] (`VICTORY_PAGE_WRITES_TRACK=1`):
+    /// records 4 KiB page overlap stats, hot overlaps, and conflicting pages into
+    /// `conflicts` when returning `Err(2)` (over `VICTORY_MERGE_RUNS`) or `Err(3)`
+    /// (missing snapshot).
+    fn merge_page_slice_tracked(
+        &self,
+        title: &mut [u8],
+        lo: usize,
+        runs_left: &mut usize,
+        merged_any: &mut bool,
+        conflicts: &mut crate::page_writes::PageSet,
+    ) -> Result<(), usize> {
+        let start = self.start as usize;
+        let n = title.len();
+        let hi = lo + n;
+        let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
+        if self.card.is_none() && before.is_none() {
+            conflicts.insert_bytes(lo, hi);
+            self.record_hot_bytes(lo, hi);
+            return Err(3);
+        }
+        if !crate::host::read_into(lo as *const u8, title) {
+            return Ok(());
+        }
+        MERGED[0].fetch_add(1, Ordering::Relaxed);
+        let at = lo - start;
+        if self.card.is_some() {
+            // SAFETY: inside the mapping of the copy's CPU side, which only the
+            // submitting thread writes (and `self.before` excludes `relay`).
+            let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) };
+            let runs = joined_over(changed_runs(title, held), merge_gap());
+            if !runs.is_empty() {
+                let mut changed_pages = crate::page_writes::PageSet::new();
+                for &(r, m) in &runs {
+                    changed_pages.insert_bytes(lo + r, lo + r + m);
+                }
+                crate::page_writes::note_gpu_page_overlap(changed_pages.page_count() as u64);
+                for &(p0, p1) in changed_pages.as_intervals() {
+                    for p in p0..p1.min(p0 + 16) {
+                        crate::page_writes::record_hot_overlap(
+                            self.start,
+                            self.len,
+                            p * crate::page_writes::WRITE_PAGE,
+                        );
+                    }
+                }
+                if runs.len() > *runs_left {
+                    conflicts.extend_from(&changed_pages);
+                    return Err(2);
+                }
+                *runs_left -= runs.len();
+                for (r, m) in runs {
+                    held[r..r + m].copy_from_slice(&title[r..r + m]);
+                    self.card_changed(at + r, at + r + m);
+                    *merged_any = true;
+                    MERGED[1].fetch_add(1, Ordering::Relaxed);
+                    MERGED[2].fetch_add(m as u64, Ordering::Relaxed);
+                }
+            }
+        } else {
+            let Some(snapshot) = before.as_mut() else {
+                conflicts.insert_bytes(lo, hi);
+                self.record_hot_bytes(lo, hi);
+                return Err(3);
+            };
+            // SAFETY: the snapshot's allocation holds the copy's bytes at the
+            // copy's offsets (`writing`), and `[lo, hi)` is strictly inside a
+            // declared range in `self.pending`.
+            let held = unsafe { std::slice::from_raw_parts_mut(snapshot.as_mut_ptr().add(at), n) };
+            let runs = changed_runs(title, held);
+            if !runs.is_empty() {
+                let mut changed_pages = crate::page_writes::PageSet::new();
+                for &(r, m) in &runs {
+                    changed_pages.insert_bytes(lo + r, lo + r + m);
+                }
+                crate::page_writes::note_gpu_page_overlap(changed_pages.page_count() as u64);
+                for &(p0, p1) in changed_pages.as_intervals() {
+                    for p in p0..p1.min(p0 + 16) {
+                        crate::page_writes::record_hot_overlap(
+                            self.start,
+                            self.len,
+                            p * crate::page_writes::WRITE_PAGE,
+                        );
+                    }
+                }
+                for (r, m) in runs {
+                    // SAFETY: inside the copy's mapping. The card may be writing
+                    // the copy beside these bytes; they are written here and
+                    // nothing around them.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            title.as_ptr().add(r),
+                            self.data.add(at + r),
+                            m,
+                        );
+                    }
+                    held[r..r + m].copy_from_slice(&title[r..r + m]);
+                    *merged_any = true;
+                    MERGED[1].fetch_add(1, Ordering::Relaxed);
+                    MERGED[2].fetch_add(m as u64, Ordering::Relaxed);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Tracked variant of [`Shadow::merge_pages_direct`] (`VICTORY_PAGE_WRITES_TRACK=1`):
+    /// performs bounded direct-compare merging up to `UNWATCHED_MERGE_MAX_BYTES`,
+    /// populating `conflicts` on over-budget / over-runs / missing-snapshot settles.
+    fn merge_pages_direct_tracked(
+        &self,
+        ranges: &mut Vec<(usize, usize)>,
+        runs_left: &mut usize,
+        merged_any: &mut bool,
+        over_budget_why: usize,
+        title: &mut [u8],
+        conflicts: &mut crate::page_writes::PageSet,
+    ) -> Option<usize> {
+        use crate::guard_reentry::{UNWATCHED_MERGE_MAX_BYTES, UnwatchedMergeOutcome, merge_unwatched_plan};
+        match merge_unwatched_plan(
+            ranges,
+            PAGE,
+            UNWATCHED_MERGE_MAX_BYTES,
+            runs_left,
+            title,
+            |lo, slice, rl| match self.merge_page_slice_tracked(slice, lo, rl, merged_any, conflicts) {
+                Ok(()) => Ok((true, 0, 0)),
+                Err(2) => Err(UnwatchedMergeOutcome::SettleOverRuns),
+                Err(_) => Err(UnwatchedMergeOutcome::SettleNoSnapshot),
+            },
+        ) {
+            UnwatchedMergeOutcome::Clean | UnwatchedMergeOutcome::Merged { .. } => None,
+            UnwatchedMergeOutcome::SettleOverBudget => {
+                for &(a, e) in ranges.iter() {
+                    conflicts.insert_bytes(a, e);
+                    self.record_hot_bytes(a, e);
+                }
+                Some(over_budget_why)
+            }
+            UnwatchedMergeOutcome::SettleOverRuns => Some(2),
+            UnwatchedMergeOutcome::SettleNoSnapshot => Some(3),
+        }
+    }
+
+    /// Tracked variant of [`Shadow::stale_under_writes`] (`VICTORY_PAGE_WRITES_TRACK=1`):
+    /// checks exact disjoint refresh `ranges` against `self.pending` without
+    /// bounding-box collapse, populates `conflicts` with overlapping 4 KiB pages
+    /// for narrow per-flight waits, and records hot-spot/interval counters.
+    pub(crate) fn stale_under_writes_tracked(
+        &self,
+        ranges: &[(usize, usize)],
+        conflicts: &mut crate::page_writes::PageSet,
+    ) -> bool {
+        crate::page_writes::note_cpu_check(ranges.len() as u64);
+        let mut busy = self.busy_for_ranges(ranges);
+        if busy.is_empty() || self.place.is_some() {
+            crate::page_writes::note_settle_avoided(1);
+            return false;
+        }
+        let busy_bytes = crate::guard_reentry::coalesce_ranges(&mut busy);
+        if self.watched.is_not_watched() {
+            let has_changes = self.unwatched_has_changes_tracked(&busy, busy_bytes, conflicts);
+            if !has_changes {
+                crate::page_writes::note_settle_avoided(1);
+            }
+            return has_changes;
+        }
+        let start = self.start as usize;
+        let base = start / PAGE;
+        let frame = crate::queue::presented();
+        let recheck = crate::watch::deferred_recheck_frames();
+        let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        let mut any_conflict = false;
+        for (a, e) in busy {
+            if self.watched.is_still_deferred(a, e, frame, recheck, &crate::guard_reentry::MAPPING_EVENTS) {
+                continue;
+            }
+            match crate::watch::asked(a, e) {
+                Some((_, written)) => {
+                    for page in stale_pages_in(base, &copied, a, e, &written) {
+                        let (lo, hi) = ((page * PAGE).max(a), ((page + 1) * PAGE).min(e));
+                        if lo < hi {
+                            conflicts.insert_bytes(lo, hi);
+                            self.record_hot_bytes(lo, hi);
+                            any_conflict = true;
+                        }
+                    }
+                }
+                None => {
+                    conflicts.insert_bytes(a, e);
+                    self.record_hot_bytes(a, e);
+                    any_conflict = true;
+                }
+            }
+        }
+        if !any_conflict {
+            crate::page_writes::note_settle_avoided(1);
+        }
+        any_conflict
+    }
+
+    /// Tracked variant of [`Shadow::merge_under_writes`] (`VICTORY_PAGE_WRITES_TRACK=1`):
+    /// checks exact disjoint refresh `ranges` against `self.pending` without
+    /// collapsing disjoint refreshes across gaps. Keeps watchfix's split-watch /
+    /// transient / bounded unwatched-merge semantics while populating `conflicts`
+    /// with the exact conflicting 4 KiB pages so the caller waits only for the
+    /// flight(s) that wrote those pages.
+    pub(crate) fn merge_under_writes_tracked(
+        &self,
+        ranges: &[(usize, usize)],
+        runs_left: &mut usize,
+        merged_any: &mut bool,
+        conflicts: &mut crate::page_writes::PageSet,
+    ) -> TrackedMergeOutcome {
+        crate::page_writes::note_cpu_check(ranges.len() as u64);
+        let mut busy = self.busy_for_ranges(ranges);
+        if busy.is_empty() || self.place.is_some() {
+            crate::page_writes::note_settle_avoided(1);
+            return TrackedMergeOutcome::Disjoint;
+        }
+        let _ = crate::guard_reentry::coalesce_ranges(&mut busy);
+        let mut title = vec![0u8; PAGE];
+        if self.watched.is_not_watched() {
+            if let Some(why) = self.merge_pages_direct_tracked(&mut busy, runs_left, merged_any, 0, &mut title, conflicts) {
+                MERGE_WHY[why].fetch_add(1, Ordering::Relaxed);
+                return TrackedMergeOutcome::NeedsSettle;
+            }
+            crate::page_writes::note_settle_avoided(1);
+            return TrackedMergeOutcome::CleanOrMerged;
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let base = start / PAGE;
+        let frame = crate::queue::presented();
+        let recheck = crate::watch::deferred_recheck_frames();
+        let watch_log = crate::watch::watch_log();
+        for (a, e) in busy {
+            if self.watched.is_still_deferred(a, e, frame, recheck, &crate::guard_reentry::MAPPING_EVENTS) {
+                continue;
+            }
+            let seq_before = crate::watch::mapping_seq();
+            let prev_state = self.watched.state();
+            let mut detail = crate::guard_reentry::WatchProbeDetail::default();
+            let mut written = WRITTEN.take();
+            let now = match crate::watch::writes_into_detail(
+                a,
+                e,
+                true,
+                &mut written,
+                watch_log.then_some(&mut detail),
+            ) {
+                crate::watch::WriteWatchResult::Watched { now, split_rescued } => {
+                    self.watched.record_probe(
+                        crate::guard_reentry::ProbeOutcome::Watched,
+                        seq_before,
+                        a,
+                        e,
+                        frame,
+                        &crate::guard_reentry::MAPPING_EVENTS,
+                    );
+                    if split_rescued && watch_log {
+                        self.log_watch_detail("merge_under_writes_tracked", "split-rescued", a, e, prev_state, &detail, false);
+                    }
+                    now
+                }
+                crate::watch::WriteWatchResult::Deferred => {
+                    WRITTEN.set(written);
+                    if self.watched.record_probe(
+                        crate::guard_reentry::ProbeOutcome::DeferredUnmapped,
+                        seq_before,
+                        a,
+                        e,
+                        frame,
+                        &crate::guard_reentry::MAPPING_EVENTS,
+                    ) == crate::guard_reentry::DeferAction::NewlyDeferred
+                    {
+                        crate::guard_reentry::record_watch_deferred(1);
+                    }
+                    continue;
+                }
+                crate::watch::WriteWatchResult::Transient => {
+                    WRITTEN.set(written);
+                    self.watched.record_probe(
+                        crate::guard_reentry::ProbeOutcome::Transient,
+                        seq_before,
+                        a,
+                        e,
+                        frame,
+                        &crate::guard_reentry::MAPPING_EVENTS,
+                    );
+                    crate::guard_reentry::record_watch_transient(1);
+                    if watch_log {
+                        self.log_watch_detail("merge_under_writes_tracked", "transient", a, e, prev_state, &detail, false);
+                    }
+                    let mut single = vec![(a, e)];
+                    if let Some(why) = self.merge_pages_direct_tracked(&mut single, runs_left, merged_any, 1, &mut title, conflicts) {
+                        MERGE_WHY[why].fetch_add(1, Ordering::Relaxed);
+                        return TrackedMergeOutcome::NeedsSettle;
+                    }
+                    continue;
+                }
+                crate::watch::WriteWatchResult::NotWatchable { partial_watched } => {
+                    WRITTEN.set(written);
+                    if partial_watched {
+                        self.watched.record_probe(
+                            crate::guard_reentry::ProbeOutcome::Transient,
+                            seq_before,
+                            a,
+                            e,
+                            frame,
+                            &crate::guard_reentry::MAPPING_EVENTS,
+                        );
+                        crate::guard_reentry::record_watch_transient(1);
+                        if watch_log {
+                            self.log_watch_detail("merge_under_writes_tracked", "partial-not-watchable", a, e, prev_state, &detail, false);
+                        }
+                    } else {
+                        self.watched.record_probe(
+                            crate::guard_reentry::ProbeOutcome::NotWatchable,
+                            seq_before,
+                            a,
+                            e,
+                            frame,
+                            &crate::guard_reentry::MAPPING_EVENTS,
+                        );
+                        let after = self.watched.state();
+                        if prev_state != crate::guard_reentry::WATCH_NOT_WATCHED
+                            && after == crate::guard_reentry::WATCH_NOT_WATCHED
+                        {
+                            crate::guard_reentry::record_watch_not_watched(1);
+                            if watch_log {
+                                self.log_watch_detail("merge_under_writes_tracked", "became NOT_WATCHED", a, e, prev_state, &detail, true);
+                            }
+                        } else if after != crate::guard_reentry::WATCH_NOT_WATCHED {
+                            crate::guard_reentry::record_watch_transient(1);
+                            if watch_log {
+                                self.log_watch_detail("merge_under_writes_tracked", "active-copy-subrange-not-watchable", a, e, prev_state, &detail, false);
+                            }
+                        }
+                    }
+                    let mut single = vec![(a, e)];
+                    if let Some(why) = self.merge_pages_direct_tracked(&mut single, runs_left, merged_any, 1, &mut title, conflicts) {
+                        MERGE_WHY[why].fetch_add(1, Ordering::Relaxed);
+                        return TrackedMergeOutcome::NeedsSettle;
+                    }
+                    continue;
+                }
+            };
+            let stale: Vec<usize> = {
+                let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+                stale_pages_in(base, &copied, a, e, &written)
+            };
+            WRITTEN.set(written);
+            for page in stale {
+                let (lo, hi) = ((page * PAGE).max(a), ((page + 1) * PAGE).min(e));
+                if lo >= hi {
+                    continue;
+                }
+                if let Err(why) = self.merge_page_slice_tracked(&mut title[..hi - lo], lo, runs_left, merged_any, conflicts) {
+                    MERGE_WHY[why].fetch_add(1, Ordering::Relaxed);
+                    return TrackedMergeOutcome::NeedsSettle;
+                }
+                if (page * PAGE).max(start) >= a && ((page + 1) * PAGE).min(end) <= e {
+                    let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(at) = copied.get_mut(page - base) {
+                        *at = now;
+                    }
+                }
+            }
+        }
+        crate::page_writes::note_settle_avoided(1);
+        TrackedMergeOutcome::CleanOrMerged
     }
 
     /// At submission: copies what changed of `[address, address + len)`

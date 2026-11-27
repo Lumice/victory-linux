@@ -304,7 +304,17 @@ pub(crate) fn ready(
             shadow.refresh(list, start, len);
         }
         if writes && (first_write || n >= numbered) {
-            shadow.gpu_writes(list, start, len);
+            if crate::page_writes::enabled() {
+                shadow.gpu_writes_sourced(
+                    list,
+                    start,
+                    len,
+                    crate::page_writes::WriteSource::SlotMemory,
+                );
+                crate::page_writes::note_fallback(crate::page_writes::FallbackSource::SlotMemory);
+            } else {
+                shadow.gpu_writes(list, start, len);
+            }
             crate::host::note_shader_uav_write(list, shadow, start as usize, len as usize);
         }
     }
