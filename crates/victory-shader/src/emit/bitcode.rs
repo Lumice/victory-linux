@@ -60,6 +60,8 @@ struct Global {
     space: u32,
     /// An internal constant with this initialiser (a constant table).
     init: Option<u32>,
+    /// Emit `unnamed_addr` on the LLVM global (matching DXC `static const`).
+    unnamed_addr: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -711,6 +713,7 @@ impl Module {
             ptr,
             space,
             init: None,
+            unnamed_addr: false,
         });
         V::Global(self.globals.len() as u32 - 1)
     }
@@ -726,6 +729,23 @@ impl Module {
             self.globals[n as usize].init = Some(i);
         }
         g
+    }
+
+    /// An internal `unnamed_addr` constant global (matching DXC `static const`).
+    pub fn constant_global_unnamed(&mut self, name: &str, init: V) -> V {
+        let g = self.constant_global(name, init);
+        if let V::Global(n) = g {
+            self.globals[n as usize].unnamed_addr = true;
+        }
+        g
+    }
+
+    #[cfg(test)]
+    pub(crate) fn all_priv_unnamed(&self) -> bool {
+        self.globals
+            .iter()
+            .filter(|g| g.space == 0)
+            .all(|g| g.unnamed_addr)
     }
 
     /// Notes what instruction `v` is for (see [`Tag`]); only when modules
@@ -970,22 +990,42 @@ impl Module {
         for g in &self.globals {
             // [type, address space << 2 | explicit type | constant, init id
             // + 1, linkage (external 0, internal 3), log2 alignment + 1,
-            // section]
+            // section, (visibility, threadlocal, unnamed_addr, ext_init, dll, comdat)]
             let (constant, init, linkage) = match g.init {
                 Some(i) => (1, first_const + u64::from(i) + 1, 3),
                 None => (0, 0, 0),
             };
-            w.record(
-                7,
-                &[
-                    u64::from(g.ty.0),
-                    u64::from(g.space) << 2 | 2 | constant,
-                    init,
-                    linkage,
-                    3,
-                    0,
-                ],
-            );
+            if g.unnamed_addr {
+                w.record(
+                    7,
+                    &[
+                        u64::from(g.ty.0),
+                        u64::from(g.space) << 2 | 2 | constant,
+                        init,
+                        linkage,
+                        3,
+                        0,
+                        0,
+                        0,
+                        1,
+                        0,
+                        0,
+                        0,
+                    ],
+                );
+            } else {
+                w.record(
+                    7,
+                    &[
+                        u64::from(g.ty.0),
+                        u64::from(g.space) << 2 | 2 | constant,
+                        init,
+                        linkage,
+                        3,
+                        0,
+                    ],
+                );
+            }
         }
         for f in &self.funcs {
             // [type, cc, isproto, linkage, paramattr, align, section,

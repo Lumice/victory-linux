@@ -53,6 +53,9 @@ pub struct Census {
     pub paired: bool,
     /// True when wave64 split-LDS mode injected barriers before LDS accesses.
     pub split_lds: bool,
+    /// Total size in bytes of globals declared in address space 0 (proxy for
+    /// per-thread private/local memory, e.g. embedded constant tables).
+    pub priv_mem_bytes: u32,
 }
 
 thread_local! {
@@ -168,6 +171,7 @@ impl Module {
         let mut c = Census {
             paired: self.paired,
             split_lds: self.split_lds,
+            priv_mem_bytes: self.priv_mem_bytes(),
             ..Census::default()
         };
         let mut slot = vec![u32::MAX; self.insts.len()];
@@ -305,6 +309,27 @@ impl Module {
         c.peak_live = peak as u32;
         c
     }
+
+    fn type_bytes(&self, ty: super::Ty) -> u32 {
+        match self.types.get(ty.0 as usize) {
+            Some(TypeDef::Int(bits)) => bits.div_ceil(8),
+            Some(TypeDef::Half) => 2,
+            Some(TypeDef::Float) => 4,
+            Some(TypeDef::Double) => 8,
+            Some(TypeDef::Array(n, elem)) => n.saturating_mul(self.type_bytes(*elem)),
+            Some(TypeDef::Struct(_, fields)) => fields
+                .iter()
+                .fold(0u32, |acc, &f| acc.saturating_add(self.type_bytes(f))),
+            _ => 0,
+        }
+    }
+
+    fn priv_mem_bytes(&self) -> u32 {
+        self.globals
+            .iter()
+            .filter(|g| g.space == 0)
+            .fold(0u32, |acc, g| acc.saturating_add(self.type_bytes(g.ty)))
+    }
 }
 
 #[cfg(test)]
@@ -338,5 +363,22 @@ mod tests {
         assert!(stats.peak_live >= 2, "a and b overlap live: {}", stats.peak_live);
         assert!(stats.paired);
         assert!(!stats.split_lds);
+        assert_eq!(stats.priv_mem_bytes, 0);
+    }
+
+    #[test]
+    fn census_reports_priv_mem_bytes() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let arr16 = m.array(16, i32t);
+        let init: Vec<_> = (0..16).map(|n| m.i32(n)).collect();
+        let agg = m.aggregate(arr16, &init);
+        let _code = m.constant_global_unnamed("code", agg);
+        // Address space 3 (groupshared LDS) must not be counted in priv_mem_bytes.
+        let arr128 = m.array(128, i32t);
+        let _lds = m.global("lds", arr128, 3);
+        let b0 = m.new_block();
+        m.terminate(b0, Term::Ret);
+        assert_eq!(m.census().priv_mem_bytes, 16 * 4);
     }
 }

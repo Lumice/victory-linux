@@ -75,6 +75,12 @@ pub(crate) struct Lowered {
     /// Whether the program uses wave operations.
     #[cfg(test)]
     pub wave_ops: bool,
+    /// Post-optimisation census (tests only).
+    #[cfg(test)]
+    pub census: super::bitcode::census::Census,
+    /// Whether every address-space-0 global carries `unnamed_addr` (tests only).
+    #[cfg(test)]
+    pub all_priv_unnamed: bool,
 }
 
 pub(crate) struct Parts<'a> {
@@ -312,6 +318,10 @@ struct Lower<'a> {
     /// The program's constant table (the code from the first byte read
     /// through `s_getpc_b64` on): global, first byte, dwords.
     code_table: Option<(V, u32, u32)>,
+    /// Under `VICTORY_SHADER_CODE_TABLE=1`: cached `(first_byte, dedup_dwords)`
+    /// of the embedded code table so constant-index reads fold without emitting
+    /// a global array.
+    code_bounds: Option<(u32, u32)>,
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
@@ -2825,6 +2835,7 @@ impl<'a> Lower<'a> {
             sections: HashMap::new(),
             section_out: HashSet::new(),
             code_table: None,
+            code_bounds: None,
             counters: HashMap::new(),
             traces: p.blocks.iter().any(|b| b.insts.iter().any(|i| i.name().starts_with("image_bvh"))),
             abort: None,
@@ -2895,11 +2906,302 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// Reads one little-endian dword from `code` at byte offset `at`, zero-padding
+    /// a partial trailing chunk identically to `chunks(4)`.
+    fn code_word_at(code: &[u8], at: usize) -> u32 {
+        let mut w = [0u8; 4];
+        if let Some(slice) = code.get(at..) {
+            let n = slice.len().min(4);
+            w[..n].copy_from_slice(&slice[..n]);
+        }
+        u32::from_le_bytes(w)
+    }
+
+    fn def_inst(&self, v: Value) -> Option<&'a Inst> {
+        let &b = self.def_block.get(&v)?;
+        self.x.p.blocks[b]
+            .insts
+            .iter()
+            .find(|inst| inst.writes.iter().any(|w| w.1 == v))
+    }
+
+    /// Resolves an IR operand to either a constant `u32` (looking through
+    /// unmodified `s_mov_b32`/`v_mov_b32` copies) or an SSA `Value`.
+    fn ir_const_or_val(&self, inst: &Inst, op: &Operand, depth: u32) -> Option<Result<u32, Value>> {
+        match *op {
+            Operand::Literal(x) => Some(Ok(x)),
+            Operand::Const(c) => crate::resource::inline(c).map(Ok),
+            Operand::Scalar { code, .. } if code != NULL => {
+                let v = inst.read(Reg::S(code))?;
+                Some(self.ir_const_follow(v, depth))
+            }
+            Operand::Vector { reg, .. } => {
+                let v = inst.read(Reg::V(reg))?;
+                Some(self.ir_const_follow(v, depth))
+            }
+            _ => None,
+        }
+    }
+
+    fn ir_const_follow(&self, v: Value, depth: u32) -> Result<u32, Value> {
+        if depth == 0 {
+            return Err(v);
+        }
+        let Some(def) = self.def_inst(v) else {
+            return Err(v);
+        };
+        match (def.name(), &def.fields) {
+            ("s_mov_b32", Fields::Sop { src, .. })
+                if def.writes.first().is_some_and(|w| w.1 == v) =>
+            {
+                src.first()
+                    .and_then(|o| self.ir_const_or_val(def, o, depth - 1))
+                    .unwrap_or(Err(v))
+            }
+            ("v_mov_b32", Fields::Valu(f))
+                if def.writes.first().is_some_and(|w| w.1 == v)
+                    && f.abs == 0
+                    && f.neg == 0
+                    && f.sdwa.is_none()
+                    && f.dpp.is_none() =>
+            {
+                f.src
+                    .first()
+                    .and_then(|o| self.ir_const_or_val(def, o, depth - 1))
+                    .unwrap_or(Err(v))
+            }
+            _ => Err(v),
+        }
+    }
+
+    /// Computes the constant byte offset (`pc_next + const_adds`) of an IR value
+    /// built on an `s_getpc_b64` low dword (matching `resource::code_base` +
+    /// `sum`). Returns `None` if `v` does not carry an `s_getpc_b64` spine.
+    fn code_arm_base(&self, v: Value, depth: u32) -> Option<u32> {
+        if depth == 0 {
+            return None;
+        }
+        let inst = self.def_inst(v)?;
+        match (inst.name(), &inst.fields) {
+            ("s_getpc_b64", _) if inst.writes.first().is_some_and(|w| w.1 == v) => {
+                Some(inst.machine.offset as u32 + 4)
+            }
+            ("s_mov_b32", Fields::Sop { src, .. })
+                if inst.writes.first().is_some_and(|w| w.1 == v) =>
+            {
+                match self.ir_const_or_val(inst, src.first()?, 4)? {
+                    Err(inner) => self.code_arm_base(inner, depth - 1),
+                    Ok(_) => None,
+                }
+            }
+            ("v_mov_b32" | "v_readfirstlane_b32", Fields::Valu(f))
+                if inst.writes.first().is_some_and(|w| w.1 == v)
+                    && f.abs == 0
+                    && f.neg == 0
+                    && f.sdwa.is_none()
+                    && f.dpp.is_none() =>
+            {
+                match self.ir_const_or_val(inst, f.src.first()?, 4)? {
+                    Err(inner) => self.code_arm_base(inner, depth - 1),
+                    Ok(_) => None,
+                }
+            }
+            ("s_add_u32" | "s_add_i32", Fields::Sop { src, .. })
+                if inst.writes.first().is_some_and(|w| w.1 == v) =>
+            {
+                let a = self.ir_const_or_val(inst, src.first()?, 4)?;
+                let b = self.ir_const_or_val(inst, src.get(1)?, 4)?;
+                self.code_add_base(a, b, depth - 1)
+            }
+            ("v_add_co_u32" | "v_add_nc_u32", Fields::Valu(f))
+                if f.abs == 0
+                    && f.neg == 0
+                    && f.sdwa.is_none()
+                    && f.dpp.is_none()
+                    && matches!(f.dst, Some(Operand::Vector { reg, .. }) if inst.write(Reg::V(reg)) == Some(v)) =>
+            {
+                let a = self.ir_const_or_val(inst, f.src.first()?, 4)?;
+                let b = self.ir_const_or_val(inst, f.src.get(1)?, 4)?;
+                self.code_add_base(a, b, depth - 1)
+            }
+            _ => None,
+        }
+    }
+
+    fn code_add_base(
+        &self,
+        a: Result<u32, Value>,
+        b: Result<u32, Value>,
+        depth: u32,
+    ) -> Option<u32> {
+        match (a, b) {
+            (Err(va), Ok(k)) => self.code_arm_base(va, depth).map(|base| base.wrapping_add(k)),
+            (Ok(k), Err(vb)) => self.code_arm_base(vb, depth).map(|base| base.wrapping_add(k)),
+            (Err(va), Err(vb)) => match (self.code_arm_base(va, depth), self.code_arm_base(vb, depth))
+            {
+                (Some(base), None) | (None, Some(base)) => Some(base),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Minimum referenced byte offset for a `param == CODE` address, looking
+    /// through `resource::code_join` phis (which carry `offset = 0` because
+    /// each incoming arm already includes its own `s_getpc_b64` offset).
+    fn code_address_min_base(&self, a: Address) -> u32 {
+        if let Some(d) = a.dynamic
+            && let Some(&(b, pi)) = self.phi_at.get(&d)
+        {
+            let args = &self.x.p.blocks[b].phis[pi].args;
+            let mut min_arm: Option<u32> = None;
+            let mut any_pc = false;
+            let mut all_pc = true;
+            for &arg in args {
+                if arg == d {
+                    continue;
+                }
+                match self.code_arm_base(arg, 8) {
+                    Some(base) => {
+                        any_pc = true;
+                        let off = base.wrapping_add(a.offset) & !3;
+                        min_arm = Some(min_arm.map_or(off, |m| m.min(off)));
+                    }
+                    None => all_pc = false,
+                }
+            }
+            if any_pc {
+                return if all_pc {
+                    min_arm.unwrap_or(0)
+                } else {
+                    0
+                };
+            }
+        }
+        a.offset & !3
+    }
+
+    /// Tight `(first_byte, dedup_dwords)` slice of `self.x.native.code` for
+    /// `VICTORY_SHADER_CODE_TABLE=1`: computes `first` across all `CODE`
+    /// addresses (including `code_join` phi arms and `s_buffer_load` immediate
+    /// offsets) and trims identical trailing padding dwords (such as `s_code_end`
+    /// `0xBF9F0000`), keeping one copy of the final dword so out-of-range
+    /// clamping returns the exact same value.
+    fn code_table_bounds(&mut self) -> Result<(u32, u32), Why> {
+        if let Some(b) = self.code_bounds {
+            return Ok(b);
+        }
+        let mut first: Option<u32> = None;
+        let mut note = |off: u32| {
+            let aligned = off & !3;
+            first = Some(first.map_or(aligned, |m| m.min(aligned)));
+        };
+        for &(_, a) in &self.x.res.scalar {
+            if a.param == CODE {
+                note(self.code_address_min_base(a));
+            }
+        }
+        for d in &self.x.res.descriptors {
+            let inst_off = match self
+                .x
+                .p
+                .blocks
+                .get(d.site.0)
+                .and_then(|blk| blk.insts.get(d.site.1))
+            {
+                Some(Inst {
+                    fields: Fields::Smem { offset, .. },
+                    ..
+                }) => *offset,
+                _ => 0,
+            };
+            for l in d.source.leaves() {
+                if let Source::Built { address, .. } = l
+                    && address.param == CODE
+                {
+                    let base = self.code_address_min_base(*address);
+                    note(base);
+                    if inst_off != 0 {
+                        note(base.wrapping_add(inst_off as u32));
+                    }
+                }
+            }
+        }
+        let first = first.ok_or("a code table")?;
+        let code = &self.x.native.code;
+        let tail = code
+            .get(first as usize..)
+            .ok_or("a code table past the code")?;
+        let total = tail.len().div_ceil(4) as u32;
+        if total == 0 {
+            return Err("a code table past the code");
+        }
+        // Strip duplicate trailing dwords (keeping 1 copy of the final dword):
+        // out-of-range clamp returns `words[len - 1]`, which is identical for
+        // every index in `[len - 1 .. total]`.
+        let last_word = Self::code_word_at(code, first as usize + 4 * (total as usize - 1));
+        let mut len = total;
+        while len > 1
+            && Self::code_word_at(code, first as usize + 4 * (len as usize - 2)) == last_word
+        {
+            len -= 1;
+        }
+        self.code_bounds = Some((first, len));
+        Ok((first, len))
+    }
+
     /// The dword of the program's code at byte `byte` (a constant table
     /// the compiler appends to the code), as an internal constant array.
     // shortcut: an index outside the table reads its last dword (the
     // console would read whatever memory follows the code).
     fn code_dword(&mut self, byte: V) -> Result<V, Why> {
+        if super::shader_code_table() {
+            let (base_v, add_k) = self.s.m.split_const_add(byte);
+            if base_v.is_none() {
+                let (base, len) = self.code_table_bounds()?;
+                let rel = add_k.wrapping_sub(base);
+                let idx = (rel >> 2).min(len - 1);
+                let word = Self::code_word_at(&self.x.native.code, base as usize + 4 * idx as usize);
+                return Ok(self.s.m.i32(word));
+            }
+            let (g, base, len) = match self.code_table {
+                Some(t) => t,
+                None => {
+                    let (first, len) = self.code_table_bounds()?;
+                    let code = &self.x.native.code;
+                    let elems: Vec<V> = (0..len)
+                        .map(|i| {
+                            let w = Self::code_word_at(code, first as usize + 4 * i as usize);
+                            self.s.m.i32(w)
+                        })
+                        .collect();
+                    let arr = self.s.m.array(len, self.s.t.i32);
+                    let init = self.s.m.aggregate(arr, &elems);
+                    let g = self.s.m.constant_global_unnamed("code", init);
+                    let t = (g, first, len);
+                    self.code_table = Some(t);
+                    t
+                }
+            };
+            let c = self.cur;
+            let x = base_v.unwrap();
+            let rel = if add_k == base {
+                x
+            } else if add_k > base {
+                let d = self.s.m.i32(add_k - base);
+                self.s.m.bin(c, Bin::Add, x, d)
+            } else {
+                let d = self.s.m.i32(base - add_k);
+                self.s.m.bin(c, Bin::Sub, x, d)
+            };
+            let two = self.s.m.i32(2);
+            let index = self.s.m.bin(c, Bin::LShr, rel, two);
+            let last = self.s.m.i32(len - 1);
+            let over = self.s.m.cmp(c, pred::IUGT, index, last);
+            let index = self.s.m.select(c, over, last, index);
+            let at = self.s.m.element(c, g, index);
+            return Ok(self.s.m.load(c, at));
+        }
         let (g, base, len) = match self.code_table {
             Some(t) => t,
             None => {
@@ -3712,6 +4014,14 @@ impl<'a> Lower<'a> {
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
+        #[cfg(test)]
+        let nonuniform_handles = self.s.nonuniform_handles;
+        #[cfg(test)]
+        let wave_ops = self.s.flags & flags::WAVE_OPS != 0;
+        #[cfg(test)]
+        let (dxil, census, all_priv_unnamed) = self.s.finish_with_census();
+        #[cfg(not(test))]
+        let dxil = self.s.finish();
         Ok(Lowered {
             wave_size,
             cmp_samplers,
@@ -3719,10 +4029,14 @@ impl<'a> Lower<'a> {
             root_srvs,
             root_uavs,
             #[cfg(test)]
-            nonuniform_handles: self.s.nonuniform_handles,
+            nonuniform_handles,
             #[cfg(test)]
-            wave_ops: self.s.flags & flags::WAVE_OPS != 0,
-            dxil: self.s.finish(),
+            wave_ops,
+            #[cfg(test)]
+            census,
+            #[cfg(test)]
+            all_priv_unnamed,
+            dxil,
             user_data,
             samplers: self.samplers,
         })

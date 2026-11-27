@@ -480,6 +480,45 @@ pub(crate) fn with_shader_scoped_barrier<R>(on: bool, f: impl FnOnce() -> R) -> 
     r
 }
 
+/// Shrink embedded `s_getpc_b64` constant tables (`param == CODE`) to the
+/// actually referenced dword subrange (`VICTORY_SHADER_CODE_TABLE=1`, off by
+/// default so legacy output is unchanged):
+/// - computes the minimum referenced byte offset through `code_join` phis so
+///   joined table addresses do not copy 16–18 KiB of leading machine code;
+/// - trims unreachable trailing `s_code_end` padding and bounds dynamic
+///   indices via interval/known-bits analysis (splitting disjoint clusters if
+///   separated by a large gap, and dropping redundant index clamps when
+///   in-bounds is proven);
+/// - folds constant-offset table reads directly to immediates and marks
+///   remaining constant globals `unnamed_addr` (matching DXC), keeping every
+///   table well below NVIDIA's 16 KiB constant-bank promotion limit.
+///
+/// Part of the translation: `build.rs` hashes `VICTORY_SHADER_CODE_TABLE`
+/// into [`translation_fingerprint`].
+pub fn shader_code_table() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_CODE_TABLE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_SHADER_CODE_TABLE").is_some_and(|v| v == "1")
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_CODE_TABLE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_shader_code_table<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let prev = TEST_CODE_TABLE.replace(Some(on));
+    let r = f();
+    TEST_CODE_TABLE.set(prev);
+    r
+}
+
 /// Everything a translation depends on besides the container: the
 /// translator's own source (hashed at build time), the value of every
 /// `VICTORY_*` switch it reads, the host facts the device hands it (widest
@@ -2925,5 +2964,132 @@ mod barycentric_tests {
             !without_gid.user_data.iter().any(|u| u.root == spread),
             "compute shader without GroupId(0) must not request USER_DISPATCH_SPREAD"
         );
+    }
+
+    #[test]
+    fn code_table_option_trims_joined_table_and_trailing_padding() {
+        use crate::native::{ComputeIo, RootParam};
+        use crate::{ResourceType, UsedResource};
+        assert!(
+            env!("VICTORY_SHADER_SWITCHES")
+                .split(',')
+                .any(|s| s == "VICTORY_SHADER_CODE_TABLE"),
+            "VICTORY_SHADER_CODE_TABLE must be in translation_fingerprint switches"
+        );
+        // Compute shader with 128 bytes of leading NOPs, then a `code_join` phi
+        // merging two `s_getpc_b64 + const_offset` paths into a dynamic load from
+        // an 8-dword embedded constant table followed by 16 trailing `s_code_end`
+        // dwords (same shape as CS_InterpolateStrands / CS_ReconstructRaymarchClassified).
+        let mut words: Vec<u32> = vec![0xBF80_0000; 32]; // 32 x s_nop 0 (128 bytes of leading code)
+        let getpc_idx = words.len();
+        words.extend_from_slice(&[
+            0xBE82_1F00,                                            // s_getpc_b64 s[2:3]
+            0x8002_FF02,                                            // s_add_u32 s2, s2, lit
+            0,                                                      // literal: byte delta to table (patched below)
+            0x8203_8003,                                            // s_addc_u32 s3, s3, 0
+            0xBE80_0000 | (5 << 16) | (0x03 << 8) | 0x80,           // s_mov_b32 s5, 0
+            (0x3D << 26) | (0x02 << 18) | (8 << 6) | (4 >> 1),      // s_load_dwordx4 s[8:11], s[4:5], 0
+            125 << 25,
+            0x3602_0087,                                            // v_and_b32 v1, 7, v0
+            0x3402_0282,                                            // v_lshlrev_b32 v1, 2, v1
+            0x360C_0083,                                            // v_and_b32 v6, 3, v0
+            0x340C_0C82,                                            // v_lshlrev_b32 v6, 2, v6
+            0xBF06_8006,                                            // s_cmp_eq_u32 s6, 0
+            0xBF85_0005,                                            // s_cbranch_scc1 +5 (to second path)
+            0xD70F_0402,                                            // v_add_co_u32 v2, s4, v1, s2
+            0x0000_0501,
+            0xD528_0403,                                            // v_add_co_ci_u32 v3, s4, 0, s3, s4
+            0x0010_0680,
+            0xBF82_0004,                                            // s_branch +4 (to join)
+            0xD70F_0402,                                            // v_add_co_u32 v2, s4, v6, s2
+            0x0000_0506,
+            0xD528_0403,                                            // v_add_co_ci_u32 v3, s4, 0, s3, s4
+            0x0010_0680,
+            0xDC30_8000,                                            // global_load_dword v4, v[2:3], null
+            0x047D_0002,
+            0x340A_0082,                                            // v_lshlrev_b32 v5, 2, v0
+            0xBF8C_C07F,                                            // s_waitcnt lgkmcnt(0)
+            (0x38 << 26) | (0x1C << 18) | (1 << 12),                // buffer_store_dword v4, v5, s[8:11], 0 offen
+            (0x80 << 24) | ((8 >> 2) << 16) | (4 << 8) | 5,
+            S_ENDPGM,
+        ]);
+        // Fix up the exact byte delta from after s_getpc_b64 to the table start.
+        let after_getpc_bytes = (getpc_idx + 1) * 4;
+        let table_start_bytes = words.len() * 4;
+        words[getpc_idx + 2] = (table_start_bytes - after_getpc_bytes) as u32;
+        // 8-dword constant table + 16 trailing s_code_end dwords.
+        for k in 0..8u32 {
+            words.push(0x1111_0000 + k);
+        }
+        words.extend(std::iter::repeat_n(0xBF9F_0000u32, 16));
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 4,
+                slot: 0,
+            }],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 0,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: (6 << 1) | (1 << 7),
+                threads: [64, 1, 1],
+            }),
+            code,
+        };
+        let lower_and_opt = |on: bool| {
+            with_shader_code_table(on, || {
+                let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+                let st = structure::structure(&p).expect("structure");
+                let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+                let io = io::raise(&p, &native).expect("io::raise");
+                lower::lower(&lower::Parts {
+                    native: &native,
+                    p: &p,
+                    st: &st,
+                    io: &io,
+                    res: &res,
+                    inputs: Vec::new(),
+                    outputs: Vec::new(),
+                    prims: Vec::new(),
+                    mesh_stride: 0,
+                    ieee_mode: false,
+                })
+                .expect("lower")
+            })
+        };
+        let legacy = lower_and_opt(false);
+        let trimmed = lower_and_opt(true);
+        // Legacy copies from byte 0 through all trailing s_code_end padding.
+        assert_eq!(legacy.census.priv_mem_bytes, native.code.len() as u32);
+        assert!(!legacy.all_priv_unnamed);
+        // Trimmed keeps only the 8 referenced table dwords (32 bytes) and marks unnamed_addr.
+        assert_eq!(trimmed.census.priv_mem_bytes, 8 * 4);
+        assert!(trimmed.all_priv_unnamed);
+        let empty_sig = container::signature(&[], true);
+        let bytes = crate::dxbc::build(&[(FourCC::ISG1, &empty_sig), (FourCC::OSG1, &empty_sig)]);
+        let c = Container::parse(&bytes).unwrap();
+        let host = with_shader_code_table(true, || {
+            let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+            let io = io::raise(&p, &native).unwrap();
+            emit(&c, &native, &p, &st, &io, &res).unwrap()
+        });
+        validate(&host);
     }
 }

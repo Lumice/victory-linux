@@ -64,6 +64,7 @@ struct Row {
     uav_barriers: u32,
     paired: u8,
     split_lds: u8,
+    priv_mem_bytes: u32,
     dxv: String,
 }
 
@@ -73,6 +74,7 @@ struct Config {
     heavy_logs: Vec<PathBuf>,
     only: HashSet<String>,
     out_tsv: Option<PathBuf>,
+    dump_dxil: Option<PathBuf>,
     dxv: Option<PathBuf>,
     dxv_scope: DxvScope,
     jobs: usize,
@@ -124,6 +126,7 @@ fn parse_args() -> Result<Config, String> {
         match a {
             "--heavy-log" => cfg.heavy_logs.push(PathBuf::from(next(&mut i, a)?)),
             "--out" => cfg.out_tsv = Some(PathBuf::from(next(&mut i, a)?)),
+            "--dump-dxil" => cfg.dump_dxil = Some(PathBuf::from(next(&mut i, a)?)),
             "--dxv" => cfg.dxv = Some(PathBuf::from(next(&mut i, a)?)),
             "--validate" => {
                 let v = next(&mut i, a)?;
@@ -546,8 +549,11 @@ fn write_tsv(path: &Path, rows: &[Row]) -> Result<(), String> {
     for k in census::KINDS {
         write!(w, "\t{k}").map_err(|e| e.to_string())?;
     }
-    writeln!(w, "\tpeak_live\tmax_block_phis\tuav_barriers\tpaired\tsplit_lds\terr")
-        .map_err(|e| e.to_string())?;
+    writeln!(
+        w,
+        "\tpeak_live\tmax_block_phis\tuav_barriers\tpaired\tsplit_lds\tpriv_mem_bytes\terr"
+    )
+    .map_err(|e| e.to_string())?;
     for r in rows {
         write!(
             w,
@@ -568,12 +574,13 @@ fn write_tsv(path: &Path, rows: &[Row]) -> Result<(), String> {
         }
         writeln!(
             w,
-            "\t{}\t{}\t{}\t{}\t{}\t{}",
+            "\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             r.peak_live,
             r.max_block_phis,
             r.uav_barriers,
             r.paired,
             r.split_lds,
+            r.priv_mem_bytes,
             r.err.replace(['\t', '\n', '\r'], " ")
         )
         .map_err(|e| e.to_string())?;
@@ -632,6 +639,7 @@ fn read_tsv(path: &Path) -> Result<Vec<Row>, String> {
             uav_barriers: get_u32("uav_barriers"),
             paired: get_u32("paired") as u8,
             split_lds: get_u32("split_lds") as u8,
+            priv_mem_bytes: get_u32("priv_mem_bytes"),
             err,
         });
     }
@@ -664,6 +672,9 @@ fn print_summary(rows: &[Row], heavy: &HashMap<String, f64>, top_n: usize, elaps
     let mut uav_barriers_sum = 0u64;
     let mut paired_count = 0usize;
     let mut split_lds_count = 0usize;
+    let mut priv_mem_shaders = 0usize;
+    let mut priv_mem_sum = 0u64;
+    let mut priv_mem_max = 0u32;
     let mut peak_lives: Vec<u32> = Vec::with_capacity(ok_rows.len());
     let mut max_phis: Vec<u32> = Vec::with_capacity(ok_rows.len());
     for r in &ok_rows {
@@ -672,6 +683,11 @@ fn print_summary(rows: &[Row], heavy: &HashMap<String, f64>, top_n: usize, elaps
         uav_barriers_sum += u64::from(r.uav_barriers);
         paired_count += usize::from(r.paired != 0);
         split_lds_count += usize::from(r.split_lds != 0);
+        if r.priv_mem_bytes > 0 {
+            priv_mem_shaders += 1;
+            priv_mem_sum += u64::from(r.priv_mem_bytes);
+            priv_mem_max = priv_mem_max.max(r.priv_mem_bytes);
+        }
         peak_lives.push(r.peak_live);
         max_phis.push(r.max_block_phis);
         for (s, &v) in dxil_sum.iter_mut().zip(&r.dxil) {
@@ -726,6 +742,13 @@ fn print_summary(rows: &[Row], heavy: &HashMap<String, f64>, top_n: usize, elaps
         uav_barriers_sum,
         paired_count,
         split_lds_count
+    );
+    println!(
+        "Private addrspace(0) proxy: shaders={} | sum={} B ({:.2} MiB) | max={} B",
+        priv_mem_shaders,
+        priv_mem_sum,
+        priv_mem_sum as f64 / (1024.0 * 1024.0),
+        priv_mem_max
     );
     if dxv_ok > 0 || !dxv_fail.is_empty() {
         println!(
@@ -844,6 +867,10 @@ fn compare_tsvs(before_path: &Path, after_path: &Path, heavy: &HashMap<String, f
     let mut a_mphi = 0u64;
     let mut b_uavb = 0u64;
     let mut a_uavb = 0u64;
+    let mut b_priv_n = 0usize;
+    let mut a_priv_n = 0usize;
+    let mut b_priv_b = 0u64;
+    let mut a_priv_b = 0u64;
     let mut regressed_status = 0usize;
     let mut improved_status = 0usize;
     let mut changed_shaders = 0usize;
@@ -861,9 +888,14 @@ fn compare_tsvs(before_path: &Path, after_path: &Path, heavy: &HashMap<String, f
                 a_mphi += u64::from(ar.max_block_phis);
                 b_uavb += u64::from(br.uav_barriers);
                 a_uavb += u64::from(ar.uav_barriers);
+                b_priv_n += usize::from(br.priv_mem_bytes > 0);
+                a_priv_n += usize::from(ar.priv_mem_bytes > 0);
+                b_priv_b += u64::from(br.priv_mem_bytes);
+                a_priv_b += u64::from(ar.priv_mem_bytes);
                 if br.dxil[0] != ar.dxil[0]
                     || br.dxil_bytes != ar.dxil_bytes
                     || br.uav_barriers != ar.uav_barriers
+                    || br.priv_mem_bytes != ar.priv_mem_bytes
                 {
                     changed_shaders += 1;
                 }
@@ -924,6 +956,14 @@ fn compare_tsvs(before_path: &Path, after_path: &Path, heavy: &HashMap<String, f
             a_uavb,
             du,
             pu
+        );
+    }
+    if b_priv_b > 0 || a_priv_b > 0 {
+        let dp = a_priv_b as i64 - b_priv_b as i64;
+        let pp = if b_priv_b > 0 { 100.0 * dp as f64 / b_priv_b as f64 } else { 0.0 };
+        println!(
+            "Private addrspace(0) proxy: shaders {} -> {} | bytes {} -> {} ({:+} / {:+.2}%)",
+            b_priv_n, a_priv_n, b_priv_b, a_priv_b, dp, pp
         );
     }
     println!("\nPer-category deltas (non-zero):");
@@ -1035,6 +1075,9 @@ fn main() {
         cfg.jobs
     );
 
+    if let Some(dir) = &cfg.dump_dxil {
+        let _ = fs::create_dir_all(dir);
+    }
     let next = AtomicUsize::new(0);
     let dxv_count = AtomicUsize::new(0);
     let rows: Mutex<Vec<Row>> = Mutex::new(Vec::with_capacity(inputs.len()));
@@ -1048,6 +1091,12 @@ fn main() {
                     match emit::translate(&item.bytes) {
                         Ok(shader) => {
                             let c = census::take(&shader.dxil).unwrap_or_default();
+                            if let Some(dir) = &cfg.dump_dxil {
+                                let _ = fs::write(
+                                    dir.join(format!("{}.{}.dxil", item.hash, stage.to_ascii_lowercase())),
+                                    &shader.dxil,
+                                );
+                            }
                             let want_dxv = match (&cfg.dxv, cfg.dxv_scope) {
                                 (Some(_), DxvScope::All) => true,
                                 (Some(_), DxvScope::Heavy) => heavy.contains_key(&item.hash),
@@ -1076,6 +1125,7 @@ fn main() {
                                 uav_barriers: c.uav_barriers,
                                 paired: u8::from(c.paired),
                                 split_lds: u8::from(c.split_lds),
+                                priv_mem_bytes: c.priv_mem_bytes,
                                 dxv,
                             });
                         }
@@ -1094,6 +1144,7 @@ fn main() {
                                 uav_barriers: 0,
                                 paired: 0,
                                 split_lds: 0,
+                                priv_mem_bytes: 0,
                                 dxv: "-".into(),
                             });
                         }
