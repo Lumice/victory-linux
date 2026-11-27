@@ -197,13 +197,25 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
 /// Once a second, before a submission starts: lets go of what nothing
 /// names any more (copies of windows of title memory, staging buffers,
 /// host copies of textures the title fills).
-/// `VICTORY_SWEEP=0` keeps everything, as before.
-fn sweep() {
+/// `VICTORY_SWEEP=0` keeps everything, as before. Whether it ran.
+///
+/// With `VICTORY_SWEEP_ASYNC=1` (`crate::razda`) it runs on a thread of its
+/// own while flights are in the air, which is safe because nothing it lets go
+/// can be in use by them: shadows and host textures go through [`retire`],
+/// which keeps them until every submission started by then has finished
+/// (including one being prepared: its number is taken before preparing); a
+/// texture's staging buffer is dropped only while the table's is its last
+/// `Arc`, and every list that recorded an upload or check from it holds one
+/// until it is reset, which happens after its fence (`land`). Each test is
+/// made under the lock a preparing thread takes to get the object
+/// (`LOOSE`, `STAGING`, a texture's `made`), so the object cannot be handed
+/// out between the test and the removal.
+fn sweep() -> bool {
     // The in-place probe and census, if asked for (`VICTORY_INPLACE_PROBE`).
     crate::inplace::tick();
     static ON: OnceLock<bool> = OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP").is_none_or(|v| v != "0")) {
-        return;
+        return false;
     }
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms();
@@ -213,12 +225,22 @@ fn sweep() {
             .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
             .is_err()
     {
-        return;
+        return false;
     }
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
     crate::resource::let_go_idle();
+    true
+}
+
+/// [`sweep`] on the calling thread, timed for the frame line.
+fn sweep_here() {
+    let started = std::time::Instant::now();
+    if sweep() {
+        crate::razda::stats::add(&crate::razda::stats::SWEEPS, 1);
+        crate::razda::stats::add(&crate::razda::stats::SWEEP_US, started.elapsed().as_micros() as u64);
+    }
 }
 
 /// Drops `object` once every submission running now has finished: at once
@@ -237,12 +259,29 @@ pub(crate) fn retire<T: 'static>(object: T) {
         .push((started, Retired(Box::new(object))));
 }
 
-/// Drops what waited for submissions up to `finished`.
+/// Drops what waited for submissions up to `finished`; with
+/// `VICTORY_BURY_ASYNC=1` (`crate::razda`) a thread of its own does, at most
+/// [`crate::razda::BURY_WAKE_MS`] later. Dropping later than this is always
+/// safe: everything in [`RETIRED`] is named by no list that has not finished.
 fn bury(finished: u64) {
+    if crate::razda::bury_async() {
+        crate::razda::bury_later(finished, bury_now);
+        return;
+    }
+    let started = std::time::Instant::now();
+    let dropped = bury_now(finished);
+    if dropped > 0 {
+        crate::razda::stats::add(&crate::razda::stats::BURY_INLINE_US, started.elapsed().as_micros() as u64);
+        crate::razda::stats::add(&crate::razda::stats::BURY_INLINE_DROPPED, dropped);
+    }
+}
+
+/// [`bury`] here and now: how many objects it dropped.
+fn bury_now(finished: u64) -> u64 {
     let done: Vec<(u64, Retired)> = {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
         if retired.is_empty() {
-            return;
+            return 0;
         }
         let (done, keep) = std::mem::take(&mut *retired)
             .into_iter()
@@ -250,7 +289,9 @@ fn bury(finished: u64) {
         *retired = keep;
         done
     };
+    let n = done.len() as u64;
     drop(done);
+    n
 }
 
 /// Objects [`retire`] dropped at once (no submission was running) and
@@ -3298,6 +3339,11 @@ struct Line {
     /// With [`relay`] and `VICTORY_PAGE_WRITES_TRACK=1`: per-flight 4 KiB
     /// write sets of flights drained into `relay_land` and not yet done.
     in_hand_writes: Vec<crate::page_writes::FlightWriteSet>,
+    /// Items ever put in `line`, and of them those landed (taken and done
+    /// with): the unlocked settle (`VICTORY_SETTLE_UNLOCKED`) waits until the
+    /// second reaches what the first was when it was asked.
+    seq: u64,
+    landed_seq: u64,
 }
 
 // SAFETY: D3D12 objects (free-threaded) and host lists nothing records
@@ -3316,6 +3362,8 @@ static LINE: Mutex<Line> = Mutex::new(Line {
     landed: Vec::new(),
     in_hand: Vec::new(),
     in_hand_writes: Vec::new(),
+    seq: 0,
+    landed_seq: 0,
 });
 /// Told when a flight joins [`LINE`] or it is poked.
 static LINE_MOVED: std::sync::Condvar = std::sync::Condvar::new();
@@ -4377,6 +4425,7 @@ pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
         return false;
     }
     line.line.push(Late::Signal(fence, value));
+    line.seq += 1;
     LATE_STATS[14].fetch_add(1, Ordering::Relaxed);
     drop(line);
     // A signal alone (behind a settle under way) has no flight to wake
@@ -4454,14 +4503,57 @@ pub(crate) fn late_met_known(wait: &crate::list::ValueWait) -> bool {
 /// Settles the flights in the air, if any ([`Host::settle`]), for reason
 /// `why` (one of the `WHY_` places). Not from inside a submission.
 pub(crate) fn settle_now(why: usize) {
+    settle_now_with(why, true);
+}
+
+/// [`settle_now`]; `may_unlock` lets a fence or value settle take the
+/// unlocked path (`VICTORY_SETTLE_UNLOCKED=1`, RAZDA4A-XEN `d16ca9a`): with the
+/// relay, the thread that lands flights never takes the submission lock, so
+/// the caller need not either. It waits until the items that were in the line
+/// when it asked have landed (their bottom-of-pipe writes and fence signals
+/// are then set, in order), not for flights the submitting thread sends
+/// meanwhile, and the submitting thread goes on preparing. A signal or write
+/// that is not in the line yet (its submission still being prepared) was not
+/// waited for by the locked path either unless the lock happened to come after
+/// it; the callers look at memory or the fence again afterwards.
+fn settle_now_with(why: usize, may_unlock: bool) {
     if !late() {
+        return;
+    }
+    let fence_or_value = matches!(why, WHY_FENCE | WHY_VALUE);
+    let called = std::time::Instant::now();
+    let account = |lock_us: u64, unlocked: bool| {
+        if fence_or_value {
+            use crate::razda::stats::*;
+            add(&FENCE_VALUE_CALLS, 1);
+            add(&FENCE_VALUE_US, called.elapsed().as_micros() as u64);
+            add(&FENCE_VALUE_LOCK_US, lock_us);
+            add(&FENCE_VALUE_UNLOCKED, u64::from(unlocked));
+        }
+    };
+    if fence_or_value && may_unlock && relay() && crate::razda::settle_unlocked() {
+        let want = {
+            let line = line();
+            if line.line.is_empty() && !line.settling {
+                account(0, true);
+                return;
+            }
+            line.seq
+        };
+        relay_wait(why, |line| {
+            crate::razda::landed_enough(want, line.landed_seq, line.line.is_empty(), line.settling)
+        });
+        account(0, true);
         return;
     }
     let Some(host) = host() else {
         return;
     };
     let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+    let lock_us = called.elapsed().as_micros() as u64;
     host.settle(&mut submitted, why);
+    drop(submitted);
+    account(lock_us, false);
 }
 
 /// [`settle_now`] at a present, and for a fence the title blocks on.
@@ -4470,6 +4562,12 @@ pub(crate) fn settle_for_present() {
 }
 pub(crate) fn settle_for_fence() {
     settle_now(WHY_FENCE);
+}
+/// For the decoration bake's publishes: always the locked settle, so a
+/// submission being prepared (which may hold the uploads the publishes name)
+/// is part of what is waited for.
+pub(crate) fn settle_for_bake() {
+    settle_now_with(WHY_FENCE, false);
 }
 
 /// Resets the host lists of settled flights and keeps them for reuse, as
@@ -4739,6 +4837,7 @@ fn late_line(frames: f64) {
     crate::gpu_copy::log_frame_line(frames);
     crate::page_writes::log_frame_line(frames);
     fill_ahead::line(frames);
+    crate::razda::line(frames);
     let s: Vec<f64> = LATE_STATS.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     tracing::info!(
         "submissions sent ahead per frame: {:.1} in {:.1} settles ({:.1} flights each time), {:.1} ms waiting for the card in them; \
@@ -6692,6 +6791,7 @@ impl Host {
     /// is complete before the title is told anything.
     fn relay_land(&self, items: Vec<Late>, fetch: &mut Option<RelayFetch>) {
         let landing = std::time::Instant::now();
+        let taken = items.len() as u64;
         {
             let flights: Vec<&Flight> = items
                 .iter()
@@ -6791,11 +6891,13 @@ impl Host {
                 landed: kept,
                 in_hand,
                 in_hand_writes,
+                landed_seq,
                 ..
             } = &mut *line;
             kept.extend(landed);
             in_hand.clear();
             in_hand_writes.clear();
+            *landed_seq += taken;
             if last > 0 {
                 *landed_flight = (*landed_flight).max(last);
             }
@@ -7044,7 +7146,7 @@ impl Host {
         let told = !sent.writes.is_empty();
         let most = {
             let mut line = line();
-            let Line { line: items, written, gpu_copied, lists: flying, target, .. } = &mut *line;
+            let Line { line: items, written, gpu_copied, lists: flying, target, seq, .. } = &mut *line;
             join_ranges(
                 written,
                 sent.back
@@ -7072,6 +7174,7 @@ impl Host {
                 gpu_copied: sent.gpu_copied,
                 mirror_sync: sent.mirror_sync,
             }));
+            *seq += 1 + sent.writes.len() as u64;
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
             *flying >= late_most()
         };
@@ -7098,13 +7201,13 @@ impl Host {
     /// it ran and was waited for after all.
     fn execute_own(&self, list: &HostList) -> u64 {
         late_threads();
-        let Some((submitted, sent)) = self.submit(&[list], true) else {
+        let Some((submitted, sent)) = self.submit_with(&[list], true, true) else {
             return 0;
         };
         let number = sent.number;
         {
             let mut line = line();
-            let Line { line: items, written, gpu_copied, lists: flying, target, .. } = &mut *line;
+            let Line { line: items, written, gpu_copied, lists: flying, target, seq, .. } = &mut *line;
             join_ranges(
                 written,
                 sent.back
@@ -7132,6 +7235,7 @@ impl Host {
                 gpu_copied: sent.gpu_copied,
                 mirror_sync: sent.mirror_sync,
             }));
+            *seq += 1 + sent.writes.len() as u64;
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
         }
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
@@ -7182,6 +7286,7 @@ impl Host {
                 line.lists = 0;
                 std::mem::take(&mut line.line)
             };
+            let taken = items.len() as u64;
             let flights = items.iter().filter(|i| matches!(i, Late::Run(_))).count();
             if !counted {
                 counted = true;
@@ -7287,6 +7392,7 @@ impl Host {
                 let mut line = line();
                 line.landed.extend(landed);
                 line.in_hand_writes.clear();
+                line.landed_seq += taken;
                 if last > 0 {
                     line.landed_flight = line.landed_flight.max(last);
                 }
@@ -7355,6 +7461,17 @@ impl Host {
     /// to be done once they have run comes back with the submission lock
     /// still held.
     fn submit<'a>(&'a self, runs: &[&HostList], late: bool) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
+        self.submit_with(runs, late, false)
+    }
+
+    /// [`Host::submit`]; `own` for the present's own list ([`Host::execute_own`]),
+    /// whose heap sync `VICTORY_OWN_SKIP_HEAP_SYNC=1` leaves out (`crate::razda`).
+    fn submit_with<'a>(
+        &'a self,
+        runs: &[&HostList],
+        late: bool,
+        own: bool,
+    ) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
         #[cfg(feature = "diagnostics")]
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
@@ -7381,22 +7498,43 @@ impl Host {
             }
         }
         // Descriptors the title copied into placed heaps directly, before
-        // command lists that index those slots are submitted.
-        crate::descriptor::sync_heaps();
+        // command lists that index those slots are submitted. The present's
+        // own list indexes none (its second plane has a heap of its own,
+        // `crate::over`): with `VICTORY_OWN_SKIP_HEAP_SYNC=1` the pages stay
+        // marked for the next submission's sync.
+        if own {
+            use crate::razda::stats::*;
+            add(&OWN_SUBMITS, 1);
+            if crate::razda::own_skip_heap_sync() {
+                add(&OWN_SKIPPED, 1);
+            } else {
+                let syncing = std::time::Instant::now();
+                crate::descriptor::sync_heaps();
+                add(&OWN_SYNC_US, syncing.elapsed().as_micros() as u64);
+            }
+        } else {
+            crate::descriptor::sync_heaps();
+        }
         let behind = late && flying();
         // Before this submission counts as started: what the sweep lets go
         // of is named by no list, and nothing runs now (behind flights the
         // sweep waits for a submission that finds none in the air: there is
         // one at every present).
         static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if !behind {
-            sweep();
+        if crate::razda::sweep_async() {
+            // A thread of its own sweeps, flights in the air or not (see
+            // [`sweep`] for why that frees nothing they use); nothing is
+            // settled for it.
+            crate::razda::sweep_later(sweep);
+        } else if !behind {
+            sweep_here();
             SWEPT.store(now_ms(), Ordering::Relaxed);
         } else if late_free_present() && now_ms() > SWEPT.load(Ordering::Relaxed) + 1500 {
             // With the present sent ahead nothing else brings a moment
             // with nothing in the air: one is made for the sweep.
+            crate::razda::stats::add(&crate::razda::stats::SWEEP_SETTLES, 1);
             self.settle(&mut submitted, WHY_SYNC);
-            sweep();
+            sweep_here();
             SWEPT.store(now_ms(), Ordering::Relaxed);
         }
         let behind = late && flying();

@@ -81,6 +81,8 @@ pub mod query;
 pub mod queue;
 #[cfg(windows)]
 mod queue2;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod razda;
 pub mod resource;
 pub mod root;
 #[cfg(windows)]
