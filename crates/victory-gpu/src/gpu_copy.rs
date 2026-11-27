@@ -79,6 +79,48 @@ pub(crate) fn blocked_copy_log() -> bool {
     })
 }
 
+/// Parses `VICTORY_GPU_COPIES_LOG` (`"1"` enables; opt-in, default off).
+pub(crate) fn parse_diag_log(val: Option<&str>) -> bool {
+    matches!(val.map(str::trim), Some("1"))
+}
+
+/// Whether cheap release diagnostics for deferred-to-relay GPU copies and
+/// unmirrored-blocked `Step::Fill`s are enabled (`VICTORY_GPU_COPIES_LOG=1`).
+pub(crate) fn diag_log() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_diag_log(std::env::var("VICTORY_GPU_COPIES_LOG").ok().as_deref());
+        if on {
+            tracing::info!(
+                "GPU copy deferred/fill diagnostics enabled (VICTORY_GPU_COPIES_LOG=1)"
+            );
+        }
+        on
+    })
+}
+
+/// Origin of a `Step::Fill` upload copy recorded on a command list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum FillSource {
+    /// Unaligned root constant buffer view (`draw.rs::root_view`).
+    RootCbv = 0,
+    /// Descriptor-table constant buffer view (`draw.rs::State::tables`).
+    TableCbv = 1,
+    /// Buffer-to-texture `CopyTextureRegion` footprint (`list.rs::copy_texture_region`).
+    TextureFootprint = 2,
+}
+
+impl FillSource {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::RootCbv => "root-cbv",
+            Self::TableCbv => "table-cbv",
+            Self::TextureFootprint => "tex-footprint",
+        }
+    }
+}
+
 /// Lightweight metadata describing an existing `Shadow` for copy planning.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ShadowInfo {
@@ -235,7 +277,22 @@ pub(crate) type UnmirroredDst = (usize, usize, usize);
 
 /// Whether `[from, to)` overlaps any range in `unmirrored` (any shadow).
 pub(crate) fn touches_unmirrored(unmirrored: &[UnmirroredDst], from: usize, to: usize) -> bool {
-    from < to && unmirrored.iter().any(|&(_, a, b)| a < to && from < b)
+    find_unmirrored_overlap(unmirrored, from, to).is_some()
+}
+
+/// First entry in `unmirrored` whose exact byte range overlaps `[from, to)`.
+pub(crate) fn find_unmirrored_overlap(
+    unmirrored: &[UnmirroredDst],
+    from: usize,
+    to: usize,
+) -> Option<UnmirroredDst> {
+    if from >= to {
+        return None;
+    }
+    unmirrored
+        .iter()
+        .copied()
+        .find(|&(_, a, b)| a < to && from < b)
 }
 
 /// Whether a refresh of `shadow_ptr` over `[from, to)` overlaps an unmirrored
@@ -595,6 +652,273 @@ pub(crate) fn log_frame_line(frames: f64) {
             c[5],
         );
     }
+    log_diag_lines();
+}
+
+/// Bitmask explaining why a GPU copy skipped CPU mirroring (`deferred-to-relay`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DeferredReasons(pub(crate) u8);
+
+impl DeferredReasons {
+    pub(crate) const WC_UNCOMPARED: u8 = 1 << 0;
+    pub(crate) const SRC_AIR: u8 = 1 << 1;
+    pub(crate) const DST_AIR: u8 = 1 << 2;
+    pub(crate) const SRC_UNMIRRORED: u8 = 1 << 3;
+    pub(crate) const DST_UNMIRRORED: u8 = 1 << 4;
+    pub(crate) const SRC_SAME_SUB: u8 = 1 << 5;
+    pub(crate) const DST_UNMAPPED: u8 = 1 << 6;
+
+    pub(crate) fn format(self) -> String {
+        const NAMES: [(u8, &str); 7] = [
+            (DeferredReasons::WC_UNCOMPARED, "wc-uncompared"),
+            (DeferredReasons::SRC_AIR, "src-air"),
+            (DeferredReasons::DST_AIR, "dst-air"),
+            (DeferredReasons::SRC_UNMIRRORED, "src-unmirrored"),
+            (DeferredReasons::DST_UNMIRRORED, "dst-unmirrored"),
+            (DeferredReasons::SRC_SAME_SUB, "src-same-sub"),
+            (DeferredReasons::DST_UNMAPPED, "dst-unmapped"),
+        ];
+        let mut out = String::new();
+        for (bit, name) in NAMES {
+            if self.0 & bit != 0 {
+                if !out.is_empty() {
+                    out.push('+');
+                }
+                out.push_str(name);
+            }
+        }
+        if out.is_empty() {
+            out.push_str("none");
+        }
+        out
+    }
+}
+
+/// Pure deduplicated tracker for deferred-to-relay GPU copies (`VICTORY_GPU_COPIES_LOG=1`).
+#[derive(Default)]
+pub(crate) struct DeferredCopyTracker {
+    /// `(src, dst, len, reasons_union, count)`
+    seen: Vec<(usize, usize, usize, u8, u64)>,
+}
+
+impl DeferredCopyTracker {
+    /// Records one deferred `(src, dst, len, reasons)`. Returns `Some(distinct_index)`
+    /// (1-based, `<= 16`) when this distinct key should be logged immediately.
+    pub(crate) fn record(
+        &mut self,
+        src: usize,
+        dst: usize,
+        len: usize,
+        reasons: DeferredReasons,
+    ) -> Option<usize> {
+        if let Some(entry) = self.seen.iter_mut().find(|e| (e.0, e.1, e.2) == (src, dst, len)) {
+            entry.3 |= reasons.0;
+            entry.4 += 1;
+            return None;
+        }
+        if self.seen.len() < 256 {
+            self.seen.push((src, dst, len, reasons.0, 1));
+            let n = self.seen.len();
+            if n <= 16 {
+                return Some(n);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn distinct_len(&self) -> usize {
+        self.seen.len()
+    }
+
+    pub(crate) fn format_top(&self, limit: usize) -> String {
+        let mut most = self.seen.clone();
+        most.sort_unstable_by_key(|s| std::cmp::Reverse(s.4));
+        most.iter()
+            .take(limit)
+            .map(|s| {
+                format!(
+                    "{:#x}->{:#x}+{:#x}(mod256={:#x},{}) {}x",
+                    s.0,
+                    s.1,
+                    s.2,
+                    s.1 & 0xff,
+                    DeferredReasons(s.3).format(),
+                    s.4
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+/// Pure deduplicated tracker for `Step::Fill` hits on `touches_unmirrored`
+/// (`VICTORY_GPU_COPIES_LOG=1`).
+#[derive(Default)]
+pub(crate) struct FillBlockTracker {
+    /// `(fill_src, fill_len, source, copy_from, copy_to, from_same_sub, count)`
+    seen: Vec<(usize, usize, FillSource, usize, usize, bool, u64)>,
+}
+
+impl FillBlockTracker {
+    /// Records one blocked `Step::Fill`. Returns `Some(distinct_index)` (1-based,
+    /// `<= 16`) when this distinct entry should be logged immediately.
+    pub(crate) fn record(
+        &mut self,
+        fill_src: usize,
+        fill_len: usize,
+        source: FillSource,
+        copy_from: usize,
+        copy_to: usize,
+        from_same_sub: bool,
+    ) -> Option<usize> {
+        let key = (fill_src, fill_len, source, copy_from, copy_to, from_same_sub);
+        if let Some(entry) = self
+            .seen
+            .iter_mut()
+            .find(|e| (e.0, e.1, e.2, e.3, e.4, e.5) == key)
+        {
+            entry.6 += 1;
+            return None;
+        }
+        if self.seen.len() < 256 {
+            self.seen.push((fill_src, fill_len, source, copy_from, copy_to, from_same_sub, 1));
+            let n = self.seen.len();
+            if n <= 16 {
+                return Some(n);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn distinct_len(&self) -> usize {
+        self.seen.len()
+    }
+
+    pub(crate) fn format_top(&self, limit: usize) -> String {
+        let mut most = self.seen.clone();
+        most.sort_unstable_by_key(|s| std::cmp::Reverse(s.6));
+        most.iter()
+            .take(limit)
+            .map(|s| {
+                let where_from = if s.5 { "same-sub" } else { "inflight" };
+                format!(
+                    "{}[{:#x}+{:#x} mod256={:#x}] vs {where_from}[{:#x}..{:#x}] {}x",
+                    s.2.as_str(),
+                    s.0,
+                    s.1,
+                    s.0 & 0xff,
+                    s.3,
+                    s.4,
+                    s.6
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+/// Cumulative counters for deferred-to-relay GPU copies (`VICTORY_GPU_COPIES_LOG=1`):
+/// `[total, wc_uncompared, src_air, dst_air, src_unmirrored, dst_unmirrored, src_same_sub, dst_unmapped]`
+static DEFERRED_COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+static DEFERRED_SEEN: Mutex<Option<DeferredCopyTracker>> = Mutex::new(None);
+
+/// Cumulative counters for `Step::Fill` blocks on `touches_unmirrored`
+/// (`VICTORY_GPU_COPIES_LOG=1`):
+/// `[total, same_sub, inflight, root_cbv, table_cbv, tex_footprint]`
+static FILL_BLOCK_COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static FILL_BLOCK_SEEN: Mutex<Option<FillBlockTracker>> = Mutex::new(None);
+
+/// Records a deferred-to-relay GPU copy when `VICTORY_GPU_COPIES_LOG=1`.
+/// Returns `Some(distinct_index)` when this distinct copy should be logged now.
+pub(crate) fn note_deferred_copy(
+    src: usize,
+    dst: usize,
+    len: usize,
+    reasons: DeferredReasons,
+) -> Option<usize> {
+    if !diag_log() {
+        return None;
+    }
+    DEFERRED_COUNTS[0].fetch_add(1, Relaxed);
+    for bit in 0..7u8 {
+        if reasons.0 & (1 << bit) != 0 {
+            DEFERRED_COUNTS[1 + usize::from(bit)].fetch_add(1, Relaxed);
+        }
+    }
+    let mut guard = DEFERRED_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .get_or_insert_with(DeferredCopyTracker::default)
+        .record(src, dst, len, reasons)
+}
+
+/// Records a `Step::Fill` blocked by `touches_unmirrored` when `VICTORY_GPU_COPIES_LOG=1`.
+/// Returns `Some(distinct_index)` when this distinct block should be logged now.
+pub(crate) fn note_fill_block(
+    fill_src: usize,
+    fill_len: usize,
+    source: FillSource,
+    copy_from: usize,
+    copy_to: usize,
+    from_same_sub: bool,
+) -> Option<usize> {
+    if !diag_log() {
+        return None;
+    }
+    FILL_BLOCK_COUNTS[0].fetch_add(1, Relaxed);
+    FILL_BLOCK_COUNTS[if from_same_sub { 1 } else { 2 }].fetch_add(1, Relaxed);
+    FILL_BLOCK_COUNTS[3 + usize::from(source as u8)].fetch_add(1, Relaxed);
+    let mut guard = FILL_BLOCK_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .get_or_insert_with(FillBlockTracker::default)
+        .record(fill_src, fill_len, source, copy_from, copy_to, from_same_sub)
+}
+
+/// Emits concise cumulative diagnostic summaries on the frame-rate line when
+/// `VICTORY_GPU_COPIES_LOG=1`.
+fn log_diag_lines() {
+    if !diag_log() {
+        return;
+    }
+    let d: [u64; 8] = std::array::from_fn(|i| DEFERRED_COUNTS[i].load(Relaxed));
+    let (d_distinct, d_top) = {
+        let guard = DEFERRED_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.as_ref() {
+            Some(t) => (t.distinct_len(), t.format_top(6)),
+            None => (0, String::new()),
+        }
+    };
+    tracing::info!(
+        "deferred GPU copies since start (VICTORY_GPU_COPIES_LOG=1): {} total \
+         (wc-uncompared {}, src-air {}, dst-air {}, src-unmirrored {}, dst-unmirrored {}, src-same-sub {}, dst-unmapped {}); \
+         {d_distinct} distinct, top: {d_top}",
+        d[0],
+        d[1],
+        d[2],
+        d[3],
+        d[4],
+        d[5],
+        d[6],
+        d[7],
+    );
+    let fb: [u64; 6] = std::array::from_fn(|i| FILL_BLOCK_COUNTS[i].load(Relaxed));
+    let (fb_distinct, fb_top) = {
+        let guard = FILL_BLOCK_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.as_ref() {
+            Some(t) => (t.distinct_len(), t.format_top(6)),
+            None => (0, String::new()),
+        }
+    };
+    tracing::info!(
+        "unmirrored-blocked Step::Fill since start (VICTORY_GPU_COPIES_LOG=1): {} total \
+         (same-sub {}, inflight {}; root-cbv {}, table-cbv {}, tex-footprint {}); \
+         {fb_distinct} distinct, top: {fb_top}",
+        fb[0],
+        fb[1],
+        fb[2],
+        fb[3],
+        fb[4],
+        fb[5],
+    );
 }
 
 /// Pure deduplicated tracker for `Step::Copy` blocks (Step 1 release
@@ -780,6 +1104,11 @@ mod tests {
         assert!(!parse_blocked_copy_log(None));
         assert!(!parse_blocked_copy_log(Some("0")));
         assert!(parse_blocked_copy_log(Some("1")));
+
+        assert!(!parse_diag_log(None));
+        assert!(!parse_diag_log(Some("0")));
+        assert!(parse_diag_log(Some("1")));
+        assert!(parse_diag_log(Some(" 1 ")));
     }
 
     #[test]
@@ -1114,5 +1443,41 @@ mod tests {
         assert_eq!(tracker.distinct_len(), 2);
         let top = tracker.format_top(2);
         assert!(top.starts_with("0x30000000->0x40000000+0x5000(dst) 3x, 0x10000000->0x20000000+0x800(src) 2x"), "{top}");
+    }
+
+    #[test]
+    fn diag_trackers_deduplicate_and_report_exact_overlaps() {
+        let unmirrored = vec![(1usize, 0x14ed_edee0usize, 0x14ed_ee6e0usize)];
+        assert_eq!(find_unmirrored_overlap(&unmirrored, 0x14ed_ed000, 0x14ed_edee0), None);
+        assert_eq!(find_unmirrored_overlap(&unmirrored, 0x14ed_ee6e0, 0x14ed_ef000), None);
+        assert_eq!(
+            find_unmirrored_overlap(&unmirrored, 0x14ed_edee0, 0x14ed_ee6e0),
+            Some((1, 0x14ed_edee0, 0x14ed_ee6e0))
+        );
+        assert_eq!(
+            find_unmirrored_overlap(&unmirrored, 0x14ed_ec000, 0x14ed_fc000),
+            Some((1, 0x14ed_edee0, 0x14ed_ee6e0))
+        );
+
+        let mut d = DeferredCopyTracker::default();
+        let r1 = DeferredReasons(DeferredReasons::WC_UNCOMPARED | DeferredReasons::SRC_AIR);
+        assert_eq!(d.record(0x1d37_dd5a0, 0x14ed_edee0, 2048, r1), Some(1));
+        assert_eq!(d.record(0x1d37_dd5a0, 0x14ed_edee0, 2048, r1), None);
+        assert_eq!(d.distinct_len(), 1);
+        let d_top = d.format_top(2);
+        assert!(d_top.contains("0x1d37dd5a0->0x14ededee0+0x800(mod256=0xe0,wc-uncompared+src-air) 2x"), "{d_top}");
+
+        let mut fb = FillBlockTracker::default();
+        assert_eq!(
+            fb.record(0x14ed_edee0, 2048, FillSource::TableCbv, 0x14ed_edee0, 0x14ed_ee6e0, false),
+            Some(1)
+        );
+        assert_eq!(
+            fb.record(0x14ed_edee0, 2048, FillSource::TableCbv, 0x14ed_edee0, 0x14ed_ee6e0, false),
+            None
+        );
+        assert_eq!(fb.distinct_len(), 1);
+        let fb_top = fb.format_top(2);
+        assert!(fb_top.contains("table-cbv[0x14ededee0+0x800 mod256=0xe0] vs inflight[0x14ededee0..0x14edee6e0] 2x"), "{fb_top}");
     }
 }

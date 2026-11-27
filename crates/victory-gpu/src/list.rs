@@ -1170,7 +1170,12 @@ extern "system" fn copy_texture_region(
                     };
                     // The list owns this mapped D3D12 upload buffer. Wine can report
                     // its address as MEM_FREE, so use the host-upload path.
-                    list.defer_fill(staging, data, bytes as usize);
+                    list.defer_fill(
+                        staging,
+                        data,
+                        bytes as usize,
+                        crate::gpu_copy::FillSource::TextureFootprint,
+                    );
                     buffer
                 }
             };

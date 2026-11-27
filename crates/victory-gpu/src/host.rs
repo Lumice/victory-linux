@@ -2185,7 +2185,7 @@ enum Step {
     /// (`VICTORY_GPU_COPIES=1`).
     GpuCopy(GpuCopy),
     /// A copy of title memory into the list's own upload memory.
-    Fill(usize, usize, usize),
+    Fill(usize, usize, usize, crate::gpu_copy::FillSource),
     /// Brings a range (address, bytes) of a buffer's host copy up to date:
     /// once per submission, whichever lists ask, until a `Copy` or `Run`
     /// intervenes.
@@ -3082,14 +3082,48 @@ fn blocked_by(
                         crate::gpu_copy::CopyWait::No => {}
                     }
                 }
-                &Step::Fill(_, src, len) => {
+                &Step::Fill(_, src, len, source) => {
                     let src_end = src.saturating_add(len);
-                    if crate::gpu_copy::touches_unmirrored(&same_sub, src, src_end)
-                        || crate::gpu_copy::touches_unmirrored(inflight_gpu_copied, src, src_end)
-                    {
+                    let overlap = crate::gpu_copy::find_unmirrored_overlap(&same_sub, src, src_end)
+                        .map(|u| (u, true))
+                        .or_else(|| {
+                            crate::gpu_copy::find_unmirrored_overlap(
+                                inflight_gpu_copied,
+                                src,
+                                src_end,
+                            )
+                            .map(|u| (u, false))
+                        });
+                    if let Some(((_, copy_from, copy_to), from_same_sub)) = overlap {
                         if count {
                             LATE_STATS[16].fetch_add(1, Ordering::Relaxed);
                             crate::gpu_copy::STATS[9].fetch_add(1, Ordering::Relaxed);
+                            if let Some(n) = crate::gpu_copy::note_fill_block(
+                                src,
+                                len,
+                                source,
+                                copy_from,
+                                copy_to,
+                                from_same_sub,
+                            ) {
+                                let ov_lo = src.max(copy_from);
+                                let ov_hi = src_end.min(copy_to);
+                                tracing::info!(
+                                    distinct = n,
+                                    frame = crate::frame::current(),
+                                    source = source.as_str(),
+                                    from_same_sub,
+                                    fill_src = format_args!("{src:#x}"),
+                                    fill_len = len,
+                                    fill_mod256 = format_args!("{:#x}", src & 0xff),
+                                    copy_from = format_args!("{copy_from:#x}"),
+                                    copy_to = format_args!("{copy_to:#x}"),
+                                    copy_len = copy_to.saturating_sub(copy_from),
+                                    overlap_bytes = ov_hi.saturating_sub(ov_lo),
+                                    exact_match = (src == copy_from && src_end == copy_to),
+                                    "VICTORY_GPU_COPIES_LOG: Step::Fill hit unmirrored GPU copy destination"
+                                );
+                            }
                         }
                         return Some(WHY_READ);
                     }
@@ -8171,10 +8205,16 @@ impl HostList {
 
     /// Copies `len` bytes of title memory at `src` into the list's upload
     /// memory at `dst` when the list is submitted.
-    pub(crate) fn defer_fill(&self, dst: *mut u8, src: *const u8, len: usize) {
+    pub(crate) fn defer_fill(
+        &self,
+        dst: *mut u8,
+        src: *const u8,
+        len: usize,
+        source: crate::gpu_copy::FillSource,
+    ) {
         self.deferred()
             .copies
-            .push(Step::Fill(dst as usize, src as usize, len));
+            .push(Step::Fill(dst as usize, src as usize, len, source));
     }
 
     /// Brings `[address, address + len)` of a buffer's host copy up to date
@@ -8580,6 +8620,8 @@ impl HostList {
                 Step::GpuCopy(g) => {
                     let src_end = g.src.saturating_add(g.len);
                     let dst_end = g.dst.saturating_add(g.len);
+                    let src_air = touches(air, g.src, src_end);
+                    let dst_air = touches(air, g.dst, dst_end);
                     let src_unmirrored = crate::gpu_copy::touches_unmirrored(air_gpu_copied, g.src, src_end)
                         || batch.touches_unmirrored(g.src, src_end);
                     let dst_unmirrored = crate::gpu_copy::touches_unmirrored(air_gpu_copied, g.dst, dst_end)
@@ -8587,8 +8629,8 @@ impl HostList {
                     let src_same_sub_shader =
                         batch.same_sub_written.iter().any(|&(a, b)| a < src_end && g.src < b);
                     let free = !g.from_wc_uncompared
-                        && !touches(air, g.src, src_end)
-                        && !touches(air, g.dst, dst_end)
+                        && !src_air
+                        && !dst_air
                         && !src_unmirrored
                         && !dst_unmirrored
                         && !src_same_sub_shader;
@@ -8604,6 +8646,53 @@ impl HostList {
                         batch.placed.push((g.shadow.clone(), g.dst, bytes));
                     }
                     if !mirrored {
+                        if crate::gpu_copy::diag_log() {
+                            use crate::gpu_copy::DeferredReasons as DR;
+                            let mut bits = 0u8;
+                            if g.from_wc_uncompared {
+                                bits |= DR::WC_UNCOMPARED;
+                            }
+                            if src_air {
+                                bits |= DR::SRC_AIR;
+                            }
+                            if dst_air {
+                                bits |= DR::DST_AIR;
+                            }
+                            if src_unmirrored {
+                                bits |= DR::SRC_UNMIRRORED;
+                            }
+                            if dst_unmirrored {
+                                bits |= DR::DST_UNMIRRORED;
+                            }
+                            if src_same_sub_shader {
+                                bits |= DR::SRC_SAME_SUB;
+                            }
+                            if free {
+                                bits |= DR::DST_UNMAPPED;
+                            }
+                            let reasons = DR(bits);
+                            if let Some(n) =
+                                crate::gpu_copy::note_deferred_copy(g.src, g.dst, g.len, reasons)
+                            {
+                                let (dst_span_start, dst_span_len) = g.shadow.span();
+                                tracing::info!(
+                                    distinct = n,
+                                    frame = crate::frame::current(),
+                                    src = format_args!("{:#x}", g.src),
+                                    dst = format_args!("{:#x}", g.dst),
+                                    len = g.len,
+                                    dst_mod256 = format_args!("{:#x}", g.dst & 0xff),
+                                    reasons = %reasons.format(),
+                                    from_carded = g.from_carded,
+                                    to_carded = g.to_carded,
+                                    from_scratch = g.from_scratch.is_some(),
+                                    same_buffer = g.same_buffer,
+                                    dst_shadow_start = format_args!("{dst_span_start:#x}"),
+                                    dst_shadow_len = format_args!("{dst_span_len:#x}"),
+                                    "VICTORY_GPU_COPIES_LOG: deferred-to-relay GPU copy"
+                                );
+                            }
+                        }
                         batch.unmirrored_gpu_copied.push((
                             g.shadow.clone(),
                             g.dst,
@@ -8619,7 +8708,7 @@ impl HostList {
                     let bytes_moved = if free || g.from_scratch.is_some() { g.len } else { 0 };
                     (started.elapsed().as_micros() as u64, bytes_moved)
                 }
-                &Step::Fill(dst, src, len) => {
+                &Step::Fill(dst, src, len, _) => {
                     let started = std::time::Instant::now();
                     #[cfg(feature = "diagnostics")]
                     {
