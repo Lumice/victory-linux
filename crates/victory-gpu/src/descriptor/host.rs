@@ -899,6 +899,41 @@ pub(crate) fn probe_view_limit() {
 /// table past them is made afresh in these slots like any other.
 pub(crate) const DYNAMIC: u32 = 1 << 18;
 
+/// Parses `VICTORY_DYNAMIC_SLOTS`: unset, empty, `0`, or invalid -> `None`
+/// (keep the default [`DYNAMIC`] pool unchanged).
+fn parse_dynamic_slots(val: Option<&str>) -> Option<u32> {
+    val.and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|&n| n > 0)
+}
+
+/// Requested dynamic descriptor slot count from `VICTORY_DYNAMIC_SLOTS`
+/// (opt-in; `None` when unset).
+fn dynamic_slots_asked() -> Option<u32> {
+    static ASKED: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| parse_dynamic_slots(std::env::var("VICTORY_DYNAMIC_SLOTS").ok().as_deref()))
+}
+
+/// Dynamic descriptor slot count for a view heap of `count` title slots whose
+/// clamped null slot is `null` (0: no probed cap). Unset (`asked == None`)
+/// keeps [`DYNAMIC`] unchanged. On a capped host heap (`null < PORTABLE_VIEWS`,
+/// e.g. NVIDIA's 1,000,000 view cap where `null == 999_999`), `asked` may take
+/// up to half the heap (`null / 2`) out of the title's in-place mirrored range
+/// (victory-nvidia `a9632bc8`), keeping `mirrored + dynamic + 1 == size`. On an
+/// uncapped heap (`null >= PORTABLE_VIEWS`), `asked` uses room past `count`.
+fn dynamic_slots_for(count: u32, null: u32, asked: Option<u32>) -> u32 {
+    let Some(asked) = asked else {
+        return DYNAMIC;
+    };
+    if null == 0 {
+        return asked.max(DYNAMIC);
+    }
+    if null < PORTABLE_VIEWS {
+        let cap = (null / 2).max(DYNAMIC).min(null);
+        return asked.clamp(DYNAMIC.min(cap), cap);
+    }
+    null.saturating_sub(count).min(asked).max(DYNAMIC)
+}
+
 /// Find the first contiguous run in next-fit order. A run that starts
 /// before the cursor can finish after it, up to `n - 1` slots beyond.
 fn find_dynamic_run(taken: &[bool], cursor: usize, n: usize) -> Option<usize> {
@@ -939,7 +974,6 @@ impl HostHeap {
                     })
             }
         };
-        let extra = if sampler { 0 } else { DYNAMIC };
         // A view heap ends at the null slot shaders clamp view indices to
         // (`probe_view_limit`), whatever the title's own count: the title's
         // slots, then the dynamic ones, then null up to and with that slot.
@@ -950,6 +984,12 @@ impl HostHeap {
             0
         } else {
             victory_shader::emit::view_heap_limit()
+        };
+        let asked = if sampler { None } else { dynamic_slots_asked() };
+        let extra = if sampler {
+            0
+        } else {
+            dynamic_slots_for(count, null, asked)
         };
         let (heap, count, size) = if null == 0 {
             match make(count + extra) {
@@ -977,6 +1017,15 @@ impl HostHeap {
                 }
             }
         };
+        if let Some(asked) = asked {
+            tracing::info!(
+                asked,
+                dynamic = extra,
+                mirrored = count,
+                total = size,
+                "dynamic descriptor slots configured (VICTORY_DYNAMIC_SLOTS): {extra} dynamic, {count} mirrored title slots, {size} total"
+            );
+        }
         // SAFETY: a live heap.
         let (cpu, step) = unsafe {
             (
@@ -1017,8 +1066,8 @@ impl HostHeap {
             made_fast: (0..count).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
             copied: Mutex::new(Vec::new()),
             kept: Mutex::new(vec![None; (count + extra) as usize]),
-            next: Mutex::new((0, vec![false; DYNAMIC as usize])),
-            free: std::sync::atomic::AtomicU32::new(DYNAMIC),
+            next: Mutex::new((0, vec![false; extra as usize])),
+            free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
             buffers: Mutex::default(),
@@ -1148,8 +1197,13 @@ impl HostHeap {
         crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
         taken[first..first + n].fill(true);
         self.free.fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed);
-        *next = ((first + n) % DYNAMIC as usize) as u32;
+        *next = ((first + n) % self.dynamic as usize) as u32;
         Some(self.count + first as u32)
+    }
+
+    /// Number of dynamic descriptor slots reserved past [`Self::count`].
+    pub(crate) fn dynamic_count(&self) -> u32 {
+        self.dynamic
     }
 
     /// The title slots this heap has host slots for; fewer than the title's
@@ -3984,6 +4038,77 @@ fn cbv_size(size: u32) -> u32 {
         return MAX_CBV_BYTES;
     }
     size.max(1).next_multiple_of(256)
+}
+
+#[cfg(test)]
+mod dynamic_slots_tests {
+    use super::*;
+
+    #[test]
+    fn parse_dynamic_slots_rejects_unset_zero_and_invalid() {
+        assert_eq!(parse_dynamic_slots(None), None);
+        assert_eq!(parse_dynamic_slots(Some("")), None);
+        assert_eq!(parse_dynamic_slots(Some("   ")), None);
+        assert_eq!(parse_dynamic_slots(Some("0")), None);
+        assert_eq!(parse_dynamic_slots(Some("abc")), None);
+        assert_eq!(parse_dynamic_slots(Some("-1")), None);
+        assert_eq!(parse_dynamic_slots(Some("524288")), Some(524_288));
+        assert_eq!(parse_dynamic_slots(Some(" 393216 ")), Some(393_216));
+    }
+
+    #[test]
+    fn dynamic_slots_unset_preserves_default() {
+        assert_eq!(dynamic_slots_for(1_245_184, PORTABLE_VIEWS - 1, None), DYNAMIC);
+        assert_eq!(dynamic_slots_for(1_245_184, UNCAPPED_VIEWS - 1, None), DYNAMIC);
+        assert_eq!(dynamic_slots_for(1_000, 0, None), DYNAMIC);
+    }
+
+    #[test]
+    fn dynamic_slots_capped_nvidia_stays_within_one_million_and_half_heap() {
+        let null = PORTABLE_VIEWS - 1; // 999_999 (total 1_000_000 including null slot)
+        let title_count = 1_245_184;
+
+        // 524288 clamps to half the heap (499_999), leaving 500_000 mirrored + 1 null = 1_000_000.
+        let extra = dynamic_slots_for(title_count, null, Some(524_288));
+        assert_eq!(extra, 499_999);
+        let mirrored = null - extra;
+        assert_eq!(mirrored, 500_000);
+        assert_eq!(mirrored + extra + 1, PORTABLE_VIEWS);
+
+        // Intermediate value taken verbatim; total still 1_000_000.
+        let extra = dynamic_slots_for(title_count, null, Some(393_216));
+        assert_eq!(extra, 393_216);
+        assert_eq!((null - extra) + extra + 1, PORTABLE_VIEWS);
+
+        // Smaller than DYNAMIC clamps up to DYNAMIC.
+        assert_eq!(dynamic_slots_for(title_count, null, Some(100_000)), DYNAMIC);
+        // Huge value clamps to null / 2 without overflow.
+        assert_eq!(dynamic_slots_for(title_count, null, Some(u32::MAX)), 499_999);
+    }
+
+    #[test]
+    fn dynamic_slots_uncapped_uses_spare_room_without_shrinking_title_slots() {
+        let null = UNCAPPED_VIEWS - 1; // 2_097_151
+        let title_count = 1_245_184;
+        assert_eq!(dynamic_slots_for(title_count, null, Some(524_288)), 524_288);
+        assert_eq!(
+            dynamic_slots_for(title_count, null, Some(2_000_000)),
+            null - title_count
+        );
+        assert_eq!(dynamic_slots_for(title_count, null, Some(100_000)), DYNAMIC);
+    }
+
+    #[test]
+    fn find_dynamic_run_handles_expanded_pool() {
+        let mut taken = vec![false; 499_999];
+        taken[0..499_990].fill(true);
+        assert_eq!(find_dynamic_run(&taken, 499_985, 9), Some(499_990));
+        assert_eq!(find_dynamic_run(&taken, 499_985, 10), None);
+        // Span across wrap cursor at 499_995
+        taken[499_990..499_999].fill(true);
+        taken[499_993..499_997].fill(false);
+        assert_eq!(find_dynamic_run(&taken, 499_995, 4), Some(499_993));
+    }
 }
 
 #[cfg(test)]
