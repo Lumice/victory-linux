@@ -235,6 +235,10 @@ struct Lower<'a> {
     tail: Vec<Option<usize>>,
     /// The program writes UAVs: barriers fence them too.
     writes_uavs: bool,
+    /// Under `VICTORY_SHADER_SCOPED_BARRIER=1`: the exact `s_barrier` sites
+    /// that require the global UAV fence bit (`2`) because a UAV/global write
+    /// can reach the barrier and a UAV/global access is reachable after it.
+    uav_barriers: Option<HashSet<Site>>,
     /// src0 of the current instruction as DPP fetched it.
     src0: Option<V>,
     /// Compute code that reads other lanes: thread ids follow the host
@@ -2265,6 +2269,171 @@ fn find_16bit_consumers(p: &Program) -> HashSet<Value> {
     need
 }
 
+/// Whether `inst` writes UAV or global memory (excluding thread-private
+/// scratch and workgroup-local LDS, which is fenced by TGSM bit 3).
+fn is_uav_write(inst: &Inst) -> bool {
+    let name = inst.name();
+    match inst.fields {
+        Fields::Image { .. } | Fields::Buffer { .. } | Fields::Smem { .. } => {
+            name.contains("store") || name.contains("atomic")
+        }
+        Fields::Flat { .. } => {
+            !name.starts_with("scratch_") && (name.contains("store") || name.contains("atomic"))
+        }
+        _ => false,
+    }
+}
+
+/// Whether `inst` reads or writes UAV or global memory (including scalar
+/// buffer/memory loads, which may observe prior UAV stores after `s_barrier`).
+fn is_uav_access(inst: &Inst) -> bool {
+    let name = inst.name();
+    match inst.fields {
+        Fields::Image { .. } | Fields::Smem { .. } => true,
+        Fields::Buffer { .. } => !matches!(name, "buffer_gl0_inv" | "buffer_gl1_inv"),
+        Fields::Flat { .. } => !name.starts_with("scratch_"),
+        _ => false,
+    }
+}
+
+/// Per-`s_barrier` CFG reachability analysis (`VICTORY_SHADER_SCOPED_BARRIER=1`):
+/// returns the `s_barrier` sites that need the global UAV fence (`mode |= 2`),
+/// i.e., where a UAV/global write can reach the barrier along some CFG path AND
+/// a UAV/global access is reachable after the barrier (including around loop
+/// back-edges). An `s_barrier` outside that set only synchronizes the workgroup
+/// and LDS (`1 | 8`).
+fn barriers_needing_uav_fence(p: &Program, st: &Structured) -> HashSet<Site> {
+    let n = p.blocks.len();
+    if n == 0 {
+        return HashSet::new();
+    }
+    let all_barriers = || -> HashSet<Site> {
+        let mut out = HashSet::new();
+        for (b, blk) in p.blocks.iter().enumerate() {
+            for (i, inst) in blk.insts.iter().enumerate() {
+                if inst.name() == "s_barrier" {
+                    out.insert((b, i));
+                }
+            }
+        }
+        out
+    };
+    let mut succs = vec![Vec::new(); n];
+    for (b, exit) in st.exits.iter().enumerate().take(n) {
+        match *exit {
+            LaneExit::Jump(t) => succs[b].push(t),
+            LaneExit::Branch {
+                taken, not_taken, ..
+            } => {
+                succs[b].push(taken);
+                if not_taken != taken {
+                    succs[b].push(not_taken);
+                }
+            }
+            LaneExit::End => {}
+            LaneExit::Indirect => return all_barriers(),
+        }
+    }
+    // Restrict propagation to blocks reachable from block 0 in the lowered CFG.
+    let mut reach = vec![false; n];
+    let mut stack = vec![0usize];
+    reach[0] = true;
+    while let Some(b) = stack.pop() {
+        for &s in &succs[b] {
+            if s < n && !reach[s] {
+                reach[s] = true;
+                stack.push(s);
+            }
+        }
+    }
+    let mut preds = vec![Vec::new(); n];
+    for b in 0..n {
+        if !reach[b] {
+            continue;
+        }
+        for &s in &succs[b] {
+            if s < n && reach[s] {
+                preds[s].push(b);
+            }
+        }
+    }
+    let block_writes: Vec<bool> = p
+        .blocks
+        .iter()
+        .map(|blk| blk.insts.iter().any(is_uav_write))
+        .collect();
+    let block_accesses: Vec<bool> = p
+        .blocks
+        .iter()
+        .map(|blk| blk.insts.iter().any(is_uav_access))
+        .collect();
+
+    // Forward fixpoint: can a UAV write reach entry of block `b`?
+    let mut write_in = vec![false; n];
+    let mut write_out = block_writes.clone();
+    loop {
+        let mut changed = false;
+        for b in 0..n {
+            if !reach[b] || !write_out[b] {
+                continue;
+            }
+            for &s in &succs[b] {
+                if s < n && reach[s] && !write_in[s] {
+                    write_in[s] = true;
+                    write_out[s] = true;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // Backward fixpoint: is a UAV access reachable from exit of block `b`?
+    let mut access_out = vec![false; n];
+    let mut access_in = block_accesses.clone();
+    loop {
+        let mut changed = false;
+        for s in 0..n {
+            if !reach[s] || !access_in[s] {
+                continue;
+            }
+            for &b in &preds[s] {
+                if !access_out[b] {
+                    access_out[b] = true;
+                    access_in[b] = true;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut needed = HashSet::new();
+    for (b, blk) in p.blocks.iter().enumerate() {
+        if !reach[b] {
+            continue;
+        }
+        let mut seen_write = write_in[b];
+        for (i, inst) in blk.insts.iter().enumerate() {
+            if inst.name() == "s_barrier" {
+                let access_after =
+                    access_out[b] || blk.insts[i + 1..].iter().any(is_uav_access);
+                if seen_write && access_after {
+                    needed.insert((b, i));
+                }
+            }
+            if is_uav_write(inst) {
+                seen_write = true;
+            }
+        }
+    }
+    needed
+}
+
 impl<'a> Lower<'a> {
     fn new(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>) -> Self {
         let p = x.p;
@@ -2286,6 +2455,13 @@ impl<'a> Lower<'a> {
             matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
                 && (i.name().contains("store") || i.name().contains("atomic"))
         });
+        let uav_barriers = if super::shader_scoped_barrier()
+            && insts().any(|i| i.name() == "s_barrier")
+        {
+            Some(barriers_needing_uav_fence(p, x.st))
+        } else {
+            None
+        };
         let mut console_lanes = false;
         // LDS accesses get a group barrier each (a console wave split in two host waves)
         let mut split_lds = false;
@@ -2595,6 +2771,7 @@ impl<'a> Lower<'a> {
             rpo: vec![usize::MAX; p.blocks.len()],
             tail: vec![None; p.blocks.len()],
             writes_uavs,
+            uav_barriers,
             src0: None,
             console_lanes,
             split_lds,
@@ -6404,9 +6581,13 @@ impl<'a> Lower<'a> {
             Fields::Sopp { .. } if name == "s_barrier" && self.no_barrier.contains(&b) => Ok(()),
             Fields::Sopp { .. } if name == "s_barrier" => {
                 // Thread-group sync with a shared-memory fence, and a UAV
-                // fence when the program writes UAVs (the waits before an
-                // s_barrier make those writes visible on the console).
-                let mut mode = if self.writes_uavs { 1 | 2 | 8 } else { 1 | 8 };
+                // fence when UAV writes can reach this barrier and UAV accesses
+                // follow it (or globally when `VICTORY_SHADER_SCOPED_BARRIER=0`).
+                let needs_uav = match &self.uav_barriers {
+                    Some(sites) => sites.contains(&(b, i)),
+                    None => self.writes_uavs,
+                };
+                let mut mode = if needs_uav { 1 | 2 | 8 } else { 1 | 8 };
                 // Without the wait for the group (bit 0) where not every
                 // lane arrives, or where the switch says so.
                 let waits = match super::group_sync() {
@@ -14482,6 +14663,137 @@ mod tests {
             env!("VICTORY_SHADER_SWITCHES")
                 .split(',')
                 .any(|s| s == "VICTORY_SHADER_COND_FAULTS")
+        );
+        assert!(
+            env!("VICTORY_SHADER_SWITCHES")
+                .split(',')
+                .any(|s| s == "VICTORY_SHADER_SCOPED_BARRIER")
+        );
+    }
+
+    #[test]
+    fn scoped_barrier_drops_uav_fence_when_no_prior_write_and_keeps_when_needed() {
+        const S_BARRIER: u32 = 0xBF8A_0000;
+        // Case 1: LDS-only s_barrier BEFORE a trailing UAV store (no UAV write precedes s_barrier).
+        // s[0:1] is a root UAV descriptor; s[2:3] completes the 4-dword buffer descriptor.
+        let lds_then_store = [
+            0xBE82_03FFu32,
+            0x0000_1000, // s_mov_b32 s2, 0x1000
+            0xBE83_03FF,
+            0x0002_0000, // s_mov_b32 s3, 0x00020000
+            0x7E02_0280, // v_mov_b32 v1, 0
+            0xD834_0000,
+            0x0000_0001, // ds_write_b32 v1, v0
+            S_BARRIER,   // s_barrier: no UAV write before it -> drop bit 2
+            0xD8D8_0000,
+            0x0200_0001, // ds_read_b32 v2, v1
+            0xE070_0000,
+            0x8000_0200, // buffer_store_dword v2, off, s[0:3], 0
+            S_ENDPGM,
+        ];
+        let code1: Vec<u8> = lds_then_store.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p1 = ir::build(&code1, false, 256).unwrap();
+        let st1 = structure::structure(&p1).unwrap();
+        let sites1 = super::barriers_needing_uav_fence(&p1, &st1);
+        assert!(
+            sites1.is_empty(),
+            "LDS barrier before trailing UAV store needs no UAV fence: {sites1:?}"
+        );
+
+        // Case 2: UAV store -> s_barrier -> UAV load -> s_endpgm (must KEEP UAV fence).
+        let store_barrier_load = [
+            0xE070_0000u32,
+            0x8000_0000, // buffer_store_dword v0, off, s[0:3], 0
+            S_BARRIER,   // s_barrier: UAV write before AND UAV read after -> keep bit 2
+            0xE030_0000,
+            0x8000_0100, // buffer_load_dword v1, off, s[0:3], 0
+            0x7E04_0280, // v_mov_b32 v2, 0
+            0xD834_0000,
+            0x0000_0102, // ds_write_b32 v2, v1
+            S_ENDPGM,
+        ];
+        let code2: Vec<u8> = store_barrier_load.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p2 = ir::build(&code2, false, 256).unwrap();
+        let st2 = structure::structure(&p2).unwrap();
+        let sites2 = super::barriers_needing_uav_fence(&p2, &st2);
+        assert_eq!(
+            sites2.len(),
+            1,
+            "barrier between UAV store and UAV load must keep UAV fence: {sites2:?}"
+        );
+
+        // Case 3: Loop with s_barrier BEFORE UAV store inside loop body -> back-edge makes
+        // UAV store reach s_barrier on next iteration AND follow it -> must KEEP UAV fence.
+        let loop_store = [
+            0xBE84_0384u32, // s_mov_b32 s4, 4
+            S_BARRIER,      // offset 1 (loop header)
+            0xE070_0000,
+            0x8000_0000, // buffer_store_dword v0, off, s[0:3], 0 (2 dwords)
+            0x8084_8104, // s_sub_u32 s4, s4, 1
+            0xBF0A_8004, // s_cmp_gt_u32 s4, 0
+            0xBF85_FFFAu32, // s_cbranch_scc1 -6 (back to S_BARRIER)
+            S_ENDPGM,
+        ];
+        let code3: Vec<u8> = loop_store.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p3 = ir::build(&code3, false, 256).unwrap();
+        let st3 = structure::structure(&p3).unwrap();
+        let sites3 = super::barriers_needing_uav_fence(&p3, &st3);
+        assert_eq!(
+            sites3.len(),
+            1,
+            "s_barrier inside a UAV-writing loop must keep UAV fence across back-edge: {sites3:?}"
+        );
+
+        // End-to-end check: Case 1 emits different bitcode (mode 9 vs 11) under VICTORY_SHADER_SCOPED_BARRIER=1.
+        let native1 = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 256,
+            layout: vec![crate::native::RootParam {
+                root: RootType::Descriptor,
+                table_offset_dwords: 0,
+                sgprs: 2,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Descriptor,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 0,
+                slot: 0,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: (1 << 15) | (2 << 1),
+                threads: [64, 1, 1],
+            }),
+            code: code1,
+        };
+        let p1 = ir::build(&native1.code, false, 256).unwrap();
+        let st1 = structure::structure(&p1).unwrap();
+        let res1 = resource::track(&p1, &native1.layout, native1.stage, Some(&st1)).unwrap();
+        let io1 = io::raise(&p1, &native1).unwrap();
+        let parts1 = Parts {
+            native: &native1,
+            p: &p1,
+            st: &st1,
+            io: &io1,
+            res: &res1,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+            ieee_mode: false,
+        };
+        let legacy = crate::emit::with_shader_scoped_barrier(false, || lower(&parts1).unwrap());
+        let scoped = crate::emit::with_shader_scoped_barrier(true, || lower(&parts1).unwrap());
+        assert_ne!(
+            scoped.dxil, legacy.dxil,
+            "VICTORY_SHADER_SCOPED_BARRIER=1 should downgrade LDS-only s_barrier from mode 11 to 9"
         );
     }
 

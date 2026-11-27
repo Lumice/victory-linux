@@ -443,6 +443,43 @@ pub(crate) fn with_shader_cond_faults<R>(on: bool, f: impl FnOnce() -> R) -> R {
     r
 }
 
+/// Scope the global UAV fence bit (`mode |= 2`) on `s_barrier` via CFG
+/// dataflow instead of forcing `AllMemoryBarrierWithGroupSync` on every
+/// `s_barrier` whenever the shader writes a UAV anywhere
+/// (`VICTORY_SHADER_SCOPED_BARRIER=1`, off by default so legacy output is
+/// unchanged).
+///
+/// An `s_barrier` keeps the global UAV fence (`1 | 2 | 8`) only when a UAV or
+/// global-memory store/atomic can reach it along some CFG path AND a UAV or
+/// global-memory access is reachable after it; otherwise it emits a pure
+/// threadgroup/LDS barrier (`1 | 8`).
+///
+/// Part of the translation: `build.rs` hashes `VICTORY_SHADER_SCOPED_BARRIER`
+/// into [`translation_fingerprint`].
+pub fn shader_scoped_barrier() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_SCOPED_BARRIER.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_SHADER_SCOPED_BARRIER").is_some_and(|v| v == "1")
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_SCOPED_BARRIER: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_shader_scoped_barrier<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let prev = TEST_SCOPED_BARRIER.replace(Some(on));
+    let r = f();
+    TEST_SCOPED_BARRIER.set(prev);
+    r
+}
+
 /// Everything a translation depends on besides the container: the
 /// translator's own source (hashed at build time), the value of every
 /// `VICTORY_*` switch it reads, the host facts the device hands it (widest
