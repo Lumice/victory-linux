@@ -15,7 +15,7 @@
 //! share, [`console`] which console model the title sees. Planned:
 //! `present` (swap chain).
 
-#[cfg(windows)]
+#[cfg_attr(not(windows), allow(dead_code))]
 mod ambient;
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) mod bake_sources;
