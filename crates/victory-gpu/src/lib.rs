@@ -41,6 +41,8 @@ pub mod frame;
 mod heap_pass;
 #[cfg(windows)]
 pub mod framelog;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod guard_reentry;
 #[cfg(windows)]
 mod heap_worker;
 #[cfg(windows)]

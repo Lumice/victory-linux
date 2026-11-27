@@ -280,8 +280,29 @@ struct Views {
 static VIEWS: Mutex<Views> =
     Mutex::new(Views { views: BTreeMap::new(), pages: BTreeMap::new(), sections: Vec::new() });
 
-fn views() -> std::sync::MutexGuard<'static, Views> {
-    VIEWS.lock().unwrap_or_else(|e| e.into_inner())
+struct ViewsGuard {
+    guard: std::sync::MutexGuard<'static, Views>,
+    // Dropped after `guard` so `VIEWS_DEPTH` stays non-zero until the mutex unlocks.
+    _hold: crate::guard_reentry::ViewsHold,
+}
+
+impl std::ops::Deref for ViewsGuard {
+    type Target = Views;
+    fn deref(&self) -> &Views {
+        &self.guard
+    }
+}
+
+impl std::ops::DerefMut for ViewsGuard {
+    fn deref_mut(&mut self) -> &mut Views {
+        &mut self.guard
+    }
+}
+
+fn views() -> ViewsGuard {
+    let guard = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let _hold = crate::guard_reentry::ViewsHold::enter();
+    ViewsGuard { guard, _hold }
 }
 
 /// The runtime made a section of `bytes` for physical pages; `committed`
@@ -402,18 +423,23 @@ pub(crate) fn has_view_in(start: usize, end: usize) -> bool {
     v.views.range(start.saturating_add(1)..end).next().is_some()
 }
 
-/// The address of the 64 KiB page shown at `page` in every title view that
-/// shows it, `page`'s own address included; empty if `page` is not a view.
-pub(crate) fn pages_of(page: usize) -> Vec<usize> {
+/// Copies the address of the 64 KiB page shown at `page` in every title view
+/// that shows it (`page`'s own address included) into `out` without allocating.
+/// Returns `None` if `page` is not a view or has more than `out.len()` views
+/// (`MANY_VIEWS`).
+pub(crate) fn pages_of_into(page: usize, out: &mut [usize; crate::watch::MANY_VIEWS]) -> Option<usize> {
     let v = views();
-    let Some((&base, &(bytes, section, offset))) = v.views.range(..=page).next_back() else {
-        return Vec::new();
-    };
+    let (&base, &(bytes, section, offset)) = v.views.range(..=page).next_back()?;
     let within = page.wrapping_sub(base);
     if within >= bytes || !within.is_multiple_of(K64) {
-        return Vec::new();
+        return None;
     }
-    v.pages.get(&(section, offset + within as u64)).cloned().unwrap_or_default()
+    let shown = v.pages.get(&(section, offset + within as u64))?;
+    if shown.len() > out.len() {
+        return None;
+    }
+    out[..shown.len()].copy_from_slice(shown);
+    Some(shown.len())
 }
 
 /// The title views that show any of the physical bytes `[offset, offset +
