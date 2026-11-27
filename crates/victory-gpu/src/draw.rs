@@ -2894,13 +2894,16 @@ impl State {
     /// `d226814d`/`bda6e597`).
     fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
         use crate::ambient::{
-            AIR, DEPTH, LIGHT, MISS_ALPHA, MISS_DEPTH, MISS_LIGHT, MISS_OPAQUE, MissNote, RADIANCE, Role,
-            STENCIL, TRUE_DEPTH, Views,
+            AIR, DEPTH, LIGHT, MISS_ALPHA, MISS_DEPTH, MISS_LIGHT, MISS_OPAQUE, MissNote, RADIANCE,
+            REFLECTIONS, Role, STENCIL, TRUE_DEPTH, Views,
         };
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
         };
         if role == Role::Miss && !crate::ambient::specular_on() {
+            return false;
+        }
+        if role == Role::History && !crate::ambient::reflect_hold_on() {
             return false;
         }
         // Which surface layer `CS_RayMiss` runs on (first root constant):
@@ -3011,11 +3014,17 @@ impl State {
             Role::Radiance => RADIANCE,
             Role::Air => AIR,
             Role::Miss => MISS_LIGHT,
+            Role::History => REFLECTIONS,
         };
         let image = match role {
             Role::Miss => entry(ResourceType::Uav, at).or_else(|| {
                 scan(ResourceType::Uav, &|d| {
                     d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Format.0 == 26
+                })
+            }),
+            Role::History => entry(ResourceType::Uav, at).or_else(|| {
+                scan(ResourceType::Uav, &|d| {
+                    d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Format.0 == 42
                 })
             }),
             _ => entry(ResourceType::Uav, at),
@@ -3113,7 +3122,7 @@ impl State {
                 };
                 (Some(depth), [seen.Width as u32, seen.Height])
             }
-            Role::Radiance | Role::Air => (None, [of.Width as u32, of.Height]),
+            Role::Radiance | Role::Air | Role::History => (None, [of.Width as u32, of.Height]),
         };
         let stencil = match role {
             Role::Resolve if crate::ambient::needs_stencil() => {
@@ -3142,8 +3151,8 @@ impl State {
                 .map(|(_, handle)| handle),
             _ => None,
         };
-        // (R32_UINT holding R9G9B9E5; R11G11B10_FLOAT.)
-        let format = if role == Role::Resolve { 42 } else { 26 };
+        // (R32_UINT holding R9G9B9E5 for Resolve/History; R11G11B10_FLOAT otherwise.)
+        let format = if matches!(role, Role::Resolve | Role::History) { 42 } else { 26 };
         let volume = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
         if of.Format.0 != format || volume != (role == Role::Air) {
             once!(?role, format = of.Format.0, "no stand-in for the indirect light: another image");

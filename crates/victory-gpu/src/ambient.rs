@@ -62,6 +62,11 @@
 //! room estimate (`victory-nvidia 2db59d48..9f6fb779`). With `,room`, replaces
 //! misses indoors (keeping outdoor sky reflections);
 //! `VICTORY_AMBIENT_SPECULAR_ALPHA=1` also includes the alpha reflection layer.
+//! `VICTORY_AMBIENT_REFLECT=<cap>[,<floor>][,room]` (off by default): after
+//! `CS_UpdateHistory` (`vi-br-port 561b6fe9`, `1209a642`), holds the denoised
+//! reflection history to `[floor, cap]` times the room/ambient estimate so
+//! residual sky glare and 16x16 denoiser fireflies cannot persist as chrome
+//! blocks or glowing eyes.
 //!
 //! The air of a room is lit by the same probes: without rays they hold the
 //! sky's light indoors too, a brown veil at sunset. `VICTORY_AMBIENT_AIR`
@@ -98,6 +103,9 @@ pub(crate) enum Role {
     /// Gives reflection rays that missed SSR the sky cube's light
     /// (`CS_RayMiss_<8hex>_*`, excluding `_Volumetrics` and screen probes).
     Miss,
+    /// Writes the denoised reflection history for the last time in a frame
+    /// (`CS_UpdateHistory*`, `vi-br-port 561b6fe9`, `1209a642`).
+    History,
 }
 
 /// The program's part in this, by its name in the container.
@@ -111,6 +119,8 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
         Some(Role::Air)
     } else if is_miss(container) {
         Some(Role::Miss)
+    } else if has(b"CS_UpdateHistory") {
+        Some(Role::History)
     } else {
         None
     }
@@ -148,6 +158,9 @@ pub(crate) const MISS_DEPTH: (u8, u32) = (0, 1000);
 /// `CS_RayMiss`'s first root constant: surface layer (0 opaque, 1 alpha, 2 water).
 pub(crate) const MISS_OPAQUE: u32 = 0;
 pub(crate) const MISS_ALPHA: u32 = 1;
+/// Where `CS_UpdateHistory` writes denoised reflections (R9G9B9E5 packed as
+/// R32_UINT, `vi-br-port 561b6fe9`).
+pub(crate) const REFLECTIONS: (u8, u32) = (1, 40);
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Set {
@@ -204,7 +217,8 @@ fn set() -> Set {
 /// title's rays find nothing.
 #[cfg(windows)]
 pub(crate) fn on() -> bool {
-    (set() != Set::Off || specular().is_some()) && !crate::pipeline::builder_runs()
+    (set() != Set::Off || specular().is_some() || reflect_hold().is_some())
+        && !crate::pipeline::builder_runs()
 }
 
 /// `VICTORY_AMBIENT_SPECULAR=<share>[,<sky>][,room]`: reflection misses take
@@ -256,6 +270,49 @@ pub(crate) fn specular_alpha() -> bool {
 
 pub(crate) fn specular_on() -> bool {
     specular().is_some()
+}
+
+/// `VICTORY_AMBIENT_REFLECT=<cap>[,<floor>][,room]`: holds `CS_UpdateHistory`'s
+/// denoised reflection history to at most `cap` (and optionally at least `floor`)
+/// times the ambient/room estimate (`vi-br-port 561b6fe9`, `1209a642`).
+/// Off by default.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct ReflectHold {
+    cap: f32,
+    floor: f32,
+    room: bool,
+}
+
+fn parse_reflect_hold(set: &str) -> Option<ReflectHold> {
+    let mut room = false;
+    let mut nums = [None::<f32>; 2];
+    let mut idx = 0usize;
+    for raw in set.split([',', ':']) {
+        let t = raw.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if t.eq_ignore_ascii_case("room") || t.eq_ignore_ascii_case("inside") {
+            room = true;
+            continue;
+        }
+        if idx < 2 {
+            nums[idx] = t.parse::<f32>().ok().filter(|v| v.is_finite());
+            idx += 1;
+        }
+    }
+    let cap = nums[0].filter(|v| *v > 0.0)?;
+    let floor = nums[1].map_or(0.0, |v| v.max(0.0).min(cap));
+    Some(ReflectHold { cap, floor, room })
+}
+
+fn reflect_hold() -> Option<ReflectHold> {
+    static SET: OnceLock<Option<ReflectHold>> = OnceLock::new();
+    *SET.get_or_init(|| parse_reflect_hold(&std::env::var("VICTORY_AMBIENT_REFLECT").unwrap_or_default()))
+}
+
+pub(crate) fn reflect_hold_on() -> bool {
+    reflect_hold().is_some()
 }
 
 /// `VICTORY_AMBIENT_ONCE=1`: the estimate is one bounce of the light the
@@ -448,13 +505,66 @@ fn room_hold() -> f32 {
 
 /// Whether any enabled ambient feature uses the scene's stencil plane
 /// (`VICTORY_AMBIENT_KEY` with `inside`/`room`, `VICTORY_AMBIENT_OUTSIDE`,
-/// `VICTORY_AMBIENT_ROOM_HOLD`, or `VICTORY_AMBIENT_SPECULAR=...room`).
+/// `VICTORY_AMBIENT_ROOM_HOLD`, `VICTORY_AMBIENT_SPECULAR=...room`, or
+/// `VICTORY_AMBIENT_REFLECT=...room`).
 pub(crate) fn needs_stencil() -> bool {
     let kc = key_config();
     (kc.key > 0.0 && (kc.words.inside || kc.words.room))
         || outside()[0] > 0.0
         || room_hold() > 0.0
         || specular().is_some_and(|s| s.room)
+        || reflect_hold().is_some_and(|r| r.room)
+}
+
+/// Pure model of `hold_history` (`Role::History`, after `CS_UpdateHistory`).
+/// Returns `(output_rgb, should_write)`.
+#[allow(clippy::too_many_arguments)]
+fn hold_history_pixel(
+    was_raw: [f32; 3],
+    global_mean: [f32; 3],
+    room_rgb: [f32; 3],
+    indoor: f32,
+    hold: ReflectHold,
+    spec_least: f32,
+    gain: f32,
+    hold_decay: f32,
+) -> ([f32; 3], bool) {
+    let indoor = if hold.room { indoor.clamp(0.0, 1.0) } else { 1.0 };
+    if hold.room && indoor <= 0.01 {
+        return (was_raw, false);
+    }
+    let mut ref_rgb = if hold_decay > 0.0 && indoor > 0.5 { room_rgb } else { global_mean };
+    if spec_least > 0.0 {
+        let g = if indoor > 0.5 { gain } else { 1.0 };
+        let hue = room_floor_hue(ref_rgb, hold_decay);
+        let fl = [hue[0] * spec_least * g, hue[1] * spec_least * g, hue[2] * spec_least * g];
+        if luma(ref_rgb) < luma(fl) {
+            ref_rgb = fl;
+        }
+    }
+    let bad = was_raw.iter().any(|v| !v.is_finite());
+    let was = if bad { [0.0, 0.0, 0.0] } else { [was_raw[0].max(0.0), was_raw[1].max(0.0), was_raw[2].max(0.0)] };
+    let ref_luma = luma(ref_rgb).max(1e-4);
+    let cap_luma = ref_luma * hold.cap;
+    let floor_rgb = [ref_rgb[0] * hold.floor, ref_rgb[1] * hold.floor, ref_rgb[2] * hold.floor];
+    let floor_luma = luma(floor_rgb);
+    let has = luma(was);
+    let out_c = if has > cap_luma && has > 0.0 {
+        let s = cap_luma / has;
+        [was[0] * s, was[1] * s, was[2] * s]
+    } else if floor_luma > 0.0 && has < floor_luma {
+        lift_to_floor(was, floor_rgb)
+    } else if bad {
+        was
+    } else {
+        return (was_raw, false);
+    };
+    let blended = [
+        was[0] + (out_c[0] - was[0]) * indoor,
+        was[1] + (out_c[1] - was[1]) * indoor,
+        was[2] + (out_c[2] - was[2]) * indoor,
+    ];
+    (blended, true)
 }
 
 /// Pure model of `reflect_light` (`Role::Miss`): replaces sky-cube glare with
@@ -1166,6 +1276,66 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
 }
 #endif
 
+#ifdef HISTORY
+RWTexture2D<uint> reflected_u32 : register(u0);
+float3 unpack_h(uint v) {
+    return float3(v & 511, (v >> 9) & 511, (v >> 18) & 511) * exp2(float(v >> 27) - 24.0);
+}
+uint pack_h(float3 c) {
+    c = clamp(c, 0.0, 65408.0);
+    float top = max(c.r, max(c.g, c.b));
+    int e = clamp(int(floor(log2(max(top, 1e-9)))) + 16, 0, 31);
+    float scale = exp2(float(24 - e));
+    if (top * scale >= 511.5) { e = min(e + 1, 31); scale = exp2(float(24 - e)); }
+    uint3 m = min(uint3(c * scale + 0.5), 511u);
+    return m.r | (m.g << 9) | (m.b << 18) | (uint(e) << 27);
+}
+// After `CS_UpdateHistory` (`vi-br-port 561b6fe9`, `1209a642`): holds the
+// denoised reflection history to `[constant, level]` times the ambient/room
+// estimate so residual sky glare and 16x16 denoiser tiles cannot persist.
+// Reads `ROOM_CELLS` (written earlier in the same frame by `Role::Resolve`),
+// so it needs no SRV bindings at `t0`/`t1`.
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void hold_history(uint3 at : SV_DispatchThreadID) {
+    uint w, h;
+    reflected_u32.GetDimensions(w, h);
+    if (at.x >= w || at.y >= h) return;
+    float indoor = 1.0;
+    if (spec_room > 0.0) {
+        if (cells[INSIDE_MEAN].y > 0.0) {
+            indoor = sample_room_mask((float2(at.xy) + 0.5) / float2(w, h));
+        }
+        if (indoor <= 0.01) return;
+    }
+    float3 ref_rgb = (room_hold > 0.0 && indoor > 0.5 && cells[ROOM_RGB].a > 0.0)
+        ? cells[ROOM_RGB].rgb
+        : cells[CELLS].rgb;
+    if (spec_least > 0.0) {
+        float g_key = (indoor > 0.5) ? gain_to_key(cells[CELLS]) : 1.0;
+        float3 fl = room_floor_hue(ref_rgb) * spec_least * g_key;
+        if (dot(ref_rgb, LUMA) < dot(fl, LUMA)) ref_rgb = fl;
+    }
+    float3 was = unpack_h(reflected_u32[at.xy]);
+    bool bad = any(isnan(was)) || any(isinf(was));
+    if (bad) was = 0.0;
+    float ref_luma = max(dot(ref_rgb, LUMA), 1e-4);
+    float cap_luma = ref_luma * level;
+    float3 floor_rgb = ref_rgb * constant;
+    float floor_luma = dot(floor_rgb, LUMA);
+    float has = dot(was, LUMA);
+    float3 out_c = was;
+    if (has > cap_luma && has > 0.0) {
+        out_c = was * (cap_luma / has);
+    } else if (floor_luma > 0.0 && has < floor_luma) {
+        out_c = lift_to_floor(was, floor_rgb);
+    } else if (!bad) {
+        return;
+    }
+    reflected_u32[at.xy] = pack_h(lerp(was, out_c, saturate(indoor)));
+}
+#endif
+
 #ifdef RAISE
 RWTexture2D<uint> light : register(u0);
 float3 unpack(uint v) {
@@ -1214,9 +1384,9 @@ void raise(uint3 at : SV_DispatchThreadID) {
         open = saturate(1.0 - strength * 2.0 * sum / N * fade);
     }
     float3 found;
-    // (`VICTORY_AMBIENT_OUTSIDE`) Outside rooms take the estimate instead of
-    // the constant (`vi-br-port 849a20b3`, `2e863f96`).
-    bool outdoors = constant > 0.0 && outside_level > 0.0 && has_stencil > 0.0 && !pixel_inside(p);
+    // (`VICTORY_AMBIENT_OUTSIDE`) Outside rooms take the outside estimate/floor
+    // (works for both `constant:` and `estimate:`, `vi-br-port 849a20b3`, `2e863f96`).
+    bool outdoors = outside_level > 0.0 && has_stencil > 0.0 && !pixel_inside(p);
     float share_of_estimate = outdoors ? outside_level : level;
     float least_light = outdoors ? outside_least : least;
     if (constant > 0.0 && !outdoors) {
@@ -1351,6 +1521,7 @@ struct Pass {
     raise: ID3D12PipelineState,
     air: ID3D12PipelineState,
     reflect: ID3D12PipelineState,
+    history: ID3D12PipelineState,
     cells: ID3D12Resource,
     points: ID3D12Resource,
     readback: ID3D12Resource,
@@ -1388,6 +1559,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let raise = pipeline("RAISE", s!("raise"))?;
     let air = pipeline("AIR", s!("clear_air"))?;
     let reflect = pipeline("REFLECT", s!("reflect_light"))?;
+    let history = pipeline("HISTORY", s!("hold_history"))?;
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     let readback = {
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
@@ -1425,6 +1597,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         raise,
         air,
         reflect,
+        history,
         cells: made(CELL_BYTES)?,
         points: made(POINT_BYTES)?,
         readback,
@@ -1567,26 +1740,30 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         return false;
     };
     let spec = specular();
+    let rhold = reflect_hold();
     let diffuse_set = set();
     let diffuse_floor = match diffuse_set {
         Set::Estimate(_, least) => least,
         Set::Constant(level, _) => level,
         Set::Off => 0.0,
     };
+    let need_room_mask = spec.is_some_and(|s| s.room) || rhold.is_some_and(|r| r.room);
     let resolve_mask_only = role == Role::Resolve
         && diffuse_set == Set::Off
-        && spec.is_some_and(|s| s.room)
+        && need_room_mask
         && views.stencil.is_some();
-    let (level, constant, around, least) = match (role, diffuse_set, spec) {
-        (Role::Miss, _, Some(s)) => (s.share, s.sky, 0.0f32, 0.0f32),
-        (Role::Miss, _, None) => return false,
-        (Role::Radiance, Set::Off, Some(_)) => (0.0, 0.0, 0.0, 0.0),
-        (Role::Resolve, Set::Off, Some(s)) if s.room && views.stencil.is_some() => (0.0, 0.0, 0.0, 0.0),
-        (_, Set::Off, _) => return false,
-        (_, Set::Estimate(level, least), _) => (level, 0.0f32, 0.0f32, least),
-        (_, Set::Constant(level, around), _) => (0.0, level, around, 0.0f32),
+    let (level, constant, around, least) = match (role, diffuse_set, spec, rhold) {
+        (Role::Miss, _, Some(s), _) => (s.share, s.sky, 0.0f32, 0.0f32),
+        (Role::Miss, _, None, _) => return false,
+        (Role::History, _, _, Some(r)) => (r.cap, r.floor, 0.0f32, 0.0f32),
+        (Role::History, _, _, None) => return false,
+        (Role::Radiance, Set::Off, Some(_), _) | (Role::Radiance, Set::Off, _, Some(_)) => (0.0, 0.0, 0.0, 0.0),
+        (Role::Resolve, Set::Off, _, _) if resolve_mask_only => (0.0, 0.0, 0.0, 0.0),
+        (_, Set::Off, _, _) => return false,
+        (_, Set::Estimate(level, least), _, _) => (level, 0.0f32, 0.0f32, least),
+        (_, Set::Constant(level, around), _, _) => (0.0, level, around, 0.0f32),
     };
-    let needs_kept = role == Role::Miss || role == Role::Air || constant == 0.0;
+    let needs_kept = role == Role::Miss || role == Role::History || role == Role::Air || constant == 0.0;
     if role != Role::Radiance && !resolve_mask_only && needs_kept && !KEPT.load(Ordering::Relaxed) {
         if role == Role::Miss {
             note_miss(MissNote::NotReady);
@@ -1598,21 +1775,18 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     }
     let kc = key_config();
     let hold = room_hold();
-    let [outside_level, outside_least] = if constant > 0.0 && role != Role::Miss {
+    let [outside_level, outside_least] = if matches!(role, Role::Resolve | Role::Air) {
         outside()
     } else {
         [0.0, 0.0]
     };
     let outdoors = role == Role::Resolve && outside_level > 0.0 && views.stencil.is_some();
-    let measure_rooms = ((kc.key > 0.0 && kc.words.room)
-        || outdoors
-        || hold > 0.0
-        || spec.is_some_and(|s| s.room))
-        && views.stencil.is_some();
+    let measure_rooms =
+        ((kc.key > 0.0 && kc.words.room) || outdoors || hold > 0.0 || need_room_mask) && views.stencil.is_some();
     static SAID: Mutex<u32> = Mutex::new(0);
     {
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-        if *said < 6 {
+        if *said < 8 {
             *said += 1;
             tracing::info!(
                 ?role,
@@ -1661,7 +1835,11 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[27] = outside_least.to_bits();
     words[28] = if views.stencil.is_some() { 1.0f32 } else { 0.0 }.to_bits();
     words[29] = hold.to_bits();
-    words[30] = if spec.is_some_and(|s| s.room) { 1.0f32 } else { 0.0 }.to_bits();
+    let room_flag = match role {
+        Role::History => rhold.is_some_and(|r| r.room),
+        _ => spec.is_some_and(|s| s.room),
+    };
+    words[30] = if room_flag { 1.0f32 } else { 0.0 }.to_bits();
     words[31] = diffuse_floor.to_bits();
     let l = &list.list;
     // End any open per-pipeline card-meter span before replacing the PSO so
@@ -1695,7 +1873,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 run(&pass.keep, 8, 9, 1);
                 run(&pass.mean, 1, 1, 1);
                 KEPT.store(true, Ordering::Relaxed);
-                if kc.key > 0.0 || outside()[0] > 0.0 {
+                if kc.key > 0.0 || outside()[0] > 0.0 || hold > 0.0 {
                     report_mean(list, pass);
                 }
             }
@@ -1718,6 +1896,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 run(&pass.place, 8, 9, 1);
                 run(&pass.gather, 20, 45, 1);
                 run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+            }
+            Role::History => {
+                run(&pass.history, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
         }
     }
@@ -1742,15 +1923,16 @@ fn report_mean(list: &HostList, pass: &Pass) {
     }
     if COPIED.load(Relaxed) {
         let mut data = std::ptr::null_mut();
-        // SAFETY: the copy was recorded >=5 s ago and has run; 64 bytes mapped.
+        // SAFETY: the copy was recorded >=5 s ago and has run; 80 bytes mapped.
         unsafe {
             if pass.readback.Map(0, None, Some(&mut data)).is_ok() {
-                let m = std::slice::from_raw_parts(data.cast::<f32>(), 16).to_vec();
+                let m = std::slice::from_raw_parts(data.cast::<f32>(), 20).to_vec();
                 pass.readback.Unmap(0, None);
                 let luma_val = luma([m[0], m[1], m[2]]);
                 let kc = key_config();
                 let geo = m[4];
                 let (room_geo, room_share, room_mean, room_seen) = (m[8], m[10], m[12], m[11] > 0.0);
+                let room_rgb = [m[16], m[17], m[18]];
                 let measured = match (kc.words.room, kc.words.geo) {
                     (true, true) => room_geo,
                     (true, false) => room_mean,
@@ -1774,6 +1956,7 @@ fn report_mean(list: &HostList, pass: &Pass) {
                     room_share,
                     room_geo,
                     room_mean,
+                    room_rgb = ?room_rgb,
                     inside_only = kc.words.inside,
                     air_hold = kc.words.air,
                     by_geo = kc.words.geo,
@@ -1795,7 +1978,8 @@ fn report_mean(list: &HostList, pass: &Pass) {
         )]);
         l.CopyBufferRegion(&pass.readback, 0, &pass.cells, CELLS * 16, 16);
         l.CopyBufferRegion(&pass.readback, 16, &pass.cells, (2 * CELLS + 1) * 16, 16);
-        l.CopyBufferRegion(&pass.readback, 32, &pass.cells, (2 * CELLS + 3) * 16, 32);
+        // INSIDE (2*CELLS+3), INSIDE_MEAN (2*CELLS+4), ROOM_RGB (2*CELLS+5).
+        l.CopyBufferRegion(&pass.readback, 32, &pass.cells, (2 * CELLS + 3) * 16, 48);
         l.ResourceBarrier(&[crate::host::transition(
             &pass.cells,
             D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -1979,7 +2163,43 @@ mod tests {
         assert_eq!(role(b"..CS_RayMiss_de6b91a6_Wrapped.."), Some(Role::Miss));
         assert_eq!(role(b"..CS_RayMiss_Volumetrics_3c5d8c00_Wrapped.."), None);
         assert_eq!(role(b"..CS_ScreenProbe_RayMiss_80a88544_Wrapped.."), None);
+        assert_eq!(role(b"..CS_UpdateHistory_e877ef6e_Wrapped.."), Some(Role::History));
         assert_eq!(role(b"CS_TemporalResolve"), None);
+    }
+
+    #[test]
+    fn reflect_history_hold_clamps_indoor_glare_and_keeps_highlights_and_outdoors() {
+        assert_eq!(parse_reflect_hold(""), None);
+        assert_eq!(parse_reflect_hold("0"), None);
+        assert_eq!(parse_reflect_hold("0.5"), Some(ReflectHold { cap: 0.5, floor: 0.0, room: false }));
+        assert_eq!(parse_reflect_hold("2.5,room"), Some(ReflectHold { cap: 2.5, floor: 0.0, room: true }));
+        assert_eq!(parse_reflect_hold("2.0,0.2,room"), Some(ReflectHold { cap: 2.0, floor: 0.2, room: true }));
+
+        let hold = ReflectHold { cap: 2.0, floor: 0.1, room: true };
+        let room_rgb = [0.18f32, 0.16, 0.14];
+        let glare = [12.0f32, 16.0, 22.0];
+
+        // Indoors: blazing sky/denoiser glare is clamped to 2x room luma, preserving hue ratio.
+        let (clamped, wrote) = hold_history_pixel(glare, [0.02; 3], room_rgb, 1.0, hold, 0.08, 1.5, 0.1);
+        assert!(wrote);
+        assert!((luma(clamped) - 2.0 * luma(room_rgb)).abs() < 1e-4);
+        assert!((clamped[2] / clamped[0] - glare[2] / glare[0]).abs() < 1e-4);
+
+        // Indoors: normal SSR highlight within [floor, cap] is left untouched (no rewrite drift).
+        let ok = [0.22f32, 0.20, 0.18];
+        let (kept, wrote) = hold_history_pixel(ok, [0.02; 3], room_rgb, 1.0, hold, 0.08, 1.5, 0.1);
+        assert!(!wrote);
+        assert_eq!(kept, ok);
+
+        // Outdoors under `,room`: untouched even when bright.
+        let (out, wrote) = hold_history_pixel(glare, [0.02; 3], room_rgb, 0.0, hold, 0.08, 1.5, 0.1);
+        assert!(!wrote);
+        assert_eq!(out, glare);
+
+        // NaN/Inf in reflection history is scrubbed cleanly.
+        let (scrubbed, wrote) = hold_history_pixel([f32::NAN, 1.0, f32::INFINITY], [0.05; 3], room_rgb, 1.0, hold, 0.08, 1.0, 0.1);
+        assert!(wrote);
+        assert!(scrubbed.iter().all(|v| v.is_finite() && *v >= 0.0));
     }
 
     #[test]

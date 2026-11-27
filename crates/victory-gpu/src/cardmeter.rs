@@ -154,8 +154,8 @@ struct Meter {
     /// Since that line: prelude lists timed and their nanoseconds.
     preludes: PreludeStats,
     /// Since that line: ambient passes timed and their nanoseconds, indexed by
-    /// `[Radiance, Resolve, Air, Miss]`.
-    ambient: [(u64, u64); 4],
+    /// `[Radiance, Resolve, Air, Miss, History]`.
+    ambient: [(u64, u64); 5],
 }
 
 static METER: Mutex<Option<Meter>> = Mutex::new(None);
@@ -237,7 +237,7 @@ fn new_meter() -> Meter {
         gap_line: std::time::Instant::now(),
         clamps: (0, 0),
         preludes: PreludeStats::default(),
-        ambient: [(0, 0); 4],
+        ambient: [(0, 0); 5],
     }
 }
 
@@ -586,6 +586,7 @@ fn role_index(role: crate::ambient::Role) -> usize {
         crate::ambient::Role::Resolve => 1,
         crate::ambient::Role::Air => 2,
         crate::ambient::Role::Miss => 3,
+        crate::ambient::Role::History => 4,
     }
 }
 
@@ -671,7 +672,7 @@ fn gaps_line(m: &mut Meter, frequency: u64) {
         let ambient_ns: u64 = ambient.iter().map(|&(_, ns)| ns).sum();
         tracing::info!(
             "the card's ambient passes per frame ({frames:.0} frames, inside title lists): {:.2} ms in {:.1} passes \
-             (radiance {:.2} ms in {:.1}, resolve {:.2} ms in {:.1}, air {:.2} ms in {:.1}, miss {:.2} ms in {:.1})",
+             (radiance {:.2} ms in {:.1}, resolve {:.2} ms in {:.1}, air {:.2} ms in {:.1}, miss {:.2} ms in {:.1}, history {:.2} ms in {:.1})",
             ms(ambient_ns),
             ambient_n as f64 / frames,
             ms(ambient[0].1),
@@ -682,6 +683,8 @@ fn gaps_line(m: &mut Meter, frequency: u64) {
             ambient[2].0 as f64 / frames,
             ms(ambient[3].1),
             ambient[3].0 as f64 / frames,
+            ms(ambient[4].1),
+            ambient[4].0 as f64 / frames,
         );
     }
 }
