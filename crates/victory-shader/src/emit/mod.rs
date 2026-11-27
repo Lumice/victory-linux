@@ -227,6 +227,34 @@ pub fn early_depth_counts() -> [u64; 3] {
         .map(|n| n.load(std::sync::atomic::Ordering::Relaxed))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// [`sdwa_sext`] for the tests of one thread.
+    static SDWA_SEXT_FOR_TESTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_SDWA_SEXT=1` (opt-in, off by default): fixes SDWA 16-bit
+/// destination handling (upstream VIctory #3124, fxceless 58de9bf4) so
+/// `dst_sel=WORD_0` with `dst_unused=UNUSED_SEXT` (1) copies bit 15 upward
+/// into bits 31..16 instead of zero-padding, and rejects reserved
+/// `dst_unused=3`.
+pub fn sdwa_sext() -> bool {
+    #[cfg(test)]
+    if let Some(on) = SDWA_SEXT_FOR_TESTS.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SDWA_SEXT").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+pub(crate) fn with_sdwa_sext<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let prev = SDWA_SEXT_FOR_TESTS.replace(Some(on));
+    let r = f();
+    SDWA_SEXT_FOR_TESTS.set(prev);
+    r
+}
+
 /// Which of a translated program's group barriers wait for the whole
 /// group (`GroupMemoryBarrierWithGroupSync`); the others keep their memory
 /// fence and lose the wait. A wait that some thread of the group never
@@ -675,6 +703,7 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out.extend_from_slice(&shader_opt().to_le_bytes());
     out.extend_from_slice(&shader::mesh_payload_bytes().to_le_bytes());
     out.push(u8::from(early_depth()));
+    out.push(u8::from(sdwa_sext()));
     out
 }
 

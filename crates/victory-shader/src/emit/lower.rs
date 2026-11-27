@@ -11361,12 +11361,44 @@ impl<'a> Lower<'a> {
         Ok(h)
     }
 
+    /// Decodes an SDWA destination for a 16-bit result into `(high, keep, sext)`.
+    /// When `sext_on` (`VICTORY_SDWA_SEXT=1`, upstream VIctory #3124) is active,
+    /// `(WORD_0=4, UNUSED_SEXT=1)` sign-extends bit 15 into bits 31..16 and
+    /// reserved `dst_unused=3` is rejected; when off, preserves legacy padding.
+    fn decode_half_sdwa(
+        dst_sel: u8,
+        dst_unused: u8,
+        opsel_high: bool,
+        sext_on: bool,
+    ) -> Result<(bool, bool, bool), Why> {
+        if sext_on {
+            match (dst_sel, dst_unused) {
+                (4, 2) => Ok((opsel_high, true, false)),
+                (5, 2) => Ok((true, true, false)),
+                (4, 1) => Ok((false, false, true)),
+                (4, 0) | (6, 0..=2) => Ok((opsel_high, false, false)),
+                (5, 0 | 1) => Ok((true, false, false)),
+                _ => Err("an SDWA destination of a 16-bit operation"),
+            }
+        } else {
+            match (dst_sel, dst_unused) {
+                (4, 2) => Ok((opsel_high, true, false)),
+                (5, 2) => Ok((true, true, false)),
+                (4 | 6, _) => Ok((opsel_high, false, false)),
+                (5, _) => Ok((true, false, false)),
+                _ => Err("an SDWA destination of a 16-bit operation"),
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn write_half_16(
         &mut self,
         inst: &Inst,
         reg: u8,
         high: bool,
         keep: bool,
+        sext: bool,
         val_16: V,
         is_float: bool,
         guard: Option<V>,
@@ -11378,21 +11410,25 @@ impl<'a> Lower<'a> {
         } else {
             val_16
         };
-        let zext = self.s.m.cast(c, Cast::ZExt, bits16, self.s.t.i32);
-        let old = match inst.read(Reg::V(reg)).map(|o| self.i32_of(o)) {
-            Some(Ok(o)) if keep => o,
-            _ => self.s.m.i32(0),
-        };
-        let r = if high {
-            let low = self.s.m.i32(0xFFFF);
-            let k16 = self.s.m.i32(16);
-            let o = self.s.m.bin(c, Bin::And, old, low);
-            let shifted = self.s.m.bin(c, Bin::Shl, zext, k16);
-            self.s.m.bin(c, Bin::Or, o, shifted)
+        let r = if sext {
+            self.s.m.cast(c, Cast::SExt, bits16, self.s.t.i32)
         } else {
-            let keep_mask = self.s.m.i32(0xFFFF_0000);
-            let o = self.s.m.bin(c, Bin::And, old, keep_mask);
-            self.s.m.bin(c, Bin::Or, o, zext)
+            let zext = self.s.m.cast(c, Cast::ZExt, bits16, self.s.t.i32);
+            let old = match inst.read(Reg::V(reg)).map(|o| self.i32_of(o)) {
+                Some(Ok(o)) if keep => o,
+                _ => self.s.m.i32(0),
+            };
+            if high {
+                let low = self.s.m.i32(0xFFFF);
+                let k16 = self.s.m.i32(16);
+                let o = self.s.m.bin(c, Bin::And, old, low);
+                let shifted = self.s.m.bin(c, Bin::Shl, zext, k16);
+                self.s.m.bin(c, Bin::Or, o, shifted)
+            } else {
+                let keep_mask = self.s.m.i32(0xFFFF_0000);
+                let o = self.s.m.bin(c, Bin::And, old, keep_mask);
+                self.s.m.bin(c, Bin::Or, o, zext)
+            }
         };
         self.write_placed(inst, Reg::V(reg), r, guard);
         if guard.is_none()
@@ -11412,7 +11448,7 @@ impl<'a> Lower<'a> {
                         self.half_ints.insert((new, !high), other);
                     }
                 }
-            } else {
+            } else if !sext {
                 let zf = self.s.m.f16(0);
                 let zi = self.s.m.i16(0);
                 self.half_floats.insert((new, !high), zf);
@@ -11434,18 +11470,13 @@ impl<'a> Lower<'a> {
         let Some(Operand::Vector { reg, .. }) = v.dst else {
             return Err("a 16-bit result outside a VGPR");
         };
-        let mut high = v.opsel >> 3 & 1 != 0;
-        let mut keep = true;
-        if let Some(sd) = v.sdwa {
-            match (sd.dst_sel, sd.dst_unused) {
-                (4, 2) => {}
-                (5, 2) => high = true,
-                (4 | 6, _) => keep = false,
-                (5, _) => (high, keep) = (true, false),
-                _ => return Err("an SDWA destination of a 16-bit operation"),
-            }
-        }
-        self.write_half_16(inst, reg, high, keep, val_16, is_float, guard);
+        let opsel_high = v.opsel >> 3 & 1 != 0;
+        let (high, keep, sext) = if let Some(sd) = v.sdwa {
+            Self::decode_half_sdwa(sd.dst_sel, sd.dst_unused, opsel_high, super::sdwa_sext())?
+        } else {
+            (opsel_high, true, false)
+        };
+        self.write_half_16(inst, reg, high, keep, sext, val_16, is_float, guard);
         Ok(())
     }
 
@@ -11549,34 +11580,36 @@ impl<'a> Lower<'a> {
         let Some(Operand::Vector { reg, .. }) = v.dst else {
             return Err("a 16-bit result outside a VGPR");
         };
-        let mut high = v.opsel >> 3 & 1 != 0;
-        // SDWA: the word written, the other one kept (preserve) or zero
-        // (pad; a sign extension above the high word adds nothing).
-        let mut keep = true;
-        if let Some(sd) = v.sdwa {
-            match (sd.dst_sel, sd.dst_unused) {
-                (4, 2) => {}
-                (5, 2) => high = true,
-                (4 | 6, _) => keep = false,
-                (5, _) => (high, keep) = (true, false),
-                _ => return Err("an SDWA destination of a 16-bit operation"),
-            }
-        }
-        let c = self.cur;
-        let old = match inst.read(Reg::V(reg)).map(|o| self.i32_of(o)) {
-            Some(Ok(o)) if keep => o,
-            _ => self.s.m.i32(0),
-        };
-        let (k16, low) = (self.s.m.i32(16), self.s.m.i32(0xFFFF));
-        let x = self.s.m.bin(c, Bin::And, x, low);
-        let r = if high {
-            let o = self.s.m.bin(c, Bin::And, old, low);
-            let x = self.s.m.bin(c, Bin::Shl, x, k16);
-            self.s.m.bin(c, Bin::Or, o, x)
+        let opsel_high = v.opsel >> 3 & 1 != 0;
+        // SDWA: the word written, the other one kept (preserve), bit 15 copied
+        // upward (sext: dst_unused 1 with WORD_0 when VICTORY_SDWA_SEXT=1), or
+        // zero (pad; a sign extension above the high word or a whole dword adds
+        // nothing). Reserved dst_unused 3 is refused when VICTORY_SDWA_SEXT=1.
+        let (high, keep, sext) = if let Some(sd) = v.sdwa {
+            Self::decode_half_sdwa(sd.dst_sel, sd.dst_unused, opsel_high, super::sdwa_sext())?
         } else {
-            let keep = self.s.m.i32(0xFFFF_0000);
-            let o = self.s.m.bin(c, Bin::And, old, keep);
-            self.s.m.bin(c, Bin::Or, o, x)
+            (opsel_high, true, false)
+        };
+        let c = self.cur;
+        let (k16, low) = (self.s.m.i32(16), self.s.m.i32(0xFFFF));
+        let r = if sext {
+            let t = self.s.m.bin(c, Bin::Shl, x, k16);
+            self.s.m.bin(c, Bin::AShr, t, k16)
+        } else {
+            let old = match inst.read(Reg::V(reg)).map(|o| self.i32_of(o)) {
+                Some(Ok(o)) if keep => o,
+                _ => self.s.m.i32(0),
+            };
+            let x = self.s.m.bin(c, Bin::And, x, low);
+            if high {
+                let o = self.s.m.bin(c, Bin::And, old, low);
+                let x = self.s.m.bin(c, Bin::Shl, x, k16);
+                self.s.m.bin(c, Bin::Or, o, x)
+            } else {
+                let keep = self.s.m.i32(0xFFFF_0000);
+                let o = self.s.m.bin(c, Bin::And, old, keep);
+                self.s.m.bin(c, Bin::Or, o, x)
+            }
         };
         self.write_placed(inst, Reg::V(reg), r, guard);
         Ok(())
@@ -16837,5 +16870,91 @@ mod tests {
         //    budget fallback succeeds cleanly without overflowing 8192 dwords.
         let near_full = lower_w64(&split_prog, 63, 1);
         assert!(!near_full.dxil.is_empty());
+    }
+
+    #[test]
+    fn sdwa_sext_sign_extends_word0_and_rejects_reserved_dst_unused() {
+        assert!(
+            env!("VICTORY_SHADER_SWITCHES")
+                .split(',')
+                .any(|s| s == "VICTORY_SDWA_SEXT"),
+            "VICTORY_SDWA_SEXT must be in VICTORY_SHADER_SWITCHES"
+        );
+        // Pure decoder checks: off preserves legacy zero-pad and ignores reserved 3.
+        assert_eq!(super::Lower::decode_half_sdwa(4, 1, false, false), Ok((false, false, false)));
+        assert_eq!(super::Lower::decode_half_sdwa(4, 3, false, false), Ok((false, false, false)));
+        // On: WORD_0 + UNUSED_SEXT sign-extends; reserved dst_unused=3 is rejected.
+        assert_eq!(super::Lower::decode_half_sdwa(4, 1, false, true), Ok((false, false, true)));
+        assert_eq!(super::Lower::decode_half_sdwa(4, 0, false, true), Ok((false, false, false)));
+        assert_eq!(super::Lower::decode_half_sdwa(4, 2, false, true), Ok((false, true, false)));
+        assert_eq!(super::Lower::decode_half_sdwa(5, 1, false, true), Ok((true, false, false)));
+        assert_eq!(super::Lower::decode_half_sdwa(6, 2, false, true), Ok((false, false, false)));
+        assert!(super::Lower::decode_half_sdwa(4, 3, false, true).is_err());
+        assert!(super::Lower::decode_half_sdwa(5, 3, false, true).is_err());
+        assert!(super::Lower::decode_half_sdwa(6, 3, false, true).is_err());
+
+        // Fingerprint changes when VICTORY_SDWA_SEXT toggles.
+        let fp_off = super::super::with_sdwa_sext(false, super::super::translation_fingerprint);
+        let fp_on = super::super::with_sdwa_sext(true, super::super::translation_fingerprint);
+        assert_ne!(fp_off, fp_on);
+
+        // End-to-end lowering of VOP2 `v_add_f16 v1, v0, v0` with SDWA dst_sel=4.
+        let lower_sdwa = |dst_unused: u32, sext_on: bool| {
+            let word0 = (0x32u32 << 25) | (1 << 17) | 0xF9;
+            let word1 = (4 << 8) | (dst_unused << 11) | (4 << 16) | (4 << 24);
+            // Export v1 to LDS so optimization does not DCE it.
+            let prog = [
+                word0,
+                word1,
+                0xD834_0000,
+                0x0000_0100, // ds_write_b32 v0, v1
+                0xBF81_0000, // s_endpgm
+            ];
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64: false,
+                vgprs: 4,
+                layout: vec![],
+                used: vec![],
+                io: StageIo::Cs(ComputeIo {
+                    rsrc2: 1 << 15,
+                    threads: [32, 1, 1],
+                }),
+                code: prog.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let p = ir::build(&native.code, false, 4).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+            let io = io::raise(&p, &native).unwrap();
+            super::super::with_sdwa_sext(sext_on, || {
+                lower(&Parts {
+                    native: &native,
+                    p: &p,
+                    st: &st,
+                    io: &io,
+                    res: &res,
+                    inputs: vec![],
+                    outputs: vec![],
+                    prims: vec![],
+                    mesh_stride: 0,
+                    ieee_mode: false,
+                })
+            })
+        };
+
+        let off_sext = lower_sdwa(1, false).expect("legacy lowers dst_unused=1");
+        let on_sext = lower_sdwa(1, true).expect("VICTORY_SDWA_SEXT lowers dst_unused=1");
+        assert_ne!(
+            off_sext.dxil, on_sext.dxil,
+            "VICTORY_SDWA_SEXT=1 must change DXIL emitted for dst_sel=WORD_0 dst_unused=SEXT"
+        );
+        assert!(
+            lower_sdwa(3, false).is_ok(),
+            "legacy accepts reserved dst_unused=3"
+        );
+        assert!(
+            lower_sdwa(3, true).is_err(),
+            "VICTORY_SDWA_SEXT=1 must reject reserved dst_unused=3"
+        );
     }
 }
