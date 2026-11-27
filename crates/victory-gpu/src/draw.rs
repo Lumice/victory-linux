@@ -434,6 +434,10 @@ impl State {
     /// slots out, and up to 4,900 draws a frame went without their tables.
     /// shortcut: a list the title runs a second time without a reset then
     /// reads slots others may have taken (logged once).
+    pub(crate) fn invalidate_fresh_tables(&mut self) {
+        self.fresh_tables.clear();
+    }
+
     pub(crate) fn tables_done(&mut self) {
         if self.tables_gone && self.dynamic.is_empty() {
             return;
@@ -675,8 +679,13 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
         shadow.refresh(list, address, len);
         return Some(gpu);
     }
+    if let Some(cbv_gpu) =
+        list.gpu_cbv_copy(&shadow, address, len as usize, crate::gpu_copy::FillSource::RootCbv)
+    {
+        return Some(cbv_gpu);
+    }
     let (gpu, to) = list.scratch(len)?;
-    list.defer_fill(to, address as *const u8, len as usize);
+    list.defer_fill(to, address as *const u8, len as usize, crate::gpu_copy::FillSource::RootCbv);
     Some(gpu)
 }
 
@@ -1355,6 +1364,8 @@ impl State {
         // Depth textures it writes through unordered access: their colour
         // twins hold what they lack from here on.
         list.twins_written();
+        // Flush any batched GPU copy / GPU-chained CBV barriers before the draw or dispatch executes.
+        list.flush_copy_barriers();
         true
     }
 
@@ -3509,12 +3520,28 @@ impl State {
                         {
                             shadow.refresh(list, address, u64::from(aligned_size));
                             host.constant_at(index, shadow.gpu(address), size);
+                        } else if aligned_size > 0
+                            && aligned_size <= 65536
+                            && let Some(shadow) = crate::shadow::peek(address, u64::from(size))
+                            && let Some(gpu) = list.gpu_cbv_copy(
+                                &shadow,
+                                address,
+                                size as usize,
+                                crate::gpu_copy::FillSource::TableCbv,
+                            )
+                        {
+                            host.constant_at(index, gpu, size);
                         } else {
                             let Some((gpu, to)) = list.scratch(u64::from(size)) else {
                                 host.make_null(index);
                                 continue;
                             };
-                            list.defer_fill(to, address as *const u8, size as usize);
+                            list.defer_fill(
+                                to,
+                                address as *const u8,
+                                size as usize,
+                                crate::gpu_copy::FillSource::TableCbv,
+                            );
                             host.constant_at(index, gpu, size);
                         }
                     }
@@ -3920,6 +3947,10 @@ impl State {
             },
             None => None,
         };
+        // Ensure any prior GPU buffer copies targeting indirect argument or
+        // count buffers are visible before the clamp compute pass or
+        // ExecuteIndirect reads them.
+        list.flush_copy_barriers();
         // A dispatch of a program that takes the spread words: the clamp
         // writes [row, asked x, x, y, z] records, run through a signature
         // that sets the two words, then dispatches.

@@ -322,6 +322,96 @@ impl PassHazard {
     }
 }
 
+/// Maximum mid-list GPU buffer copy destination ranges tracked for prelude
+/// gathering before conservatively closing prelude gathering on a list.
+pub(crate) const MAX_PRELUDE_COPIES: usize = 64;
+
+/// Exact destination ranges written by mid-list GPU buffer copies
+/// (`VICTORY_GPU_COPIES=1`) before prelude gathering closes on a list.
+///
+/// A prelude clamp runs at T=0 before the list begins, so:
+/// - Indirect records gathered *before* a mid-list GPU copy see pre-copy bytes
+///   (exact).
+/// - Later indirect records whose argument bytes are disjoint from every prior
+///   mid-list GPU copy destination cannot observe any copied byte and stay
+///   eligible for prelude gathering.
+/// - Later indirect records whose argument bytes overlap any prior mid-list GPU
+///   copy destination (by shadow id, host resource pointer, or aliased title
+///   virtual address) must not join the prelude and fall back to inline clamp
+///   (or a post-copy segment pass) after `flush_copy_barriers()`.
+#[derive(Default, Debug)]
+pub(crate) struct PreludeCopyTaint {
+    pub(crate) writes: Vec<BufferWrite>,
+    pub(crate) overflowed: bool,
+}
+
+impl PreludeCopyTaint {
+    /// Records one mid-list GPU copy destination range while prelude gathering
+    /// is still open. On capacity overflow, conservatively closes prelude
+    /// gathering (`*prelude_closed = true`).
+    pub(crate) fn record(&mut self, prelude_closed: &mut bool, write: BufferWrite) {
+        if *prelude_closed {
+            return;
+        }
+        if self.writes.len() >= MAX_PRELUDE_COPIES {
+            self.overflowed = true;
+            *prelude_closed = true;
+            return;
+        }
+        self.writes.push(write);
+    }
+
+    /// Returns `true` if `[offset, offset + stride)` in `(src_id, src_raw, src_span)`
+    /// overlaps any prior mid-list GPU copy destination recorded on this list
+    /// (or if copy tracking overflowed).
+    pub(crate) fn overlaps(
+        &self,
+        src_id: u64,
+        src_raw: usize,
+        src_span: (u64, u64, u64),
+        offset: u32,
+        stride: u32,
+    ) -> bool {
+        if self.overflowed {
+            return true;
+        }
+        if self.writes.is_empty() {
+            return false;
+        }
+        let rs = u64::from(offset);
+        let re = rs.saturating_add(u64::from(stride));
+        if rs >= re {
+            return false;
+        }
+        let (title_start, title_end, title_base_off) = src_span;
+        for write in &self.writes {
+            if (write.src_id != 0 && write.src_id == src_id)
+                || (write.src_raw != 0 && write.src_raw == src_raw)
+            {
+                if rs < write.off_end && write.off_start < re {
+                    return true;
+                }
+            } else if write.title_start < write.title_end && title_start < title_end {
+                let lo = write.title_start.max(title_start);
+                let hi = write.title_end.min(title_end);
+                if lo < hi {
+                    let ws = title_base_off.saturating_add(lo - title_start);
+                    let we = title_base_off.saturating_add(hi - title_start);
+                    if rs < we && ws < re {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.writes.clear();
+        self.overflowed = false;
+    }
+}
+
 /// Inserts `[start, end)` into a sorted, disjoint interval vector, coalescing
 /// overlapping or adjacent intervals.
 fn insert_interval(intervals: &mut Vec<(u64, u64)>, (mut start, mut end): (u64, u64)) {
@@ -1590,5 +1680,62 @@ mod tests {
             closure_counts()[CloseReason::StoreDraw as usize],
             before[CloseReason::StoreDraw as usize] + 1
         );
+    }
+
+    #[test]
+    fn prelude_copy_taint_blocks_only_overlapping_records_and_aliases() {
+        let mut closed = false;
+        let mut taint = PreludeCopyTaint::default();
+        assert!(!taint.overlaps(10, 0x100, (0x10000, 0x20000, 0), 64, 16));
+
+        // Mid-list GPU copy to shadow 10, bytes [0x400, 0xC00), title VA [0x10400, 0x10C00).
+        taint.record(
+            &mut closed,
+            BufferWrite {
+                src_id: 10,
+                src_raw: 0x100,
+                title_start: 0x10400,
+                title_end: 0x10C00,
+                off_start: 0x400,
+                off_end: 0xC00,
+            },
+        );
+        assert!(!closed, "single GPU copy must keep prelude gathering open");
+
+        // Disjoint offset in the same shadow buffer stays eligible for prelude gathering.
+        assert!(!taint.overlaps(10, 0x100, (0x10000, 0x20000, 0), 0x3F0, 16));
+        assert!(!taint.overlaps(10, 0x100, (0x10000, 0x20000, 0), 0xC00, 16));
+        // Completely unrelated shadow buffer stays eligible.
+        assert!(!taint.overlaps(20, 0x200, (0x40000, 0x50000, 0), 0x400, 16));
+
+        // Overlapping offset in the same shadow id is blocked.
+        assert!(taint.overlaps(10, 0x999, (0x10000, 0x20000, 0), 0x3FC, 16));
+        assert!(taint.overlaps(10, 0x999, (0x10000, 0x20000, 0), 0xBF0, 16));
+        // Overlapping offset via shared host resource pointer (in-place heap alias) is blocked.
+        assert!(taint.overlaps(99, 0x100, (0x80000, 0x90000, 0), 0x500, 12));
+        // Overlapping title VA across a different shadow id/resource (with non-zero base offset) is blocked.
+        assert!(taint.overlaps(30, 0x300, (0x10000, 0x20000, 0x100), 0x500, 16));
+        assert!(!taint.overlaps(30, 0x300, (0x10000, 0x20000, 0x100), 0x4F0, 16));
+
+        // Reset clears taint cleanly.
+        taint.clear();
+        assert!(!taint.overlaps(10, 0x100, (0x10000, 0x20000, 0), 0x500, 16));
+
+        // Overflow closes prelude gathering conservatively.
+        for i in 0..=MAX_PRELUDE_COPIES {
+            taint.record(
+                &mut closed,
+                BufferWrite {
+                    src_id: 100 + i as u64,
+                    src_raw: 0x1000 + i,
+                    title_start: 0x200000 + (i as u64) * 0x100,
+                    title_end: 0x200000 + (i as u64) * 0x100 + 0x10,
+                    off_start: 0,
+                    off_end: 0x10,
+                },
+            );
+        }
+        assert!(closed);
+        assert!(taint.overlaps(999, 0x9999, (0x900000, 0x910000, 0), 0, 16));
     }
 }

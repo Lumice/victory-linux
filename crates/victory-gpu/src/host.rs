@@ -815,6 +815,20 @@ pub(crate) struct HostList {
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: Mutex<Scratch>,
+    /// Device-local (`D3D12_HEAP_TYPE_DEFAULT`) 256-byte-aligned CBV scratch
+    /// for GPU-chained unaligned constant buffer reads of GPU-copied bytes
+    /// (`VICTORY_GPU_COPIES=1`), allocated lazily and pooled on reset.
+    cbv_scratch: Mutex<GpuScratch>,
+    /// Persistently-mapped readback scratch for `VICTORY_GPU_COPIES_CHECK=N`,
+    /// lazily empty (zero allocation/lock cost) when `CHECK=0` and pooled on reset.
+    readback_scratch: Mutex<ReadbackScratch>,
+    /// Exact `(shadow_id, dst, dst_end)` ranges written by `HostList::gpu_copy`
+    /// in this recording so later unaligned CBVs in the same list chain on GPU.
+    gpu_copy_dsts: Mutex<Vec<(u64, usize, usize)>>,
+    /// Fast-path flag: true while `copy_barriers` holds an open GPU copy batch.
+    copy_batch_open: std::sync::atomic::AtomicBool,
+    /// Batched scoped buffer-barrier state for consecutive GPU buffer copies.
+    copy_barriers: Mutex<HostCopyBarriers>,
     /// Host texture states the list assumes, by host copy: at its start and
     /// at its end. Lists are recorded on many threads and run in submission
     /// order, so the transitions from a texture's real state are made at
@@ -896,6 +910,9 @@ struct Gather {
     /// The passes recorded in the list for records taken after it stopped
     /// gathering for its prelude (`crate::indirect::gather_segments`).
     segments: Segments,
+    /// Destination ranges written by mid-list GPU buffer copies before
+    /// `closed` became true (`VICTORY_GPU_COPIES=1`).
+    prelude_copy_taint: crate::segment_hazard::PreludeCopyTaint,
 }
 
 /// A list's mid-list segment passes (`crate::indirect::gather_segments`).
@@ -1467,12 +1484,11 @@ impl Drop for Counted {
     }
 }
 
-/// A chunk of upload memory for lists' scratch data: the buffer, its
-/// mapping and its host GPU address.
+/// A chunk of upload memory for lists' scratch data: the buffer and its
+/// persistent mapping.
 struct Chunk {
-    _buffer: ID3D12Resource,
+    buffer: ID3D12Resource,
     data: usize,
-    gpu: u64,
 }
 
 // SAFETY: a D3D12 resource (free-threaded) and its persistent mapping,
@@ -1552,6 +1568,121 @@ impl<T> Spare<T> {
 /// Scratch chunks no list holds.
 static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
 
+/// A chunk of device-local (`D3D12_HEAP_TYPE_DEFAULT`) memory for GPU-chained
+/// 256-byte-aligned CBV copies (`HostList::gpu_cbv_copy`), pooled across resets.
+struct GpuChunk {
+    buffer: ID3D12Resource,
+    gpu: u64,
+}
+
+// SAFETY: a free-threaded D3D12 buffer and its immutable GPU virtual address.
+unsafe impl Send for GpuChunk {}
+
+#[derive(Default)]
+struct GpuScratch {
+    chunks: Vec<(GpuChunk, u64)>,
+    current: usize,
+    used: u64,
+}
+
+impl Drop for GpuScratch {
+    fn drop(&mut self) {
+        give_gpu_chunks(std::mem::take(&mut self.chunks));
+    }
+}
+
+const GPU_SCRATCH_CHUNK: u64 = 256 << 10;
+const GPU_SCRATCH_SPARE_MOST: u64 = 16 << 20;
+
+static GPU_SCRATCH_SPARE: Mutex<Spare<GpuChunk>> = Mutex::new(Spare::new());
+
+fn take_gpu_chunk(host: &Host, size: u64) -> Option<GpuChunk> {
+    if let Some(chunk) = GPU_SCRATCH_SPARE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take(size)
+    {
+        return Some(chunk);
+    }
+    let buffer = host.uav_buffer(size)?;
+    name(&buffer, || format!("gpu cbv scratch {size:#x}"));
+    // SAFETY: live D3D12 buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    Some(GpuChunk { buffer, gpu })
+}
+
+fn give_gpu_chunks(chunks: Vec<(GpuChunk, u64)>) {
+    if chunks.is_empty() {
+        return;
+    }
+    let mut spare = GPU_SCRATCH_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+    for (chunk, size) in chunks {
+        let _ = spare.give(chunk, size, GPU_SCRATCH_SPARE_MOST);
+    }
+}
+
+/// A persistently-mapped readback buffer chunk for `VICTORY_GPU_COPIES_CHECK=N`,
+/// pooled across command-list resets to avoid per-copy `CreateCommittedResource`
+/// and `Map`/`Unmap` overhead.
+struct ReadbackChunk {
+    buffer: ID3D12Resource,
+    data: usize,
+}
+
+// SAFETY: a free-threaded D3D12 readback buffer and its persistent CPU mapping;
+// written by GPU commands of the owning list and read only after its fence completes.
+unsafe impl Send for ReadbackChunk {}
+
+#[derive(Default)]
+struct ReadbackScratch {
+    chunks: Vec<(ReadbackChunk, u64)>,
+    current: usize,
+    used: u64,
+}
+
+impl Drop for ReadbackScratch {
+    fn drop(&mut self) {
+        give_readback_chunks(std::mem::take(&mut self.chunks));
+    }
+}
+
+const READBACK_SCRATCH_CHUNK: u64 = 256 << 10;
+const READBACK_SCRATCH_SPARE_MOST: u64 = 16 << 20;
+
+static READBACK_SCRATCH_SPARE: Mutex<Spare<ReadbackChunk>> = Mutex::new(Spare::new());
+
+fn take_readback_chunk(host: &Host, size: u64) -> Option<ReadbackChunk> {
+    if let Some(chunk) = READBACK_SCRATCH_SPARE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take(size)
+    {
+        return Some(chunk);
+    }
+    let (buffer, data) = host.read_back_mapped(size)?;
+    name(&buffer, || format!("gpu copy check readback {size:#x}"));
+    Some(ReadbackChunk {
+        buffer,
+        data: data as usize,
+    })
+}
+
+fn give_readback_chunks(chunks: Vec<(ReadbackChunk, u64)>) {
+    if chunks.is_empty() {
+        return;
+    }
+    let mut freed = Vec::new();
+    {
+        let mut spare = READBACK_SCRATCH_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        for (chunk, size) in chunks {
+            if let Some(extra) = spare.give(chunk, size, READBACK_SCRATCH_SPARE_MOST) {
+                freed.push(extra);
+            }
+        }
+    }
+    drop(freed);
+}
+
 /// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
 fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
     if scratch_pool()
@@ -1564,14 +1695,11 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
     }
     let (buffer, data) = host.upload_buffer(size)?;
     name(&buffer, || "list scratch".into());
-    // SAFETY: a live buffer.
-    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     ALIVE[1].fetch_add(1, Ordering::Relaxed);
     ALIVE[2].fetch_add(size, Ordering::Relaxed);
     Some(Chunk {
-        _buffer: buffer,
+        buffer,
         data: data as usize,
-        gpu,
     })
 }
 
@@ -2010,13 +2138,336 @@ struct CardPlan {
     inflight_landed: u32,
 }
 
+/// CPU reference snapshot captured at submission for `VICTORY_GPU_COPIES_CHECK=N`.
+struct GpuCopyExpected {
+    cpu_src: Vec<u8>,
+    src_gpu_written: bool,
+}
+
+/// Optional readback verification state for every Nth GPU copy
+/// (`VICTORY_GPU_COPIES_CHECK=N`). Pointers reference persistently-mapped
+/// chunks owned by `HostList::readback_scratch` until `HostList::reset`.
+struct GpuCopyCheck {
+    verify_dst_ptr: usize,
+    verify_src_ptr: Option<usize>,
+    expected: Mutex<Option<GpuCopyExpected>>,
+}
+
+// SAFETY: pointers refer to persistently-mapped readback buffers owned by the
+// list and are read only after the list's GPU fence completes; `expected` is Mutex-guarded.
+unsafe impl Send for GpuCopyCheck {}
+
+/// Optional readback verification state for every Nth GPU-chained CBV copy
+/// (`VICTORY_GPU_COPIES_CHECK=N`).
+struct CbvCopyCheck {
+    address: usize,
+    len: usize,
+    source: crate::gpu_copy::FillSource,
+    verify_dst_ptr: usize,
+    verify_src_ptr: usize,
+    done: std::sync::atomic::AtomicBool,
+}
+
+// SAFETY: pointers refer to persistently-mapped readback buffers owned by the
+// list and are read only after the list's GPU fence completes.
+unsafe impl Send for CbvCopyCheck {}
+
+/// Submission-time bookkeeping for a title buffer copy executed on the GPU in
+/// command-list order (`VICTORY_GPU_COPIES=1`).
+struct GpuCopy {
+    dst: usize,
+    src: usize,
+    len: usize,
+    shadow: std::sync::Arc<crate::shadow::Shadow>,
+    /// Mapped pointer into per-list upload scratch (`UploadToGpu`), or `None`
+    /// for GPU-to-GPU (`GpuToGpu`).
+    from_scratch: Option<usize>,
+    same_buffer: bool,
+    from_carded: bool,
+    to_carded: bool,
+    /// True for a GPU-to-GPU copy whose source is a WC card buffer skipped
+    /// from CPU copy-back under `VICTORY_SKIP_WC_COMPARE=1`. Title RAM at
+    /// `src` may hold stale pre-shader bytes (e.g. encoded geometry while VRAM
+    /// holds decoded streams), so we must never mirror `src` from title RAM
+    /// into `dst` at submit time.
+    from_wc_uncompared: bool,
+    check: Option<GpuCopyCheck>,
+}
+
+impl GpuCopy {
+    /// At submission (`run_deferred`): populates per-list upload scratch when
+    /// copying from CPU memory, mirrors into title RAM when `free` (no
+    /// conflicting in-flight GPU writes to `src` or `dst` and not
+    /// `from_wc_uncompared`), and snapshots the CPU reference when
+    /// `VICTORY_GPU_COPIES_CHECK` selected this copy.
+    /// Returns `(placed_bytes, mirrored_into_title_ram)`.
+    fn prepare(
+        &self,
+        free: bool,
+        air: &[(usize, usize)],
+        same_sub_written: &[(usize, usize)],
+    ) -> (Option<Vec<u8>>, bool) {
+        if !free && self.check.is_none() {
+            if let Some(to) = self.from_scratch {
+                copy_fill(to as *mut u8, self.src as *const u8, self.len);
+            }
+            crate::gpu_copy::STATS[6].fetch_add(1, Ordering::Relaxed);
+            return (None, false);
+        }
+        let mut bytes = vec![0u8; self.len];
+        copy_mapped(bytes.as_mut_ptr(), self.src as *const u8, self.len, false);
+        if let Some(to) = self.from_scratch {
+            // SAFETY: the list's own upload scratch of at least `self.len` bytes.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), to as *mut u8, self.len) };
+        }
+        if !free {
+            if let Some(check) = &self.check {
+                let src_end = self.src.saturating_add(self.len);
+                let src_gpu_written = self.from_wc_uncompared
+                    || touches(air, self.src, src_end)
+                    || same_sub_written.iter().any(|&(a, b)| a < src_end && self.src < b);
+                *check.expected.lock().unwrap_or_else(|e| e.into_inner()) = Some(GpuCopyExpected {
+                    cpu_src: bytes,
+                    src_gpu_written,
+                });
+            }
+            crate::gpu_copy::STATS[6].fetch_add(1, Ordering::Relaxed);
+            return (None, false);
+        }
+        if let Some(check) = &self.check {
+            let src_end = self.src.saturating_add(self.len);
+            let src_gpu_written = self.from_wc_uncompared
+                || touches(air, self.src, src_end)
+                || same_sub_written.iter().any(|&(a, b)| a < src_end && self.src < b);
+            *check.expected.lock().unwrap_or_else(|e| e.into_inner()) = Some(GpuCopyExpected {
+                cpu_src: bytes.clone(),
+                src_gpu_written,
+            });
+        }
+        crate::gpu_copy::STATS[5].fetch_add(1, Ordering::Relaxed);
+        copy_mapped(self.dst as *mut u8, bytes.as_ptr(), self.len, true);
+        crate::watch::wrote(self.dst, self.len);
+        // Confirm title destination pages were actually mapped before updating
+        // the shadow's reference copy.
+        let mut there = vec![0u8; self.len];
+        let mirrored = read_into(self.dst as *const u8, &mut there) && there == bytes;
+        (mirrored.then_some(bytes), mirrored)
+    }
+}
+
+/// Per-`HostList` scoped buffer-barrier batcher pairing the pure
+/// `CopyBarrierBatch` state machine with live `ID3D12Resource` handles for
+/// batched post-copy emission.
+#[derive(Default)]
+struct HostCopyBarriers {
+    batch: crate::gpu_copy::CopyBarrierBatch,
+    /// Live buffer handles keyed by `resource.as_raw() as usize` for buffers
+    /// queued in `batch.post_general` / `batch.post_cbv`.
+    post_resources: std::collections::HashMap<usize, ID3D12Resource>,
+}
+
+// SAFETY: `ID3D12Resource` is free-threaded and protected by `HostList::copy_barriers`.
+unsafe impl Send for HostCopyBarriers {}
+
+/// Whether the host D3D12 device supports Enhanced Barriers (`ID3D12GraphicsCommandList7::Barrier`).
+fn enhanced_barriers_supported(host: &Host) -> bool {
+    static ENHANCED: OnceLock<bool> = OnceLock::new();
+    *ENHANCED.get_or_init(|| {
+        let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+        // SAFETY: feature struct matches its own size.
+        let ok = unsafe {
+            host.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS12,
+                (&raw mut o).cast(),
+                size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS12>() as u32,
+            )
+        }
+        .is_ok()
+            && o.EnhancedBarriersSupported.as_bool();
+        tracing::info!(
+            enhanced_barriers = ok,
+            "GPU buffer copy barrier mode (VICTORY_GPU_COPIES=1, scoped D3D12_BUFFER_BARRIER)"
+        );
+        ok
+    })
+}
+
+/// Constructs a whole-buffer Enhanced Barrier (`Offset = 0, Size = u64::MAX`,
+/// the only range values permitted by the D3D12 Enhanced Barriers spec).
+fn buffer_barrier(
+    resource: &ID3D12Resource,
+    sync_before: D3D12_BARRIER_SYNC,
+    sync_after: D3D12_BARRIER_SYNC,
+    access_before: D3D12_BARRIER_ACCESS,
+    access_after: D3D12_BARRIER_ACCESS,
+) -> D3D12_BUFFER_BARRIER {
+    D3D12_BUFFER_BARRIER {
+        SyncBefore: sync_before,
+        SyncAfter: sync_after,
+        AccessBefore: access_before,
+        AccessAfter: access_after,
+        // SAFETY: borrowed pointer; `ManuallyDrop` never releases it, and the
+        // caller guarantees `resource` stays alive across the `Barrier` call.
+        pResource: std::mem::ManuallyDrop::new(unsafe { std::mem::transmute_copy(resource) }),
+        Offset: 0,
+        Size: u64::MAX,
+    }
+}
+
+/// Sync stages covering every GPU buffer producer/consumer in `victory-gpu`:
+/// all shading stages (VS/HS/DS/GS/AS/MS/PS/CS, including vertex buffer fetch),
+/// index input, indirect execution, and copy engine. Excludes render-target,
+/// depth-stencil, resolve, and ray-tracing stages so buffer copy barriers do
+/// not flush ROP/color/depth caches or stall attachment output.
+const COPY_READER_SYNC: D3D12_BARRIER_SYNC = D3D12_BARRIER_SYNC(
+    D3D12_BARRIER_SYNC_ALL_SHADING.0
+        | D3D12_BARRIER_SYNC_INDEX_INPUT.0
+        | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0
+        | D3D12_BARRIER_SYNC_COPY.0,
+);
+
+/// Prior write stages that can produce bytes in a `Shadow::buffer` (shader UAV
+/// stores and earlier buffer copies).
+const COPY_WRITER_SYNC: D3D12_BARRIER_SYNC =
+    D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_ALL_SHADING.0 | D3D12_BARRIER_SYNC_COPY.0);
+
+/// Prior write accesses that must be flushed before a copy reads or overwrites a buffer.
+const COPY_WRITER_ACCESS: D3D12_BARRIER_ACCESS = D3D12_BARRIER_ACCESS(
+    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 | D3D12_BARRIER_ACCESS_COPY_DEST.0,
+);
+
+/// All buffer read/write accesses a title draw, dispatch, indirect execution,
+/// or subsequent copy can perform on a copied `Shadow::buffer`.
+const COPY_READER_ACCESS: D3D12_BARRIER_ACCESS = D3D12_BARRIER_ACCESS(
+    D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0
+        | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0
+        | D3D12_BARRIER_ACCESS_INDEX_BUFFER.0
+        | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
+        | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
+        | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0
+        | D3D12_BARRIER_ACCESS_COPY_SOURCE.0
+        | D3D12_BARRIER_ACCESS_COPY_DEST.0,
+);
+
+/// Legacy fallback barrier when Enhanced Barriers are unavailable.
+///
+/// # Safety
+/// `list` must be open for recording.
+unsafe fn legacy_buffer_barrier(list: &ID3D12GraphicsCommandList) {
+    let alias = D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
+                pResourceBefore: std::mem::ManuallyDrop::new(None),
+                pResourceAfter: std::mem::ManuallyDrop::new(None),
+            }),
+        },
+    };
+    let uav = D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                pResource: std::mem::ManuallyDrop::new(None),
+            }),
+        },
+    };
+    // SAFETY: caller guarantees `list` is open.
+    unsafe { list.ResourceBarrier(&[alias, uav]) };
+}
+
+/// Emits one `D3D12_BARRIER_TYPE_BUFFER` group when Enhanced Barriers are
+/// supported, or falls back to `legacy_buffer_barrier`.
+///
+/// # Safety
+/// `list` must be open for recording on `host.device`, and every resource
+/// referenced by `barriers` must remain alive across this call.
+unsafe fn emit_buffer_barriers(
+    host: &Host,
+    list: &ID3D12GraphicsCommandList,
+    barriers: &[D3D12_BUFFER_BARRIER],
+) {
+    if barriers.is_empty() {
+        return;
+    }
+    if enhanced_barriers_supported(host)
+        && let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>()
+    {
+        // SAFETY: `barriers` is non-empty and every borrowed resource is live.
+        unsafe {
+            list7.Barrier(&[D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_BUFFER,
+                NumBarriers: barriers.len() as u32,
+                Anonymous: D3D12_BARRIER_GROUP_0 {
+                    pBufferBarriers: barriers.as_ptr(),
+                },
+            }]);
+        }
+        return;
+    }
+    // SAFETY: caller guarantees `list` is open.
+    unsafe { legacy_buffer_barrier(list) };
+}
+
+/// Emits a scoped `COPY_DEST -> COPY_SOURCE` barrier on a single temporary
+/// bounce buffer (`between`) or check target (`to.buffer`), using Enhanced
+/// Barriers when supported or a legacy transition when `use_transition` is true.
+///
+/// # Safety
+/// `list` must be open for recording on `host.device`, and `buffer` must be live.
+unsafe fn emit_copy_to_copy_read(
+    host: &Host,
+    list: &ID3D12GraphicsCommandList,
+    buffer: &ID3D12Resource,
+    use_legacy_transition: bool,
+) {
+    if enhanced_barriers_supported(host)
+        && let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>()
+    {
+        let b = [buffer_barrier(
+            buffer,
+            D3D12_BARRIER_SYNC_COPY,
+            D3D12_BARRIER_SYNC_COPY,
+            D3D12_BARRIER_ACCESS_COPY_DEST,
+            D3D12_BARRIER_ACCESS_COPY_SOURCE,
+        )];
+        // SAFETY: `list7` is open and `buffer` is live.
+        unsafe {
+            list7.Barrier(&[D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_BUFFER,
+                NumBarriers: 1,
+                Anonymous: D3D12_BARRIER_GROUP_0 {
+                    pBufferBarriers: b.as_ptr(),
+                },
+            }]);
+        }
+        return;
+    }
+    // SAFETY: `list` is open and `buffer` is live.
+    unsafe {
+        if use_legacy_transition {
+            list.ResourceBarrier(&[transition(
+                buffer,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+        } else {
+            legacy_buffer_barrier(list);
+        }
+    }
+}
+
 /// One piece of submission-time work, in recorded order.
 enum Step {
     /// A copy into title memory (destination, source, bytes): the title's
     /// buffer copies, which later refreshes must see.
     Copy(usize, usize, usize),
+    /// A title buffer copy executed on the GPU in list order
+    /// (`VICTORY_GPU_COPIES=1`).
+    GpuCopy(GpuCopy),
     /// A copy of title memory into the list's own upload memory.
-    Fill(usize, usize, usize),
+    Fill(usize, usize, usize, crate::gpu_copy::FillSource),
     /// Brings a range (address, bytes) of a buffer's host copy up to date:
     /// once per submission, whichever lists ask, until a `Copy` or `Run`
     /// intervenes.
@@ -2068,6 +2519,9 @@ struct Deferred {
     back_wanted: Vec<crate::texback::Target>,
     /// Those copies, whose texels go to title memory once the list has run.
     texture_backs: Vec<crate::texback::Back>,
+    /// Sampled readback verification records for `HostList::gpu_cbv_copy`
+    /// (`VICTORY_GPU_COPIES_CHECK=N`; always empty when `CHECK=0`).
+    cbv_checks: Vec<CbvCopyCheck>,
     /// Whether the indirect-work budget is zeroed for this recording (a
     /// step on the CPU, or in the list for the card's copy).
     budget_zeroed: bool,
@@ -2553,6 +3007,9 @@ struct Sent {
     back: Vec<Declared>,
     /// Title-memory ranges written when its shader textures are copied back.
     texture_back_ranges: Vec<(usize, usize)>,
+    /// Unmirrored GPU-copy destinations `(dst_shadow, from, to)` that live on
+    /// the GPU until this flight lands.
+    gpu_copied: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
     /// Its bottom-of-pipe writes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
 }
@@ -2569,6 +3026,7 @@ struct Flight {
     card: Option<CardPlan>,
     back: Vec<Declared>,
     texture_back_ranges: Vec<(usize, usize)>,
+    gpu_copied: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
 }
 
 /// One thing in the line of what waits for the card, in order.
@@ -2585,6 +3043,9 @@ struct Line {
     /// The title memory the flights' shaders and texture readbacks may write
     /// (address, end), in order and joined.
     written: Vec<(usize, usize)>,
+    /// Unmirrored GPU-copy destinations `(shadow_ptr, from, to)` of flights
+    /// still in the air.
+    gpu_copied: Vec<(usize, usize, usize)>,
     /// Host lists in the flights.
     lists: usize,
     /// The value signalled on the host's fence behind the last flight.
@@ -2611,6 +3072,7 @@ unsafe impl Send for Line {}
 static LINE: Mutex<Line> = Mutex::new(Line {
     line: Vec::new(),
     written: Vec::new(),
+    gpu_copied: Vec::new(),
     lists: 0,
     target: 0,
     settling: false,
@@ -2681,34 +3143,156 @@ fn flying() -> bool {
     line.settling || line.line.iter().any(|l| matches!(l, Late::Run(_)))
 }
 
+/// Snapshot of the last blocked CPU copy for `VICTORY_BLOCKED_COPY_LOG=1`
+/// post-wait byte-change verification in release builds.
+static BLOCKED_COPY_PENDING: Mutex<Option<(usize, usize, usize, Vec<u8>, Vec<u8>)>> =
+    Mutex::new(None);
+
+/// Records release-reachable blocked-copy counters and (when
+/// `VICTORY_BLOCKED_COPY_LOG=1`) logs the first 16 distinct blocking copies
+/// plus snapshots pre-wait bytes for [`blocked_copy_runs`].
+fn note_blocked_copy_diag(written: &[(usize, usize)], dst: usize, src: usize, len: usize) {
+    let by_src = touches(written, src, src.saturating_add(len));
+    let by_dst = touches(written, dst, dst.saturating_add(len));
+    let src_shadow = crate::shadow::peek(src as u64, len as u64);
+    let dst_shadow = crate::shadow::peek(dst as u64, len as u64);
+    let src_carded = src_shadow.as_ref().is_some_and(|s| s.carded());
+    let dst_carded = dst_shadow.as_ref().is_some_and(|s| s.carded());
+    let log_now =
+        crate::gpu_copy::note_blocked_copy(src, dst, len, by_src, by_dst, src_carded, dst_carded);
+    if log_now {
+        let range = |at: usize, end: usize| {
+            let k = written.partition_point(|r| r.1 <= at);
+            written.get(k).copied().filter(|r| r.0 < end).unwrap_or((0, 0))
+        };
+        let (s, d) = (
+            range(src, src.saturating_add(len)),
+            range(dst, dst.saturating_add(len)),
+        );
+        tracing::info!(
+            "blocked CPU buffer copy waits for flights (VICTORY_BLOCKED_COPY_LOG=1): {len} bytes \
+             from {src:#x} to {dst:#x}; src in written: {by_src} ({:#x}+{:#x}, shadow={}, carded={}, \
+             written={}, fill_ahead_held={}); dst in written: {by_dst} ({:#x}+{:#x}, shadow={}, \
+             carded={}, written={}); {} written ranges; frame {}",
+            s.0,
+            s.1.saturating_sub(s.0),
+            src_shadow.is_some(),
+            src_carded,
+            src_shadow.as_ref().is_some_and(|sh| sh.written()),
+            !fill_ahead::on(src, len),
+            d.0,
+            d.1.saturating_sub(d.0),
+            dst_shadow.is_some(),
+            dst_carded,
+            dst_shadow.as_ref().is_some_and(|sh| sh.written()),
+            written.len(),
+            crate::frame::current()
+        );
+    }
+    if crate::gpu_copy::blocked_copy_log() {
+        let n = len.min(1 << 20);
+        let (mut a, mut b) = (vec![0u8; n], vec![0u8; n]);
+        if read_into(src as *const u8, &mut a) && read_into(dst as *const u8, &mut b) {
+            *BLOCKED_COPY_PENDING.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((dst, src, len, a, b));
+        }
+    }
+}
+
+/// Checks whether a previously blocked CPU copy observed changed bytes after
+/// waiting (`VICTORY_BLOCKED_COPY_LOG=1`).
+fn blocked_copy_runs(dst: usize, src: usize, len: usize) {
+    if !crate::gpu_copy::blocked_copy_log() {
+        return;
+    }
+    let mut pending = BLOCKED_COPY_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    if !pending.as_ref().is_some_and(|p| (p.0, p.1, p.2) == (dst, src, len)) {
+        return;
+    }
+    let Some((_, _, _, src_before, dst_before)) = pending.take() else {
+        return;
+    };
+    drop(pending);
+    let (mut a, mut b) = (vec![0u8; src_before.len()], vec![0u8; dst_before.len()]);
+    if !read_into(src as *const u8, &mut a) || !read_into(dst as *const u8, &mut b) {
+        return;
+    }
+    let n = crate::gpu_copy::BLOCKED_COPY_COUNTS[6].fetch_add(1, Ordering::Relaxed) + 1;
+    let (src_changed, dst_changed) = (a != src_before, b != dst_before);
+    if src_changed {
+        crate::gpu_copy::BLOCKED_COPY_COUNTS[7].fetch_add(1, Ordering::Relaxed);
+    }
+    if dst_changed {
+        crate::gpu_copy::BLOCKED_COPY_COUNTS[8].fetch_add(1, Ordering::Relaxed);
+    }
+    if (src_changed || dst_changed)
+        && crate::gpu_copy::BLOCKED_COPY_COUNTS[7].load(Ordering::Relaxed)
+            + crate::gpu_copy::BLOCKED_COPY_COUNTS[8].load(Ordering::Relaxed)
+            <= 16
+    {
+        let differ = |x: &[u8], y: &[u8]| x.iter().zip(y).filter(|(p, q)| p != q).count();
+        tracing::info!(
+            "blocked CPU buffer copy observed changed bytes after wait (VICTORY_BLOCKED_COPY_LOG=1): \
+             {len} bytes from {src:#x} to {dst:#x}; {} src bytes changed, {} dst bytes changed \
+             (check {n}, frame {})",
+            differ(&a, &src_before),
+            differ(&b, &dst_before),
+            crate::frame::current()
+        );
+    }
+}
+
 /// With flights in the air ([`late`]): why `runs` cannot be prepared
 /// before they are settled, if so. Preparing reads title memory on the
 /// CPU (the title's buffer copies, fills of upload memory, textures) and
 /// runs steps of ours that may read or write it anywhere; what the
 /// flights' shaders write is not there yet.
 fn late_blocked(runs: &[&HostList]) -> Option<usize> {
-    let written = {
+    let (written, gpu_copied) = {
         let line = line();
-        if line.written.is_empty() {
+        if line.written.is_empty() && line.gpu_copied.is_empty() {
             return None;
         }
-        line.written.clone()
+        (line.written.clone(), line.gpu_copied.clone())
     };
-    blocked_by(&written, runs, true)
+    blocked_by(&written, &gpu_copied, runs, true)
 }
 
 /// [`late_blocked`] against `written`, the title memory flights' shaders
-/// may write (in order, joined); `count` whether the kind of read is
-/// counted for the frame line.
-fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Option<usize> {
-    if written.is_empty() {
+/// may write (in order, joined), and `inflight_gpu_copied`, unmirrored GPU
+/// copy destinations of flights still in the air; `count` whether the kind of
+/// read is counted for the frame line.
+fn blocked_by(
+    written: &[(usize, usize)],
+    inflight_gpu_copied: &[(usize, usize, usize)],
+    runs: &[&HostList],
+    count: bool,
+) -> Option<usize> {
+    if written.is_empty() && inflight_gpu_copied.is_empty() {
         return None;
     }
+    // Unmirrored GPU-copy destinations earlier in this submission:
+    // `(dst_shadow_ptr, from, to, resolvable_by_wait)`.
+    let mut same_sub: Vec<crate::gpu_copy::SameSubUnmirrored> = Vec::new();
     for list in runs {
         for step in &list.deferred().copies {
             match step {
                 &Step::Copy(dst, src, len) => {
-                    if touches(written, src, src + len) || touches(written, dst, dst + len) {
+                    let src_end = src.saturating_add(len);
+                    let dst_end = dst.saturating_add(len);
+                    if crate::gpu_copy::find_resolvable_same_sub(&same_sub, src, src_end).is_some()
+                        || crate::gpu_copy::find_resolvable_same_sub(&same_sub, dst, dst_end).is_some()
+                        || crate::gpu_copy::touches_unmirrored(inflight_gpu_copied, src, src_end)
+                        || crate::gpu_copy::touches_unmirrored(inflight_gpu_copied, dst, dst_end)
+                    {
+                        if count {
+                            LATE_STATS[15].fetch_add(1, Ordering::Relaxed);
+                            crate::gpu_copy::STATS[9].fetch_add(1, Ordering::Relaxed);
+                            note_blocked_copy_diag(written, dst, src, len);
+                        }
+                        return Some(WHY_READ);
+                    }
+                    if touches(written, src, src_end) || touches(written, dst, dst_end) {
                         // A copy that only READS where flights may write is
                         // not waited for either, and checked like a fill
                         // (`fill_ahead`): run 210 looked at 197 such waits
@@ -2716,7 +3300,7 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                         // buffer of its own, four a frame, 43 to 60 ms a
                         // frame) and neither side had other bytes after
                         // one. A copy INTO such a range still waits.
-                        if !touches(written, dst, dst + len) && fill_ahead::on(src, len) {
+                        if !touches(written, dst, dst_end) && fill_ahead::on(src, len) {
                             if count {
                                 fill_ahead::read(src, len);
                             }
@@ -2724,14 +3308,132 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                         }
                         if count {
                             LATE_STATS[15].fetch_add(1, Ordering::Relaxed);
+                            note_blocked_copy_diag(written, dst, src, len);
                             #[cfg(feature = "diagnostics")]
-                            fill_check::blocked_copy(written, dst, src, len);
+                            if !crate::gpu_copy::blocked_copy_log() {
+                                fill_check::blocked_copy(written, dst, src, len);
+                            }
                         }
                         return Some(WHY_READ);
                     }
                 }
-                &Step::Fill(_, src, len) => {
-                    if touches(written, src, src + len) {
+                Step::GpuCopy(g) => {
+                    let src_end = g.src.saturating_add(g.len);
+                    let dst_end = g.dst.saturating_add(g.len);
+                    let needs_cpu_src = g.from_scratch.is_some();
+                    if needs_cpu_src
+                        && (crate::gpu_copy::find_resolvable_same_sub(&same_sub, g.src, src_end)
+                            .is_some()
+                            || crate::gpu_copy::touches_unmirrored(
+                                inflight_gpu_copied,
+                                g.src,
+                                src_end,
+                            ))
+                    {
+                        if count {
+                            LATE_STATS[15].fetch_add(1, Ordering::Relaxed);
+                            crate::gpu_copy::STATS[9].fetch_add(1, Ordering::Relaxed);
+                            note_blocked_copy_diag(written, g.dst, g.src, g.len);
+                        }
+                        return Some(WHY_READ);
+                    }
+                    let (src_same_hit, src_same_unres) =
+                        crate::gpu_copy::same_sub_overlap_info(&same_sub, g.src, src_end);
+                    let (dst_same_hit, dst_same_unres) =
+                        crate::gpu_copy::same_sub_overlap_info(&same_sub, g.dst, dst_end);
+                    let wait = match crate::gpu_copy::classify_wait(
+                        written,
+                        g.dst,
+                        g.src,
+                        g.len,
+                        needs_cpu_src,
+                        g.from_wc_uncompared,
+                    ) {
+                        crate::gpu_copy::CopyWait::Yes => crate::gpu_copy::CopyWait::Yes,
+                        crate::gpu_copy::CopyWait::ForReaders => crate::gpu_copy::CopyWait::ForReaders,
+                        crate::gpu_copy::CopyWait::No => {
+                            if src_same_hit
+                                || dst_same_hit
+                                || crate::gpu_copy::touches_unmirrored(inflight_gpu_copied, g.src, src_end)
+                                || crate::gpu_copy::touches_unmirrored(inflight_gpu_copied, g.dst, dst_end)
+                            {
+                                crate::gpu_copy::CopyWait::ForReaders
+                            } else {
+                                crate::gpu_copy::CopyWait::No
+                            }
+                        }
+                    };
+                    match wait {
+                        crate::gpu_copy::CopyWait::Yes => {
+                            if count {
+                                LATE_STATS[15].fetch_add(1, Ordering::Relaxed);
+                                note_blocked_copy_diag(written, g.dst, g.src, g.len);
+                                #[cfg(feature = "diagnostics")]
+                                if !crate::gpu_copy::blocked_copy_log() {
+                                    fill_check::blocked_copy(written, g.dst, g.src, g.len);
+                                }
+                            }
+                            return Some(WHY_READ);
+                        }
+                        crate::gpu_copy::CopyWait::ForReaders => {
+                            let resolvable =
+                                !g.from_wc_uncompared && !src_same_unres && !dst_same_unres;
+                            same_sub.push((
+                                std::sync::Arc::as_ptr(&g.shadow) as usize,
+                                g.dst,
+                                dst_end,
+                                resolvable,
+                            ));
+                        }
+                        crate::gpu_copy::CopyWait::No => {}
+                    }
+                }
+                &Step::Fill(_, src, len, source) => {
+                    let src_end = src.saturating_add(len);
+                    let overlap = crate::gpu_copy::find_resolvable_same_sub(&same_sub, src, src_end)
+                        .map(|u| (u, true))
+                        .or_else(|| {
+                            crate::gpu_copy::find_unmirrored_overlap(
+                                inflight_gpu_copied,
+                                src,
+                                src_end,
+                            )
+                            .map(|u| (u, false))
+                        });
+                    if let Some(((_, copy_from, copy_to), from_same_sub)) = overlap {
+                        if count {
+                            LATE_STATS[16].fetch_add(1, Ordering::Relaxed);
+                            crate::gpu_copy::STATS[9].fetch_add(1, Ordering::Relaxed);
+                            if let Some(n) = crate::gpu_copy::note_fill_block(
+                                src,
+                                len,
+                                source,
+                                copy_from,
+                                copy_to,
+                                from_same_sub,
+                            ) {
+                                let ov_lo = src.max(copy_from);
+                                let ov_hi = src_end.min(copy_to);
+                                tracing::info!(
+                                    distinct = n,
+                                    frame = crate::frame::current(),
+                                    source = source.as_str(),
+                                    from_same_sub,
+                                    fill_src = format_args!("{src:#x}"),
+                                    fill_len = len,
+                                    fill_mod256 = format_args!("{:#x}", src & 0xff),
+                                    copy_from = format_args!("{copy_from:#x}"),
+                                    copy_to = format_args!("{copy_to:#x}"),
+                                    copy_len = copy_to.saturating_sub(copy_from),
+                                    overlap_bytes = ov_hi.saturating_sub(ov_lo),
+                                    exact_match = (src == copy_from && src_end == copy_to),
+                                    "VICTORY_GPU_COPIES_LOG: Step::Fill hit unmirrored GPU copy destination"
+                                );
+                            }
+                        }
+                        return Some(WHY_READ);
+                    }
+                    if touches(written, src, src_end) {
                         // Not waited for, and checked when the flights land
                         // (`fill_ahead`).
                         if fill_ahead::on(src, len) {
@@ -2750,23 +3452,58 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                 }
                 Step::Texture(staging) => {
                     let (at, len) = staging.memory();
-                    if touches(written, at, at + len) {
+                    let end = at.saturating_add(len);
+                    let unmirrored = crate::gpu_copy::find_resolvable_same_sub(&same_sub, at, end)
+                        .is_some()
+                        || crate::gpu_copy::touches_unmirrored(inflight_gpu_copied, at, end);
+                    if unmirrored || touches(written, at, end) {
                         if count {
                             LATE_STATS[17].fetch_add(1, Ordering::Relaxed);
+                            if unmirrored {
+                                crate::gpu_copy::STATS[9].fetch_add(1, Ordering::Relaxed);
+                            }
                         }
                         return Some(WHY_READ);
                     }
                 }
                 &Step::Plane((at, len), _) => {
-                    if touches(written, at, at.saturating_add(len)) {
+                    let end = at.saturating_add(len);
+                    let unmirrored = crate::gpu_copy::find_resolvable_same_sub(&same_sub, at, end)
+                        .is_some()
+                        || crate::gpu_copy::touches_unmirrored(inflight_gpu_copied, at, end);
+                    if unmirrored || touches(written, at, end) {
                         if count {
                             LATE_STATS[17].fetch_add(1, Ordering::Relaxed);
+                            if unmirrored {
+                                crate::gpu_copy::STATS[9].fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        return Some(WHY_READ);
+                    }
+                }
+                Step::Refresh(shadow, at, len) => {
+                    let shadow_ptr = std::sync::Arc::as_ptr(shadow) as usize;
+                    let end = at.saturating_add(*len);
+                    if crate::gpu_copy::touches_other_shadow_same_sub(
+                        &same_sub,
+                        shadow_ptr,
+                        *at,
+                        end,
+                    ) || crate::gpu_copy::touches_other_shadow(
+                        inflight_gpu_copied,
+                        shadow_ptr,
+                        *at,
+                        end,
+                    ) {
+                        if count {
+                            LATE_STATS[15].fetch_add(1, Ordering::Relaxed);
+                            crate::gpu_copy::STATS[9].fetch_add(1, Ordering::Relaxed);
                         }
                         return Some(WHY_READ);
                     }
                 }
                 Step::Run(_) => return Some(WHY_RUN),
-                Step::Refresh(..) | Step::GpuWrite(..) | Step::Host(_) => {}
+                Step::GpuWrite(..) | Step::Host(_) => {}
             }
         }
     }
@@ -3643,6 +4380,8 @@ fn late_line(frames: f64) {
     }
     #[cfg(feature = "diagnostics")]
     fill_check::line();
+    crate::gpu_copy::log_blocked_copy_line();
+    crate::gpu_copy::log_frame_line(frames);
     fill_ahead::line(frames);
     let s: Vec<f64> = LATE_STATS.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     tracing::info!(
@@ -3914,6 +4653,164 @@ fn read_backs(list: &HostList) {
             }
         }
     }
+    verify_gpu_copies(list);
+}
+
+/// Runs `VICTORY_GPU_COPIES_CHECK=N` readback comparisons for any checked
+/// `Step::GpuCopy` and `CbvCopyCheck` recorded on `list` (called after the GPU
+/// completed `list` and strictly before `HostList::reset` returns readback chunks).
+fn verify_gpu_copies(list: &HostList) {
+    if crate::gpu_copy::check_every() == 0 {
+        return;
+    }
+    let deferred = list.deferred();
+    for step in &deferred.copies {
+        let Step::GpuCopy(g) = step else {
+            continue;
+        };
+        let Some(check) = &g.check else {
+            continue;
+        };
+        let Some(expected) = check.expected.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+            continue;
+        };
+        // SAFETY: pointers refer to persistently-mapped `HostList::readback_scratch`
+        // slices of at least `g.len` bytes; the GPU fence for `list` has completed
+        // and `readback_scratch` is not reset until after `read_backs` returns.
+        let (gpu_dst, gpu_src) = unsafe {
+            (
+                std::slice::from_raw_parts(check.verify_dst_ptr as *const u8, g.len),
+                check
+                    .verify_src_ptr
+                    .map(|p| std::slice::from_raw_parts(p as *const u8, g.len)),
+            )
+        };
+        let checked = crate::gpu_copy::CHECK_STATS[0].fetch_add(1, Ordering::Relaxed) + 1;
+        let verdict = crate::gpu_copy::classify_check(
+            gpu_dst,
+            gpu_src,
+            &expected.cpu_src,
+            g.from_scratch.is_some(),
+            expected.src_gpu_written || g.from_wc_uncompared,
+        );
+        match verdict {
+            crate::gpu_copy::CheckVerdict::ExactMatch => {
+                crate::gpu_copy::CHECK_STATS[1].fetch_add(1, Ordering::Relaxed);
+            }
+            crate::gpu_copy::CheckVerdict::GpuFresher { first_offset, diff_bytes } => {
+                let n = crate::gpu_copy::CHECK_STATS[2].fetch_add(1, Ordering::Relaxed) + 1;
+                if n <= 8 || n.is_power_of_two() {
+                    tracing::info!(
+                        checked,
+                        fresher = n,
+                        frame = crate::frame::current(),
+                        dst = format_args!("{:#x}", g.dst),
+                        src = format_args!("{:#x}", g.src),
+                        len = g.len,
+                        first_offset = format_args!("{first_offset:#x}"),
+                        diff_bytes,
+                        same_buffer = g.same_buffer,
+                        "VICTORY_GPU_COPIES_CHECK: GPU copy saw fresher GPU-written bytes than pre-list CPU RAM"
+                    );
+                }
+            }
+            crate::gpu_copy::CheckVerdict::GpuCopyMismatch { first_offset, got, expected: exp, diff_bytes } => {
+                let n = crate::gpu_copy::CHECK_STATS[3].fetch_add(1, Ordering::Relaxed) + 1;
+                if n <= 32 || n.is_power_of_two() {
+                    tracing::warn!(
+                        checked,
+                        mismatches = n,
+                        frame = crate::frame::current(),
+                        dst = format_args!("{:#x}", g.dst),
+                        src = format_args!("{:#x}", g.src),
+                        len = g.len,
+                        first_offset = format_args!("{first_offset:#x}"),
+                        got = format_args!("{got:#04x}"),
+                        expected = format_args!("{exp:#04x}"),
+                        diff_bytes,
+                        same_buffer = g.same_buffer,
+                        from_carded = g.from_carded,
+                        to_carded = g.to_carded,
+                        "VICTORY_GPU_COPIES_CHECK MISMATCH (gpu_dst != gpu_src)"
+                    );
+                }
+            }
+            crate::gpu_copy::CheckVerdict::UploadMismatch { first_offset, got, expected: exp, diff_bytes } => {
+                let n = crate::gpu_copy::CHECK_STATS[4].fetch_add(1, Ordering::Relaxed) + 1;
+                if n <= 32 || n.is_power_of_two() {
+                    tracing::warn!(
+                        checked,
+                        mismatches = n,
+                        frame = crate::frame::current(),
+                        dst = format_args!("{:#x}", g.dst),
+                        src = format_args!("{:#x}", g.src),
+                        len = g.len,
+                        first_offset = format_args!("{first_offset:#x}"),
+                        got = format_args!("{got:#04x}"),
+                        expected = format_args!("{exp:#04x}"),
+                        diff_bytes,
+                        to_carded = g.to_carded,
+                        "VICTORY_GPU_COPIES_CHECK MISMATCH (upload scratch -> gpu_dst != cpu_src)"
+                    );
+                }
+            }
+            crate::gpu_copy::CheckVerdict::CpuStaleMismatch { first_offset, got, expected: exp, diff_bytes } => {
+                let n = crate::gpu_copy::CHECK_STATS[5].fetch_add(1, Ordering::Relaxed) + 1;
+                if n <= 32 || n.is_power_of_two() {
+                    tracing::warn!(
+                        checked,
+                        mismatches = n,
+                        frame = crate::frame::current(),
+                        dst = format_args!("{:#x}", g.dst),
+                        src = format_args!("{:#x}", g.src),
+                        len = g.len,
+                        first_offset = format_args!("{first_offset:#x}"),
+                        got = format_args!("{got:#04x}"),
+                        expected = format_args!("{exp:#04x}"),
+                        diff_bytes,
+                        same_buffer = g.same_buffer,
+                        from_carded = g.from_carded,
+                        to_carded = g.to_carded,
+                        "VICTORY_GPU_COPIES_CHECK MISMATCH (gpu_dst == gpu_src != cpu_src with no in-flight/same-sub write to src)"
+                    );
+                }
+            }
+        }
+    }
+    for check in &deferred.cbv_checks {
+        if check.done.swap(true, Ordering::Relaxed) {
+            continue;
+        }
+        // SAFETY: persistently-mapped `HostList::readback_scratch` slices,
+        // populated by this completed command list and alive until reset.
+        let (gpu_dst, gpu_src) = unsafe {
+            (
+                std::slice::from_raw_parts(check.verify_dst_ptr as *const u8, check.len),
+                std::slice::from_raw_parts(check.verify_src_ptr as *const u8, check.len),
+            )
+        };
+        let checked = crate::gpu_copy::CBV_CHECK_STATS[0].fetch_add(1, Ordering::Relaxed) + 1;
+        if let Some((first_offset, got, expected, diff_bytes)) = crate::gpu_copy::diff_bytes(gpu_dst, gpu_src) {
+            let n = crate::gpu_copy::CBV_CHECK_STATS[2].fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 32 || n.is_power_of_two() {
+                tracing::warn!(
+                    checked,
+                    mismatches = n,
+                    frame = crate::frame::current(),
+                    source = check.source.as_str(),
+                    address = format_args!("{:#x}", check.address),
+                    len = check.len,
+                    first_offset = format_args!("{first_offset:#x}"),
+                    got = format_args!("{got:#04x}"),
+                    expected = format_args!("{expected:#04x}"),
+                    diff_bytes,
+                    "VICTORY_GPU_COPIES_CHECK MISMATCH (gpu_cbv_copy dst != shadow src)"
+                );
+            }
+        } else {
+            crate::gpu_copy::CBV_CHECK_STATS[1].fetch_add(1, Ordering::Relaxed);
+        }
+    }
 }
 
 /// After the card ran what declared `back`: what shaders wrote there goes
@@ -4109,6 +5006,11 @@ impl Host {
                 list,
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
+                cbv_scratch: Mutex::default(),
+                readback_scratch: Mutex::default(),
+                gpu_copy_dsts: Mutex::default(),
+                copy_batch_open: std::sync::atomic::AtomicBool::new(false),
+                copy_barriers: Mutex::default(),
                 states: Mutex::default(),
                 twins: Mutex::default(),
                 aliases: Mutex::default(),
@@ -4378,20 +5280,35 @@ impl Host {
         }
         // The ranges this submission's shaders may write, per copy.
         let mut declared: Vec<(Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)> = Vec::new();
+        // Exact subranges written by GPU-side buffer copies (`VICTORY_GPU_COPIES=1`),
+        // kept even under `VICTORY_SKIP_WC_COMPARE=1` so WC destinations never lose copies.
+        let mut gpu_copy_declared: Vec<(Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)> = Vec::new();
         for list in runs {
             for step in &list.deferred().copies {
-                if let Step::GpuWrite(shadow, address, len) = step
-                    && shadow.carded()
-                {
-                    let range = (*address, *address + *len);
-                    match declared.iter_mut().find(|(s, _)| Arc::ptr_eq(s, shadow)) {
-                        Some((_, ranges)) => {
-                            if !ranges.contains(&range) {
-                                ranges.push(range);
+                match step {
+                    Step::GpuWrite(shadow, address, len) if shadow.carded() => {
+                        let range = (*address, *address + *len);
+                        match declared.iter_mut().find(|(s, _)| Arc::ptr_eq(s, shadow)) {
+                            Some((_, ranges)) => {
+                                if !ranges.contains(&range) {
+                                    ranges.push(range);
+                                }
                             }
+                            None => declared.push((shadow.clone(), vec![range])),
                         }
-                        None => declared.push((shadow.clone(), vec![range])),
                     }
+                    Step::GpuCopy(g) if g.shadow.carded() => {
+                        let range = (g.dst, g.dst + g.len);
+                        match gpu_copy_declared.iter_mut().find(|(s, _)| Arc::ptr_eq(s, &g.shadow)) {
+                            Some((_, ranges)) => {
+                                if !ranges.contains(&range) {
+                                    ranges.push(range);
+                                }
+                            }
+                            None => gpu_copy_declared.push((g.shadow.clone(), vec![range])),
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -4403,6 +5320,20 @@ impl Host {
             let before = declared.len();
             declared.retain(|(shadow, _)| !crate::census::is_wc(shadow.title_start()));
             crate::census::UNCOMPARED.fetch_add((before - declared.len()) as u64, Ordering::Relaxed);
+            for (shadow, ranges) in gpu_copy_declared {
+                if crate::census::is_wc(shadow.title_start()) {
+                    match declared.iter_mut().find(|(s, _)| Arc::ptr_eq(s, &shadow)) {
+                        Some((_, all)) => {
+                            for r in ranges {
+                                if !all.contains(&r) {
+                                    all.push(r);
+                                }
+                            }
+                        }
+                        None => declared.push((shadow, ranges)),
+                    }
+                }
+            }
         }
         // With the relay: the order of the queue is held from here until
         // what is taken is on the queue, and the taking is numbered.
@@ -5243,6 +6174,7 @@ impl Host {
             let Line {
                 line: items,
                 written,
+                gpu_copied,
                 lists,
                 settling,
                 poke,
@@ -5254,6 +6186,7 @@ impl Host {
             in_hand.clear();
             // What is still in the air, from the flights that are.
             written.clear();
+            gpu_copied.clear();
             *lists = 0;
             let mut ranges = Vec::new();
             for item in items.iter() {
@@ -5261,6 +6194,12 @@ impl Host {
                     *lists += flight.order.len().max(1);
                     ranges.extend(flight.back.iter().flat_map(|(_, r)| r.iter().copied()));
                     ranges.extend(flight.texture_back_ranges.iter().copied());
+                    gpu_copied.extend(
+                        flight
+                            .gpu_copied
+                            .iter()
+                            .map(|(s, a, b)| (std::sync::Arc::as_ptr(s) as usize, *a, *b)),
+                    );
                 }
             }
             join_ranges(written, ranges);
@@ -5476,13 +6415,18 @@ impl Host {
         let told = !sent.writes.is_empty();
         let most = {
             let mut line = line();
-            let Line { line: items, written, lists: flying, target, .. } = &mut *line;
+            let Line { line: items, written, gpu_copied, lists: flying, target, .. } = &mut *line;
             join_ranges(
                 written,
                 sent.back
                     .iter()
                     .flat_map(|(_, ranges)| ranges.iter().copied())
                     .chain(sent.texture_back_ranges.iter().copied()),
+            );
+            gpu_copied.extend(
+                sent.gpu_copied
+                    .iter()
+                    .map(|(s, a, b)| (std::sync::Arc::as_ptr(s) as usize, *a, *b)),
             );
             *flying += order.len();
             *target = *submitted;
@@ -5494,6 +6438,7 @@ impl Host {
                 card: sent.card,
                 back: sent.back,
                 texture_back_ranges: sent.texture_back_ranges,
+                gpu_copied: sent.gpu_copied,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
             *flying >= late_most()
@@ -5527,13 +6472,18 @@ impl Host {
         let number = sent.number;
         {
             let mut line = line();
-            let Line { line: items, written, lists: flying, target, .. } = &mut *line;
+            let Line { line: items, written, gpu_copied, lists: flying, target, .. } = &mut *line;
             join_ranges(
                 written,
                 sent.back
                     .iter()
                     .flat_map(|(_, ranges)| ranges.iter().copied())
                     .chain(sent.texture_back_ranges.iter().copied()),
+            );
+            gpu_copied.extend(
+                sent.gpu_copied
+                    .iter()
+                    .map(|(s, a, b)| (std::sync::Arc::as_ptr(s) as usize, *a, *b)),
             );
             *flying += 1;
             *target = *submitted;
@@ -5545,6 +6495,7 @@ impl Host {
                 card: sent.card,
                 back: sent.back,
                 texture_back_ranges: sent.texture_back_ranges,
+                gpu_copied: sent.gpu_copied,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
         }
@@ -5592,6 +6543,7 @@ impl Host {
                 }
                 line.settling = true;
                 line.written.clear();
+                line.gpu_copied.clear();
                 line.lists = 0;
                 std::mem::take(&mut line.line)
             };
@@ -5733,7 +6685,7 @@ impl Host {
             if relay_exact() && why == WHY_READ {
                 // Only until the flights that may write what is read have
                 // landed: their copy-back's end, not the card's other work.
-                relay_wait(why, |line| blocked_by(&line.written, runs, false).is_none());
+                relay_wait(why, |line| blocked_by(&line.written, &line.gpu_copied, runs, false).is_none());
             } else {
                 self.settle(&mut submitted, why);
             }
@@ -5810,8 +6762,15 @@ impl Host {
             self.settle(&mut submitted, WHY_STALE);
             settled += settling.elapsed();
         }
+        // What flights in the air may write (after any WHY_READ / WHY_STALE settles).
+        let (air, air_gpu_copied) = if late {
+            let l = line();
+            (l.written.clone(), l.gpu_copied.clone())
+        } else {
+            (Vec::new(), Vec::new())
+        };
         for list in runs {
-            list.run_deferred(&mut batch);
+            list.run_deferred(&mut batch, &air, &air_gpu_copied);
             firsts.push(lists.len());
             if let Some(prelude) = list.prelude() {
                 lists.push(Some(prelude));
@@ -5840,6 +6799,11 @@ impl Host {
             settled += settling.elapsed();
         }
         let card = self.card_before(runs, flown, *submitted);
+        // After `take_snapshots()` and `card_before()`: update each mirrored
+        // GPU copy's reference copy without re-marking `Card::dirty`.
+        for (shadow, at, bytes) in batch.placed.drain(..) {
+            shadow.placed_copy(at, &bytes);
+        }
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
@@ -5875,6 +6839,7 @@ impl Host {
                 card,
                 back,
                 texture_back_ranges,
+                gpu_copied: batch.unmirrored_gpu_copied,
                 writes,
             };
             working(was_working);
@@ -6342,6 +7307,7 @@ impl HostList {
     }
 
     pub(crate) fn close(&self) {
+        self.flush_copy_barriers();
         self.twins_to_depth();
         self.textures_back();
         let scratch = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -6423,8 +7389,9 @@ impl HostList {
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         {
             let mut gather = self.gather.lock().unwrap_or_else(|e| e.into_inner());
-            let Gather { closed, sets, spare, segments, .. } = &mut *gather;
+            let Gather { closed, sets, spare, segments, prelude_copy_taint, .. } = &mut *gather;
             *closed = false;
+            prelude_copy_taint.clear();
             segments.used = false;
             segments.passes = 0;
             segments.open.clear();
@@ -6444,6 +7411,28 @@ impl HostList {
             if scratch_pool() {
                 give_chunks(std::mem::take(&mut scratch.chunks));
             }
+        }
+        {
+            let mut cbv = self.cbv_scratch.lock().unwrap_or_else(|e| e.into_inner());
+            (cbv.current, cbv.used) = (0, 0);
+            give_gpu_chunks(std::mem::take(&mut cbv.chunks));
+        }
+        {
+            let mut rb = self.readback_scratch.lock().unwrap_or_else(|e| e.into_inner());
+            (rb.current, rb.used) = (0, 0);
+            if !rb.chunks.is_empty() {
+                give_readback_chunks(std::mem::take(&mut rb.chunks));
+            }
+        }
+        self.gpu_copy_dsts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.copy_batch_open.store(false, Ordering::Relaxed);
+        {
+            let mut cb = self.copy_barriers.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = cb.batch.flush();
+            cb.post_resources.clear();
         }
         // SAFETY: the list is not executing.
         let reset = unsafe {
@@ -6914,6 +7903,24 @@ impl HostList {
         );
     }
 
+    /// Records a mid-list GPU buffer copy destination (`VICTORY_GPU_COPIES=1`)
+    /// against prelude gathering and open mid-list segment passes.
+    ///
+    /// Keeps prelude gathering open for subsequent indirect records disjoint
+    /// from the copy's destination while blocking prelude gathering for any
+    /// later record overlapping the copied bytes, and closes any open mid-list
+    /// segment passes.
+    fn note_gpu_copy_gather_hazard(&self, write: crate::segment_hazard::BufferWrite) {
+        let mut gather = self.gather.lock().unwrap_or_else(|e| e.into_inner());
+        let Gather { closed, segments, prelude_copy_taint, .. } = &mut *gather;
+        prelude_copy_taint.record(closed, write);
+        crate::segment_hazard::close_open_segments(
+            crate::indirect::gather_segments(),
+            &mut segments.open,
+            crate::segment_hazard::CloseReason::CopyOrWrite,
+        );
+    }
+
     /// Closes all currently open mid-list segment passes for `reason` without
     /// disabling prelude gathering (`gather.closed` stays unchanged so initial
     /// barriers, syncs, clears, resolves, waits, deferred copies, read-backs,
@@ -7074,7 +8081,15 @@ impl HostList {
             None
         };
         let mut gather = self.gather.lock().unwrap_or_else(|e| e.into_inner());
-        if gather.closed {
+        if gather.closed
+            || gather.prelude_copy_taint.overlaps(
+                src_id,
+                src.as_raw() as usize,
+                src_span,
+                offset,
+                stride,
+            )
+        {
             drop(gather);
             if !crate::indirect::gather_segments() {
                 return none(1);
@@ -7325,7 +8340,8 @@ impl HostList {
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
                 && deferred.backs.is_empty()
-                && deferred.texture_backs.is_empty())
+                && deferred.texture_backs.is_empty()
+                && deferred.cbv_checks.is_empty())
             {
                 return false;
             }
@@ -7390,6 +8406,597 @@ impl HostList {
         self.deferred.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Prepares scoped pre-copy buffer barriers for one GPU `CopyBufferRegion`
+    /// and registers any post-copy destination buffer in the open batch.
+    fn begin_gpu_copy(
+        &self,
+        host: &Host,
+        src: Option<(&ID3D12Resource, u64, u64)>,
+        dst: Option<(&ID3D12Resource, u64, u64)>,
+        post_general: Option<&ID3D12Resource>,
+        post_cbv: Option<&ID3D12Resource>,
+    ) {
+        use crate::gpu_copy::{BARRIER_STATS, PreBarrierKind};
+        let src_arg = src.map(|(r, off, end)| (r.as_raw() as usize, off, end));
+        let dst_arg = dst.map(|(r, off, end)| (r.as_raw() as usize, off, end));
+        let post_g_key = post_general.map(|r| r.as_raw() as usize);
+        let post_c_key = post_cbv.map(|r| r.as_raw() as usize);
+        let plan = {
+            let mut state = self.copy_barriers.lock().unwrap_or_else(|e| e.into_inner());
+            let plan = state.batch.prepare_copy(src_arg, dst_arg, post_g_key, post_c_key);
+            if let (Some(k), Some(r)) = (post_g_key, post_general) {
+                state.post_resources.entry(k).or_insert_with(|| r.clone());
+            }
+            if let (Some(k), Some(r)) = (post_c_key, post_cbv) {
+                state.post_resources.entry(k).or_insert_with(|| r.clone());
+            }
+            plan
+        };
+        self.copy_batch_open.store(true, Ordering::Relaxed);
+        if plan.is_empty() {
+            BARRIER_STATS[3].fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let mut barriers = Vec::with_capacity(2);
+        let mut shading_bufs = 0u64;
+        let mut c2c_bufs = 0u64;
+        if let (Some(kind), Some((res, _, _))) = (plan.src_barrier, src) {
+            match kind {
+                PreBarrierKind::FromShadingRead => {
+                    barriers.push(buffer_barrier(
+                        res,
+                        COPY_WRITER_SYNC,
+                        D3D12_BARRIER_SYNC_COPY,
+                        COPY_WRITER_ACCESS,
+                        D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                    ));
+                    shading_bufs += 1;
+                }
+                PreBarrierKind::FromReadersWrite => {
+                    barriers.push(buffer_barrier(
+                        res,
+                        COPY_READER_SYNC,
+                        D3D12_BARRIER_SYNC_COPY,
+                        COPY_WRITER_ACCESS,
+                        D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                    ));
+                    shading_bufs += 1;
+                }
+                PreBarrierKind::CopyToCopy => {
+                    barriers.push(buffer_barrier(
+                        res,
+                        D3D12_BARRIER_SYNC_COPY,
+                        D3D12_BARRIER_SYNC_COPY,
+                        D3D12_BARRIER_ACCESS_COPY_DEST,
+                        D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                    ));
+                    c2c_bufs += 1;
+                }
+            }
+        }
+        if let (Some(kind), Some((res, _, _))) = (plan.dst_barrier, dst) {
+            match kind {
+                PreBarrierKind::FromReadersWrite | PreBarrierKind::FromShadingRead => {
+                    barriers.push(buffer_barrier(
+                        res,
+                        COPY_READER_SYNC,
+                        D3D12_BARRIER_SYNC_COPY,
+                        COPY_WRITER_ACCESS,
+                        D3D12_BARRIER_ACCESS_COPY_DEST,
+                    ));
+                    shading_bufs += 1;
+                }
+                PreBarrierKind::CopyToCopy => {
+                    barriers.push(buffer_barrier(
+                        res,
+                        D3D12_BARRIER_SYNC_COPY,
+                        D3D12_BARRIER_SYNC_COPY,
+                        D3D12_BARRIER_ACCESS_COPY_DEST,
+                        D3D12_BARRIER_ACCESS(
+                            D3D12_BARRIER_ACCESS_COPY_SOURCE.0 | D3D12_BARRIER_ACCESS_COPY_DEST.0,
+                        ),
+                    ));
+                    c2c_bufs += 1;
+                }
+            }
+        }
+        // SAFETY: `self.list` is open; `src`/`dst` are live references for this call.
+        unsafe { emit_buffer_barriers(host, &self.list, &barriers) };
+        BARRIER_STATS[0].fetch_add(1, Ordering::Relaxed);
+        BARRIER_STATS[1].fetch_add(shading_bufs, Ordering::Relaxed);
+        BARRIER_STATS[2].fetch_add(c2c_bufs, Ordering::Relaxed);
+    }
+
+    /// Flushes any batched post-copy buffer barriers before a subsequent draw,
+    /// dispatch, indirect clamp, title barrier, texture copy, or list close.
+    /// Single relaxed atomic load when no copy batch is open.
+    pub(crate) fn flush_copy_barriers(&self) {
+        if !self.copy_batch_open.load(Ordering::Relaxed) {
+            return;
+        }
+        let (general_res, cbv_res) = {
+            let mut state = self.copy_barriers.lock().unwrap_or_else(|e| e.into_inner());
+            self.copy_batch_open.store(false, Ordering::Relaxed);
+            let plan = state.batch.flush();
+            let general: Vec<ID3D12Resource> = plan
+                .general
+                .into_iter()
+                .filter_map(|k| state.post_resources.get(&k).cloned())
+                .collect();
+            let cbv: Vec<ID3D12Resource> = plan
+                .cbv_only
+                .into_iter()
+                .filter_map(|k| state.post_resources.get(&k).cloned())
+                .collect();
+            state.post_resources.clear();
+            (general, cbv)
+        };
+        if general_res.is_empty() && cbv_res.is_empty() {
+            return;
+        }
+        let Some(host) = host() else {
+            return;
+        };
+        let mut barriers = Vec::with_capacity(general_res.len() + cbv_res.len());
+        for res in &general_res {
+            barriers.push(buffer_barrier(
+                res,
+                D3D12_BARRIER_SYNC_COPY,
+                COPY_READER_SYNC,
+                D3D12_BARRIER_ACCESS_COPY_DEST,
+                COPY_READER_ACCESS,
+            ));
+        }
+        for res in &cbv_res {
+            barriers.push(buffer_barrier(
+                res,
+                D3D12_BARRIER_SYNC_COPY,
+                D3D12_BARRIER_SYNC_ALL_SHADING,
+                D3D12_BARRIER_ACCESS_COPY_DEST,
+                D3D12_BARRIER_ACCESS_CONSTANT_BUFFER,
+            ));
+        }
+        // SAFETY: `self.list` is open; `general_res` and `cbv_res` stay alive across the call.
+        unsafe { emit_buffer_barriers(host, &self.list, &barriers) };
+        crate::gpu_copy::BARRIER_STATS[4].fetch_add(1, Ordering::Relaxed);
+        crate::gpu_copy::BARRIER_STATS[5].fetch_add(barriers.len() as u64, Ordering::Relaxed);
+    }
+
+    /// Records a title buffer copy of `len` bytes from `src` to `dst` directly
+    /// on the GPU command list (`VICTORY_GPU_COPIES=1`). Returns `false` when
+    /// the copy must fall back to the CPU `Step::Copy` path (counted by reason).
+    pub(crate) fn gpu_copy(&self, dst: usize, src: usize, len: usize) -> bool {
+        use crate::gpu_copy::{
+            CopyPlan, FallbackReason, MAX_AUTO_MATERIALIZE_DST_BYTES, STATS, ShadowInfo,
+            enabled, note_fallback, plan_copy, should_check,
+        };
+        if !enabled() {
+            return false;
+        }
+        if len == 0 {
+            return true;
+        }
+        let Some(host) = host() else {
+            note_fallback(FallbackReason::NoHostOrAlloc);
+            return false;
+        };
+        let info_of = |shadow: &crate::shadow::Shadow, addr: usize| -> ShadowInfo {
+            let (start, span_len) = shadow.span();
+            let a = addr as u64;
+            let fits = a >= start && a.checked_add(len as u64).is_some_and(|end| end <= start + span_len);
+            ShadowInfo {
+                resource_key: shadow.buffer.as_raw() as usize,
+                in_place: shadow.in_place(),
+                written: shadow.written(),
+                carded: shadow.carded(),
+                fits,
+            }
+        };
+        let from = crate::shadow::peek(src as u64, len as u64);
+        let mut to = crate::shadow::peek(dst as u64, len as u64);
+        if to.is_none()
+            && from.as_ref().is_some_and(|s| s.written() && !s.in_place())
+            && let Some(made) = crate::shadow::find_small_registered(
+                dst as u64,
+                len as u64,
+                MAX_AUTO_MATERIALIZE_DST_BYTES,
+            )
+        {
+            STATS[8].fetch_add(1, Ordering::Relaxed);
+            to = Some(made);
+        }
+        let to_info = to.as_ref().map(|s| info_of(s, dst));
+        let from_info = from.as_ref().map(|s| info_of(s, src));
+        let plan = plan_copy(len, to_info, from_info);
+        match plan {
+            CopyPlan::Noop => true,
+            CopyPlan::Fallback(reason) => {
+                note_fallback(reason);
+                false
+            }
+            CopyPlan::GpuToGpu { same_buffer } => {
+                let (Some(to), Some(from)) = (to, from) else {
+                    note_fallback(FallbackReason::NoDstShadow);
+                    return false;
+                };
+                let between = if same_buffer {
+                    match self.between_buffer(host, len as u64) {
+                        Some(buf) => Some(buf),
+                        None => {
+                            note_fallback(FallbackReason::NoHostOrAlloc);
+                            return false;
+                        }
+                    }
+                } else {
+                    None
+                };
+                let check_targets = should_check(len).then(|| {
+                    let dst_rb = self.readback_scratch(host, len as u64)?;
+                    let src_rb = self.readback_scratch(host, len as u64)?;
+                    Some((dst_rb, src_rb))
+                }).flatten();
+                let check = check_targets.as_ref().map(|((_, _, dst_ptr), (_, _, src_ptr))| GpuCopyCheck {
+                    verify_dst_ptr: *dst_ptr,
+                    verify_src_ptr: Some(*src_ptr),
+                    expected: Mutex::new(None),
+                });
+                let dst_off = to.offset(dst as u64);
+                let src_off = from.offset(src as u64);
+                let len_u64 = len as u64;
+                to.refresh(self, dst as u64, len_u64);
+                from.refresh(self, src as u64, len_u64);
+                // SAFETY: open command list; live D3D12 buffers kept by `to`, `from`,
+                // `between` (via `keep`), and `readback_scratch` (kept until list reset);
+                // offsets and lengths verified in bounds by `info_of`.
+                unsafe {
+                    if let Some(between) = &between {
+                        self.begin_gpu_copy(
+                            host,
+                            Some((&from.buffer, src_off, src_off + len_u64)),
+                            None,
+                            None,
+                            None,
+                        );
+                        if let Some((_, (vs_buf, vs_off, _))) = &check_targets {
+                            self.list.CopyBufferRegion(vs_buf, *vs_off, &from.buffer, src_off, len_u64);
+                        }
+                        self.list.CopyBufferRegion(between, 0, &from.buffer, src_off, len_u64);
+                        emit_copy_to_copy_read(host, &self.list, between, true);
+                        self.begin_gpu_copy(
+                            host,
+                            None,
+                            Some((&to.buffer, dst_off, dst_off + len_u64)),
+                            Some(&to.buffer),
+                            None,
+                        );
+                        self.list.CopyBufferRegion(&to.buffer, dst_off, between, 0, len_u64);
+                    } else {
+                        self.begin_gpu_copy(
+                            host,
+                            Some((&from.buffer, src_off, src_off + len_u64)),
+                            Some((&to.buffer, dst_off, dst_off + len_u64)),
+                            Some(&to.buffer),
+                            None,
+                        );
+                        if let Some((_, (vs_buf, vs_off, _))) = &check_targets {
+                            self.list.CopyBufferRegion(vs_buf, *vs_off, &from.buffer, src_off, len_u64);
+                        }
+                        self.list.CopyBufferRegion(&to.buffer, dst_off, &from.buffer, src_off, len_u64);
+                    }
+                    if let Some(((vd_buf, vd_off, _), _)) = &check_targets {
+                        emit_copy_to_copy_read(host, &self.list, &to.buffer, false);
+                        self.list.CopyBufferRegion(vd_buf, *vd_off, &to.buffer, dst_off, len_u64);
+                    }
+                }
+                let from_wc_uncompared = from.carded()
+                    && crate::census::skip_wc_compare()
+                    && crate::census::is_wc(from.title_start());
+                let to_id = to.id();
+                let to_raw = to.buffer.as_raw() as usize;
+                to.gpu_writes(self, dst as u64, len as u64);
+                let mut deferred = self.deferred();
+                deferred.copies.push(Step::GpuCopy(GpuCopy {
+                    dst,
+                    src,
+                    len,
+                    to_carded: to.carded(),
+                    from_carded: from.carded(),
+                    from_wc_uncompared,
+                    shadow: to,
+                    from_scratch: None,
+                    same_buffer,
+                    check,
+                }));
+                deferred.refreshed.clear();
+                // Invalidate `draw::State::window` (`WINDOW_USE = usize::MAX - 0x77`)
+                // so a subsequent indirect draw re-clamps if this copy updated args.
+                deferred.textures.remove(&(usize::MAX - 0x77));
+                drop(deferred);
+                let dst_end = dst.saturating_add(len);
+                self.note_gpu_copy_gather_hazard(crate::segment_hazard::BufferWrite {
+                    src_id: to_id,
+                    src_raw: to_raw,
+                    title_start: dst as u64,
+                    title_end: dst_end as u64,
+                    off_start: dst_off,
+                    off_end: dst_off.saturating_add(len_u64),
+                });
+                self.gpu_copy_dsts
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((to_id, dst, dst_end));
+                crate::gpu_copy::note_active_dst(to_id, dst, dst_end, crate::frame::current());
+                STATS[0].fetch_add(1, Ordering::Relaxed);
+                STATS[1].fetch_add(len as u64, Ordering::Relaxed);
+                STATS[2].fetch_add(1, Ordering::Relaxed);
+                if same_buffer {
+                    STATS[4].fetch_add(1, Ordering::Relaxed);
+                }
+                true
+            }
+            CopyPlan::UploadToGpu => {
+                let Some(to) = to else {
+                    note_fallback(FallbackReason::NoDstShadow);
+                    return false;
+                };
+                let Some((scratch_buf, scratch_off, scratch_ptr)) = self.scratch_at(len as u64) else {
+                    note_fallback(FallbackReason::NoHostOrAlloc);
+                    return false;
+                };
+                let check_target = should_check(len)
+                    .then(|| self.readback_scratch(host, len as u64))
+                    .flatten();
+                let check = check_target.as_ref().map(|(_, _, dst_ptr)| GpuCopyCheck {
+                    verify_dst_ptr: *dst_ptr,
+                    verify_src_ptr: None,
+                    expected: Mutex::new(None),
+                });
+                let dst_off = to.offset(dst as u64);
+                let len_u64 = len as u64;
+                to.refresh(self, dst as u64, len_u64);
+                // SAFETY: open command list; live destination shadow, per-list upload
+                // scratch, and pooled `readback_scratch` kept alive until list reset.
+                unsafe {
+                    self.begin_gpu_copy(
+                        host,
+                        None,
+                        Some((&to.buffer, dst_off, dst_off + len_u64)),
+                        Some(&to.buffer),
+                        None,
+                    );
+                    self.list.CopyBufferRegion(&to.buffer, dst_off, &scratch_buf, scratch_off, len_u64);
+                    if let Some((vd_buf, vd_off, _)) = &check_target {
+                        emit_copy_to_copy_read(host, &self.list, &to.buffer, false);
+                        self.list.CopyBufferRegion(vd_buf, *vd_off, &to.buffer, dst_off, len_u64);
+                    }
+                }
+                let to_id = to.id();
+                let to_raw = to.buffer.as_raw() as usize;
+                to.gpu_writes(self, dst as u64, len as u64);
+                let mut deferred = self.deferred();
+                deferred.copies.push(Step::GpuCopy(GpuCopy {
+                    dst,
+                    src,
+                    len,
+                    to_carded: to.carded(),
+                    from_carded: false,
+                    from_wc_uncompared: false,
+                    shadow: to,
+                    from_scratch: Some(scratch_ptr as usize),
+                    same_buffer: false,
+                    check,
+                }));
+                deferred.refreshed.clear();
+                deferred.textures.remove(&(usize::MAX - 0x77));
+                drop(deferred);
+                let dst_end = dst.saturating_add(len);
+                self.note_gpu_copy_gather_hazard(crate::segment_hazard::BufferWrite {
+                    src_id: to_id,
+                    src_raw: to_raw,
+                    title_start: dst as u64,
+                    title_end: dst_end as u64,
+                    off_start: dst_off,
+                    off_end: dst_off.saturating_add(len_u64),
+                });
+                self.gpu_copy_dsts
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((to_id, dst, dst_end));
+                crate::gpu_copy::note_active_dst(to_id, dst, dst_end, crate::frame::current());
+                STATS[0].fetch_add(1, Ordering::Relaxed);
+                STATS[1].fetch_add(len as u64, Ordering::Relaxed);
+                STATS[3].fetch_add(1, Ordering::Relaxed);
+                true
+            }
+        }
+    }
+
+    /// For a buffer-to-texture copy (`CopyTextureRegion`) reading `[src, src + len)`:
+    /// when `VICTORY_GPU_COPIES=1` and `src` lies in a GPU-written shadow, copies
+    /// the bytes into a per-list intermediate buffer on the GPU in list order so
+    /// the texture sees GPU-produced bytes without staging from stale title RAM.
+    pub(crate) fn gpu_copy_source(&self, src: usize, len: usize) -> Option<ID3D12Resource> {
+        if !crate::gpu_copy::enabled() || len == 0 {
+            return None;
+        }
+        let host = host()?;
+        let from = crate::shadow::peek(src as u64, len as u64)
+            .filter(|s| s.written() && !s.in_place())?;
+        let (start, span_len) = from.span();
+        if (src as u64) < start
+            || (src as u64).checked_add(len as u64).is_none_or(|end| end > start + span_len)
+        {
+            return None;
+        }
+        let between = self.between_buffer(host, len as u64)?;
+        let src_off = from.offset(src as u64);
+        let len_u64 = len as u64;
+        from.refresh(self, src as u64, len_u64);
+        crate::gpu_copy::STATS[7].fetch_add(1, Ordering::Relaxed);
+        // SAFETY: open command list; live buffers kept until list reset; range checked above.
+        unsafe {
+            self.begin_gpu_copy(
+                host,
+                Some((&from.buffer, src_off, src_off + len_u64)),
+                None,
+                None,
+                None,
+            );
+            self.list.CopyBufferRegion(&between, 0, &from.buffer, src_off, len_u64);
+            emit_copy_to_copy_read(host, &self.list, &between, true);
+        }
+        Some(between)
+    }
+
+    /// Allocates a device-local bounce buffer for this recording alone.
+    fn between_buffer(&self, host: &Host, len: u64) -> Option<ID3D12Resource> {
+        let buffer = host.uav_buffer(len.max(1).next_multiple_of(1 << 16))?;
+        name(&buffer, || format!("gpu copy bounce {len:#x}"));
+        self.keep(&buffer);
+        Some(buffer)
+    }
+
+    /// Allocates `len` bytes (256-byte aligned) in per-list persistently-mapped
+    /// readback scratch for `VICTORY_GPU_COPIES_CHECK=N`, pooled across resets.
+    fn readback_scratch(&self, host: &Host, len: u64) -> Option<(ID3D12Resource, u64, usize)> {
+        let aligned = len.max(1).next_multiple_of(256);
+        let mut s = self.readback_scratch.lock().unwrap_or_else(|e| e.into_inner());
+        while s.current < s.chunks.len() && s.used + aligned > s.chunks[s.current].1 {
+            (s.current, s.used) = (s.current + 1, 0);
+        }
+        if s.current == s.chunks.len() {
+            let size = aligned.max(READBACK_SCRATCH_CHUNK).next_multiple_of(1 << 16);
+            let chunk = take_readback_chunk(host, size)?;
+            s.chunks.push((chunk, size));
+            s.used = 0;
+        }
+        let (buffer, data) = (s.chunks[s.current].0.buffer.clone(), s.chunks[s.current].0.data);
+        let at = s.used;
+        s.used += aligned;
+        Some((buffer, at, data + at as usize))
+    }
+
+    /// Allocates `len` bytes (256-byte aligned) in per-list device-local CBV
+    /// scratch, pooled across list resets.
+    fn gpu_cbv_scratch(&self, host: &Host, len: u64) -> Option<(ID3D12Resource, u64, u64)> {
+        let aligned = len.max(1).next_multiple_of(256);
+        let mut s = self.cbv_scratch.lock().unwrap_or_else(|e| e.into_inner());
+        while s.current < s.chunks.len() && s.used + aligned > s.chunks[s.current].1 {
+            (s.current, s.used) = (s.current + 1, 0);
+        }
+        if s.current == s.chunks.len() {
+            let size = aligned.max(GPU_SCRATCH_CHUNK).next_multiple_of(1 << 16);
+            let chunk = take_gpu_chunk(host, size)?;
+            s.chunks.push((chunk, size));
+            s.used = 0;
+        }
+        let (buffer, gpu) = (s.chunks[s.current].0.buffer.clone(), s.chunks[s.current].0.gpu);
+        let at = s.used;
+        s.used += aligned;
+        Some((buffer, at, gpu + at))
+    }
+
+    /// For an unaligned CBV (`RootCbv` or `TableCbv`) whose byte range
+    /// `[address, address + len)` overlaps an active GPU-copy destination on
+    /// `shadow`, chains the alignment copy directly on the GPU into 256-byte-
+    /// aligned `DEFAULT` CBV scratch instead of emitting a CPU `Step::Fill`
+    /// that would read stale title RAM or trigger a `WHY_READ` settle.
+    pub(crate) fn gpu_cbv_copy(
+        &self,
+        shadow: &std::sync::Arc<crate::shadow::Shadow>,
+        address: u64,
+        len: usize,
+        source: crate::gpu_copy::FillSource,
+    ) -> Option<u64> {
+        use crate::gpu_copy::{ActiveDstMatch, ActiveDstTracker, CBV_GPU_STATS, FillSource};
+        if !crate::gpu_copy::enabled() || len == 0 || len > 65_536 || shadow.in_place() {
+            return None;
+        }
+        let (start, span_len) = shadow.span();
+        if address < start
+            || address
+                .checked_add(len as u64)
+                .is_none_or(|end| end > start + span_len)
+        {
+            return None;
+        }
+        let shadow_id = shadow.id();
+        let from = address as usize;
+        let to = from.saturating_add(len);
+        let local = {
+            let dsts = self.gpu_copy_dsts.lock().unwrap_or_else(|e| e.into_inner());
+            ActiveDstTracker::match_slice(&dsts, shadow_id, from, to)
+        };
+        let global = crate::gpu_copy::check_active_dst(shadow_id, from, to, crate::frame::current());
+        if ActiveDstTracker::combine(local, global) != ActiveDstMatch::SameShadow {
+            return None;
+        }
+        let host = host()?;
+        let (cbv_buf, cbv_off, cbv_gpu) = self.gpu_cbv_scratch(host, len as u64)?;
+        let src_off = shadow.offset(address);
+        let len_u64 = len as u64;
+        let check_targets = crate::gpu_copy::should_check_cbv(len)
+            .then(|| {
+                let dst_rb = self.readback_scratch(host, len_u64)?;
+                let src_rb = self.readback_scratch(host, len_u64)?;
+                Some((dst_rb, src_rb))
+            })
+            .flatten();
+        shadow.refresh(self, address, len_u64);
+        self.keep(&shadow.buffer);
+        // SAFETY: open command list; live buffers (`cbv_buf` held in
+        // `cbv_scratch` until reset, `shadow.buffer` kept via `keep`,
+        // optional `readback_scratch` chunks kept until reset);
+        // source and destination offsets/lengths verified in bounds above.
+        unsafe {
+            self.begin_gpu_copy(
+                host,
+                Some((&shadow.buffer, src_off, src_off + len_u64)),
+                None,
+                None,
+                Some(&cbv_buf),
+            );
+            if let Some((_, (vs_buf, vs_off, _))) = &check_targets {
+                self.list
+                    .CopyBufferRegion(vs_buf, *vs_off, &shadow.buffer, src_off, len_u64);
+            }
+            self.list.CopyBufferRegion(
+                &cbv_buf,
+                cbv_off,
+                &shadow.buffer,
+                src_off,
+                len_u64,
+            );
+            if let Some(((vd_buf, vd_off, _), _)) = &check_targets {
+                emit_copy_to_copy_read(host, &self.list, &cbv_buf, false);
+                self.list
+                    .CopyBufferRegion(vd_buf, *vd_off, &cbv_buf, cbv_off, len_u64);
+            }
+        }
+        if let Some(((_, _, dst_ptr), (_, _, src_ptr))) = check_targets {
+            self.deferred().cbv_checks.push(CbvCopyCheck {
+                address: from,
+                len,
+                source,
+                verify_dst_ptr: dst_ptr,
+                verify_src_ptr: src_ptr,
+                done: std::sync::atomic::AtomicBool::new(false),
+            });
+        }
+        CBV_GPU_STATS[0].fetch_add(1, Ordering::Relaxed);
+        CBV_GPU_STATS[1].fetch_add(len as u64, Ordering::Relaxed);
+        match source {
+            FillSource::RootCbv => {
+                CBV_GPU_STATS[2].fetch_add(1, Ordering::Relaxed);
+            }
+            FillSource::TableCbv => {
+                CBV_GPU_STATS[3].fetch_add(1, Ordering::Relaxed);
+            }
+            FillSource::TextureFootprint => {}
+        }
+        Some(cbv_gpu)
+    }
+
     /// Copies `len` bytes from `src` to `dst` when the list is submitted.
     pub(crate) fn defer_copy(&self, dst: *mut u8, src: *const u8, len: usize) {
         let mut deferred = self.deferred();
@@ -7414,10 +9021,16 @@ impl HostList {
 
     /// Copies `len` bytes of title memory at `src` into the list's upload
     /// memory at `dst` when the list is submitted.
-    pub(crate) fn defer_fill(&self, dst: *mut u8, src: *const u8, len: usize) {
+    pub(crate) fn defer_fill(
+        &self,
+        dst: *mut u8,
+        src: *const u8,
+        len: usize,
+        source: crate::gpu_copy::FillSource,
+    ) {
         self.deferred()
             .copies
-            .push(Step::Fill(dst as usize, src as usize, len));
+            .push(Step::Fill(dst as usize, src as usize, len, source));
     }
 
     /// Brings `[address, address + len)` of a buffer's host copy up to date
@@ -7488,16 +9101,22 @@ impl HostList {
     /// `len` bytes of upload memory (256-byte aligned) until the list is
     /// reset: the host GPU address and the CPU pointer.
     pub(crate) fn scratch(&self, len: u64) -> Option<(u64, *mut u8)> {
+        let (buffer, at, data) = self.scratch_at(len)?;
+        // SAFETY: a live buffer.
+        Some((unsafe { buffer.GetGPUVirtualAddress() } + at, data))
+    }
+
+    /// [`HostList::scratch`]: the host upload buffer, the offset in it, and the
+    /// mapped CPU pointer.
+    fn scratch_at(&self, len: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
         let host = host()?;
         let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         let len = len.max(1).next_multiple_of(256);
         if len > SCRATCH_CHUNK {
             let (buffer, data) = host.upload_buffer(len)?;
             name(&buffer, || format!("list scratch {len:#x}"));
-            // SAFETY: a live buffer.
-            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-            self.deferred().hold_upload(buffer, len);
-            return Some((gpu, data));
+            self.deferred().hold_upload(buffer.clone(), len);
+            return Some((buffer, 0, data));
         }
         // The chunk in use while `len` fits in what is left of it, else the
         // next one (a list's first chunk may be a small one).
@@ -7514,10 +9133,10 @@ impl HostList {
             s.chunks.push((chunk, size));
             s.used = 0;
         }
-        let (data, gpu) = (s.chunks[s.current].0.data, s.chunks[s.current].0.gpu);
+        let (data, buffer) = (s.chunks[s.current].0.data, s.chunks[s.current].0.buffer.clone());
         let at = s.used;
         s.used += len;
-        Some((gpu + at, (data + at as usize) as *mut u8))
+        Some((buffer, at, (data + at as usize) as *mut u8))
     }
 
     /// The bytes of scratch chunks the list holds now (after a reset:
@@ -7754,7 +9373,7 @@ impl HostList {
         fill: impl Fn(usize) + Send + 'static,
     ) -> Option<ID3D12Resource> {
         let chunk = take_chunk(host()?, size)?;
-        let source = chunk._buffer.clone();
+        let source = chunk.buffer.clone();
         let destination = chunk.data;
         let mut deferred = self.deferred();
         deferred.plane_uploads.push((chunk, size));
@@ -7780,10 +9399,18 @@ impl HostList {
     /// Runs the list's submission-time steps; refreshes go into `batch`
     /// (the title's big buffers, a 174 MB one among them, are read by most
     /// lists of a submission, through many ranges).
-    fn run_deferred(&self, batch: &mut Batch) {
+    fn run_deferred(
+        &self,
+        batch: &mut Batch,
+        air: &[(usize, usize)],
+        air_gpu_copied: &[(usize, usize, usize)],
+    ) {
         #[cfg(feature = "diagnostics")]
         use crate::copystat::{C, add};
-        for step in &self.deferred().copies {
+        let track_writes = crate::gpu_copy::enabled();
+        let deferred = self.deferred();
+        let copies = &deferred.copies;
+        for (idx, step) in copies.iter().enumerate() {
             let (us, copied) = match step {
                 &Step::Copy(dst, src, len) => {
                     #[cfg(feature = "diagnostics")]
@@ -7796,14 +9423,108 @@ impl HostList {
                     // `PREPARING[0]` and `Staging::refresh` into `PREPARING[2]`.
                     batch.title_wrote(dst, len);
                     let started = std::time::Instant::now();
+                    blocked_copy_runs(dst, src, len);
                     #[cfg(feature = "diagnostics")]
-                    fill_check::copy_runs(dst, src, len);
+                    if !crate::gpu_copy::blocked_copy_log() {
+                        fill_check::copy_runs(dst, src, len);
+                    }
                     copy_mapped(dst as *mut u8, src as *const u8, len, true);
                     // With the submission's one asking: the journal learns it.
                     crate::watch::wrote(dst, len);
                     (started.elapsed().as_micros() as u64, len)
                 }
-                &Step::Fill(dst, src, len) => {
+                Step::GpuCopy(g) => {
+                    let src_end = g.src.saturating_add(g.len);
+                    let dst_end = g.dst.saturating_add(g.len);
+                    let src_air = touches(air, g.src, src_end);
+                    let dst_air = touches(air, g.dst, dst_end);
+                    let src_unmirrored = crate::gpu_copy::touches_unmirrored(air_gpu_copied, g.src, src_end)
+                        || batch.touches_unmirrored(g.src, src_end);
+                    let dst_unmirrored = crate::gpu_copy::touches_unmirrored(air_gpu_copied, g.dst, dst_end)
+                        || batch.touches_unmirrored(g.dst, dst_end);
+                    let src_same_sub_shader =
+                        batch.same_sub_written.iter().any(|&(a, b)| a < src_end && g.src < b);
+                    let free = !g.from_wc_uncompared
+                        && !src_air
+                        && !dst_air
+                        && !src_unmirrored
+                        && !dst_unmirrored
+                        && !src_same_sub_shader;
+                    if free {
+                        batch.title_wrote(g.dst, g.len);
+                    }
+                    let started = std::time::Instant::now();
+                    if g.from_scratch.is_some() {
+                        blocked_copy_runs(g.dst, g.src, g.len);
+                    }
+                    let (placed, mirrored) = g.prepare(free, air, &batch.same_sub_written);
+                    if let Some(bytes) = placed {
+                        batch.placed.push((g.shadow.clone(), g.dst, bytes));
+                    }
+                    if !mirrored {
+                        if crate::gpu_copy::diag_log() {
+                            use crate::gpu_copy::DeferredReasons as DR;
+                            let mut bits = 0u8;
+                            if g.from_wc_uncompared {
+                                bits |= DR::WC_UNCOMPARED;
+                            }
+                            if src_air {
+                                bits |= DR::SRC_AIR;
+                            }
+                            if dst_air {
+                                bits |= DR::DST_AIR;
+                            }
+                            if src_unmirrored {
+                                bits |= DR::SRC_UNMIRRORED;
+                            }
+                            if dst_unmirrored {
+                                bits |= DR::DST_UNMIRRORED;
+                            }
+                            if src_same_sub_shader {
+                                bits |= DR::SRC_SAME_SUB;
+                            }
+                            if free {
+                                bits |= DR::DST_UNMAPPED;
+                            }
+                            let reasons = DR(bits);
+                            if let Some(n) =
+                                crate::gpu_copy::note_deferred_copy(g.src, g.dst, g.len, reasons)
+                            {
+                                let (dst_span_start, dst_span_len) = g.shadow.span();
+                                tracing::info!(
+                                    distinct = n,
+                                    frame = crate::frame::current(),
+                                    src = format_args!("{:#x}", g.src),
+                                    dst = format_args!("{:#x}", g.dst),
+                                    len = g.len,
+                                    dst_mod256 = format_args!("{:#x}", g.dst & 0xff),
+                                    reasons = %reasons.format(),
+                                    from_carded = g.from_carded,
+                                    to_carded = g.to_carded,
+                                    from_scratch = g.from_scratch.is_some(),
+                                    same_buffer = g.same_buffer,
+                                    dst_shadow_start = format_args!("{dst_span_start:#x}"),
+                                    dst_shadow_len = format_args!("{dst_span_len:#x}"),
+                                    "VICTORY_GPU_COPIES_LOG: deferred-to-relay GPU copy"
+                                );
+                            }
+                        }
+                        batch.unmirrored_gpu_copied.push((
+                            g.shadow.clone(),
+                            g.dst,
+                            dst_end,
+                        ));
+                    }
+                    if track_writes {
+                        let range = (g.dst, dst_end);
+                        if batch.same_sub_written.last() != Some(&range) {
+                            batch.same_sub_written.push(range);
+                        }
+                    }
+                    let bytes_moved = if free || g.from_scratch.is_some() { g.len } else { 0 };
+                    (started.elapsed().as_micros() as u64, bytes_moved)
+                }
+                &Step::Fill(dst, src, len, _) => {
                     let started = std::time::Instant::now();
                     #[cfg(feature = "diagnostics")]
                     {
@@ -7856,6 +9577,15 @@ impl HostList {
                     {
                         add(C::GpuWrites, 1);
                         add(C::SnapshotUs, snapshot.elapsed().as_micros() as u64);
+                    }
+                    if track_writes {
+                        let own_copy = matches!(
+                            copies.get(idx + 1),
+                            Some(Step::GpuCopy(g)) if g.dst == *address && g.len == *len
+                        );
+                        if !own_copy {
+                            batch.same_sub_written.push((*address, address.saturating_add(*len)));
+                        }
                     }
                     continue;
                 }
@@ -7981,9 +9711,26 @@ struct Batch {
     /// flush (before a step that writes title memory, and before the lists
     /// run), several at a time.
     textures_due: Vec<std::sync::Arc<crate::texture::Staging>>,
+    /// GPU copies that mirrored into title memory at submit time (`free == true`):
+    /// applied to each destination shadow's reference copy after `card_before`.
+    placed: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, Vec<u8>)>,
+    /// GPU copies that skipped CPU mirroring (`free == false`): kept on the
+    /// `Flight` until landing so later fills / aliased refreshes wait.
+    unmirrored_gpu_copied: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+    /// Ranges written by earlier `Step::GpuWrite` / `Step::GpuCopy` in this
+    /// submission (populated when `VICTORY_GPU_COPIES=1`).
+    same_sub_written: Vec<(usize, usize)>,
 }
 
 impl Batch {
+    fn touches_unmirrored(&self, from: usize, to: usize) -> bool {
+        from < to
+            && self
+                .unmirrored_gpu_copied
+                .iter()
+                .any(|&(_, a, b)| a < to && from < b)
+    }
+
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
         let end = address + len;
         let key = std::sync::Arc::as_ptr(shadow) as usize;
@@ -8568,6 +10315,26 @@ impl Host {
             Ok(()) => buffer,
             Err(e) => {
                 tracing::warn!(error = %e, size, "no read-back buffer");
+                None
+            }
+        }
+    }
+
+    /// A persistently-mapped readback buffer of `size` bytes (`D3D12_HEAP_TYPE_READBACK`,
+    /// `D3D12_RESOURCE_STATE_COPY_DEST`) for pooled `VICTORY_GPU_COPIES_CHECK=N`.
+    pub(crate) fn read_back_mapped(&self, size: u64) -> Option<(ID3D12Resource, *const u8)> {
+        let buffer = self.read_back_buffer(size)?;
+        let mut data = std::ptr::null_mut();
+        // SAFETY: newly created readback buffer of `size` bytes; persistent map
+        // stays valid for the lifetime of `buffer`.
+        match unsafe { buffer.Map(0, None, Some(&mut data)) } {
+            Ok(()) if !data.is_null() => Some((buffer, data.cast())),
+            Ok(()) => {
+                tracing::warn!(size, "read-back buffer mapped null");
+                None
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, size, "read-back buffer not mapped");
                 None
             }
         }
