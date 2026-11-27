@@ -3344,26 +3344,58 @@ impl State {
                 Ok(l6) => {
                     #[cfg(feature = "diagnostics")]
                     list.note_op(|| self.op_text(format!("mesh {x}"), false));
-                    self.mesh_scissor(list, true);
-                    // SAFETY: an open list with everything set.
-                    unsafe { l6.DispatchMesh(x, 1, 1) };
-                    self.mesh_scissor(list, false);
                     let hp = crate::pipeline::host_pipeline_peek(self.pipeline as This);
-                    if crate::drawdebug::recording()
-                        && let Some(p) = hp
-                    {
-                        self.capture_draw(
-                            list,
-                            p,
-                            "dispatch_mesh",
-                            Some(crate::drawdebug::DirectArgs::DispatchMesh { groups_x: x }),
-                            None,
-                        );
+                    let launch = hp.and_then(|p| p.launch.as_ref());
+                    self.mesh_scissor(list, true);
+                    // With the launch stage the count goes to it as a root
+                    // constant (`crate::launch`).
+                    let executed = match launch {
+                        Some(launch) if crate::launch::now() => {
+                            crate::launch::record(list, launch.roots, crate::launch::Launch::Direct(x))
+                        }
+                        // The off phase (`VICTORY_MESH_LAUNCH=alt`): the same
+                        // pipeline without the amplification stage.
+                        Some(launch) => {
+                            if let Some(plain) = launch.plain() {
+                                // SAFETY: an open list and a live pipeline of
+                                // the same root signature; everything set.
+                                unsafe {
+                                    list.list.SetPipelineState(plain);
+                                    l6.DispatchMesh(x, 1, 1);
+                                }
+                                self.host_pipeline = windows::core::Interface::as_raw(plain) as usize;
+                                list.keep(plain);
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        // SAFETY: an open list with everything set.
+                        None => {
+                            unsafe { l6.DispatchMesh(x, 1, 1) };
+                            true
+                        }
+                    };
+                    self.mesh_scissor(list, false);
+                    if !executed {
+                        false
+                    } else {
+                        if crate::drawdebug::recording()
+                            && let Some(p) = hp
+                        {
+                            self.capture_draw(
+                                list,
+                                p,
+                                "dispatch_mesh",
+                                Some(crate::drawdebug::DirectArgs::DispatchMesh { groups_x: x }),
+                                None,
+                            );
+                        }
+                        Self::note_executed_write(list, hp, false);
+                        self.mark_targets_drawn();
+                        DRAWN.fetch_add(1, Ordering::Relaxed);
+                        true
                     }
-                    Self::note_executed_write(list, hp, false);
-                    self.mark_targets_drawn();
-                    DRAWN.fetch_add(1, Ordering::Relaxed);
-                    true
                 }
                 Err(_) => false,
             };
@@ -4139,6 +4171,69 @@ impl State {
             why("mesh draws are switched off (VICTORY_MESH_TEST=skip)");
             return false;
         }
+        // One mesh record of a pipeline with the amplification launch stage:
+        // the draw reads and clamps the record itself in GPU pipeline order
+        // (`crate::launch`), without a clamp compute pass or UAV drains.
+        if kind == MESH
+            && max == 1
+            && count.is_none()
+            && let Some(launch) = &p.launch
+            && crate::launch::now()
+        {
+            let offset = args.offset(arguments);
+            if !offset.is_multiple_of(4) {
+                why("a mesh record not 4-byte aligned");
+                return false;
+            }
+            self.window = None;
+            if p.stages.iter().any(|stage| stage.translated().stores) {
+                list.gather_close_reason(crate::segment_hazard::CloseReason::StoreDraw);
+            }
+            args.refresh(list, arguments, len);
+            if !self.prepare_for(list, false, true) {
+                why("prepare failed");
+                return false;
+            }
+            #[cfg(feature = "diagnostics")]
+            list.note_op(|| {
+                self.op_text(
+                    format!("indirect kind {kind} max {max} at {arguments:#x} launched"),
+                    false,
+                )
+            });
+            // SAFETY: a live buffer.
+            let record = unsafe { args.buffer.GetGPUVirtualAddress() } + offset;
+            list.keep(&args.buffer);
+            self.mesh_scissor(list, true);
+            let launched = crate::launch::record(list, launch.roots, crate::launch::Launch::Record(record));
+            self.mesh_scissor(list, false);
+            if !launched {
+                why("no budget for the launch");
+                return false;
+            }
+            if crate::drawdebug::recording() {
+                self.capture_draw(
+                    list,
+                    p,
+                    "indirect_mesh",
+                    None,
+                    Some(crate::drawdebug::IndirectCapture {
+                        kind,
+                        stride,
+                        max,
+                        args_va: arguments,
+                        count_va: count,
+                        bounded: &args.buffer,
+                        offset,
+                        is_spread,
+                    }),
+                );
+            }
+            Self::note_executed_write(list, Some(p), false);
+            self.mark_targets_drawn();
+            DRAWN.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
         // A window of records clamped in one pass (`windows`): for single
         // records without a count buffer, drawn by shaders that store to no
         // buffer. Anything else ends the window: it uses the scratch buffer
@@ -4465,6 +4560,22 @@ impl State {
         if !ran {
             why("prepare failed");
             return false;
+        }
+        // A mesh call the launch stage does not take (a count buffer, more
+        // than one record, or the off phase of `VICTORY_MESH_LAUNCH=alt`):
+        // the same pipeline without the amplification stage.
+        if kind == MESH
+            && let Some(launch) = &p.launch
+        {
+            let Some(plain) = launch.plain() else {
+                why("no host pipeline without the launch stage");
+                return false;
+            };
+            // SAFETY: an open list and a live pipeline of the same root
+            // signature.
+            unsafe { list.list.SetPipelineState(plain) };
+            self.host_pipeline = windows::core::Interface::as_raw(plain) as usize;
+            list.keep(plain);
         }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
