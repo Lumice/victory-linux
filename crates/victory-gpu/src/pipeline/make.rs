@@ -43,6 +43,57 @@ pub(crate) fn parse_warm_block_secs(value: Option<&str>) -> Option<u64> {
     }
 }
 
+/// Default duration of the post-boot `EARLY` worker cap when
+/// `VICTORY_WARM_AFTER_WORKERS` is set without `VICTORY_WARM_AFTER_SECS`.
+const DEFAULT_WARM_AFTER_SECS: u64 = 20;
+
+/// Parses `VICTORY_WARM_DROP_ON_TIMEOUT`: on by default (`true`); `"0"` keeps
+/// un-started boot warm-up pipelines queued in the background as before.
+fn parse_warm_drop_on_timeout(value: Option<&str>) -> bool {
+    value.is_none_or(|v| v.trim() != "0")
+}
+
+/// Parses `VICTORY_WARM_AFTER_WORKERS=<N>`: optional cap on concurrent `EARLY`
+/// prewarm workers for the first [`parse_warm_after_secs`] seconds after title
+/// start (`0` pauses `EARLY` completely during that window while `REQUESTED`
+/// draws still use all normal workers). Unset or empty disables the cap.
+fn parse_warm_after_workers(value: Option<&str>) -> Option<usize> {
+    let raw = value?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    match raw.parse::<usize>() {
+        Ok(workers) => Some(workers),
+        Err(_) => {
+            tracing::warn!(
+                value = raw,
+                "VICTORY_WARM_AFTER_WORKERS expects a non-negative integer; disabled"
+            );
+            None
+        }
+    }
+}
+
+/// Parses `VICTORY_WARM_AFTER_SECS=<N>` (seconds) for the post-boot `EARLY`
+/// worker cap. Unset/empty defaults to [`DEFAULT_WARM_AFTER_SECS`]; `"0"`
+/// disables the cap.
+fn parse_warm_after_secs(value: Option<&str>) -> Duration {
+    let Some(raw) = value.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Duration::from_secs(DEFAULT_WARM_AFTER_SECS);
+    };
+    match raw.parse::<u64>() {
+        Ok(secs) => Duration::from_secs(secs),
+        Err(_) => {
+            tracing::warn!(
+                value = raw,
+                default_secs = DEFAULT_WARM_AFTER_SECS,
+                "VICTORY_WARM_AFTER_SECS expects a non-negative integer (seconds); using default"
+            );
+            Duration::from_secs(DEFAULT_WARM_AFTER_SECS)
+        }
+    }
+}
+
 fn logical_processors() -> usize {
     std::thread::available_parallelism().map_or(2, |n| n.get())
 }
@@ -447,11 +498,14 @@ fn abandon_under_queue(
         if let Some(pos) = queue
             .in_flight
             .iter()
-            .position(|(_, seq, _)| *seq == current_seq)
+            .position(|(_, seq, _, _)| *seq == current_seq)
         {
-            queue.in_flight.swap_remove(pos);
+            let (_, _, _, was_early) = queue.in_flight.swap_remove(pos);
             let prev_live = LIVE_WORKERS.fetch_sub(1, Ordering::AcqRel);
             debug_assert!(prev_live > 0);
+            if was_early && queue.early_cap.is_some() && !queue.early.is_empty() {
+                AVAILABLE.notify_one();
+            }
         }
     }
     if p.abandoned_count.fetch_add(1, Ordering::AcqRel) == 0 {
@@ -525,6 +579,7 @@ fn try_retire_surplus_worker() -> bool {
 /// normal count on drop so surplus workers retire cleanly.
 struct WorkerBoost {
     normal: usize,
+    restored: bool,
 }
 
 impl WorkerBoost {
@@ -533,15 +588,28 @@ impl WorkerBoost {
             TARGET_WORKERS.store(warm, Ordering::Release);
             ensure_worker_capacity();
         }
-        Self { normal }
+        Self {
+            normal,
+            restored: false,
+        }
+    }
+
+    /// Restores `TARGET_WORKERS` while the caller already holds `QUEUE`.
+    fn restore_under_queue(&mut self, _queue: &mut Queue) {
+        if !self.restored {
+            self.restored = true;
+            TARGET_WORKERS.store(self.normal, Ordering::Release);
+            AVAILABLE.notify_all();
+        }
     }
 }
 
 impl Drop for WorkerBoost {
     fn drop(&mut self) {
-        let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        TARGET_WORKERS.store(self.normal, Ordering::Release);
-        AVAILABLE.notify_all();
+        if !self.restored {
+            let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            self.restore_under_queue(&mut queue);
+        }
     }
 }
 
@@ -652,9 +720,9 @@ fn sweep_abandoned(now_us: u64) -> usize {
         let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         let mut idx = 0;
         while idx < queue.in_flight.len() {
-            let (cand, seq, worker_claimed_us) = {
-                let (c, s, t) = &queue.in_flight[idx];
-                (c.clone(), *s, *t)
+            let (cand, seq, worker_claimed_us, was_early) = {
+                let (c, s, t, e) = &queue.in_flight[idx];
+                (c.clone(), *s, *t, *e)
             };
             if now_us.saturating_sub(worker_claimed_us) <= threshold {
                 idx += 1;
@@ -664,6 +732,9 @@ fn sweep_abandoned(now_us: u64) -> usize {
             let prev_live = LIVE_WORKERS.fetch_sub(1, Ordering::AcqRel);
             debug_assert!(prev_live > 0);
             retired += 1;
+            if was_early && queue.early_cap.is_some() && !queue.early.is_empty() {
+                AVAILABLE.notify_one();
+            }
             if cand.made.get().is_none() && cand.claim_seq.load(Ordering::Relaxed) == seq {
                 match abandon_under_queue(&mut queue, &cand, worker_claimed_us, Some(seq)) {
                     Some(AbandonOutcome::Requeued) => requeued.push(cand),
@@ -826,6 +897,15 @@ pub(crate) fn early(p: &Arc<Pending>) {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct WarmOptions {
+    timeout: Duration,
+    progress_every: Duration,
+    drop_on_timeout: bool,
+    after_early_workers: Option<usize>,
+    after_early_window: Duration,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct WarmSummary {
     total: usize,
@@ -834,25 +914,88 @@ struct WarmSummary {
     denied: usize,
     failed: usize,
     remaining: usize,
+    dropped: usize,
+    in_flight: usize,
     timed_out: bool,
 }
 
+/// Drops un-started `EARLY` entries from `queue.early` on warm-up timeout,
+/// returning them to `NOT_QUEUED` so they do not saturate workers during title
+/// startup and will be queued on demand when the title later asks.
+fn drop_unstarted_early(queue: &mut Queue) -> usize {
+    let mut dropped = 0usize;
+    while let Some(p) = queue.early.pop_front() {
+        if p.made.get().is_none()
+            && p.queue_state
+                .compare_exchange(EARLY, NOT_QUEUED, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
+            if p.in_waiting.swap(false, Ordering::Relaxed)
+                && WAITING.fetch_sub(1, Ordering::Relaxed) == 1
+            {
+                PEAK.store(0, Ordering::Relaxed);
+            }
+            dropped += 1;
+        }
+    }
+    dropped
+}
+
+/// Arms the post-boot `EARLY` worker cap under `queue` if configured and
+/// narrower than `normal` workers; returns `(capped_workers, window_secs)`
+/// when armed.
+fn arm_early_cap_under_queue(
+    queue: &mut Queue,
+    after_workers: Option<usize>,
+    window: Duration,
+    normal: usize,
+) -> Option<(usize, u64)> {
+    let max_workers = after_workers?;
+    if window.is_zero() || max_workers >= normal {
+        return None;
+    }
+    queue.early_cap = Some(EarlyCap {
+        max_workers,
+        until: Instant::now() + window,
+    });
+    AVAILABLE.notify_all();
+    Some((max_workers, window.as_secs()))
+}
+
+fn arm_early_cap_if_configured(after_workers: Option<usize>, window: Duration, normal: usize) {
+    let Some(max_workers) = after_workers else {
+        return;
+    };
+    if window.is_zero() || max_workers >= normal {
+        return;
+    }
+    let armed = {
+        let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        arm_early_cap_under_queue(&mut queue, Some(max_workers), window, normal)
+    };
+    if let Some((early_workers, window_secs)) = armed {
+        tracing::info!(
+            early_workers,
+            normal_workers = normal,
+            window_secs,
+            "post-boot early pipeline worker cap active (VICTORY_WARM_AFTER_WORKERS)"
+        );
+    }
+}
+
 /// Hands `batch` to the compile workers with boosted concurrency and blocks
-/// until every pipeline resolves or `timeout` elapses, whichever comes first.
-/// Any remaining pipelines stay queued and continue in the background at the
-/// normal worker count.
-fn warm_batch(
-    batch: Vec<Arc<Pending>>,
-    listed: usize,
-    timeout: Duration,
-    progress_every: Duration,
-) -> WarmSummary {
+/// until every pipeline resolves or `opts.timeout` elapses, whichever comes
+/// first. On timeout, un-started `EARLY` entries are dropped by default so the
+/// title starts without a warm-up backlog competing for CPU during init
+/// (already in-flight items finish naturally; dropped items build on demand
+/// when the title asks).
+fn warm_batch(batch: Vec<Arc<Pending>>, listed: usize, opts: WarmOptions) -> WarmSummary {
     let total = batch.len();
     let procs = logical_processors();
     let normal = normal_worker_count(procs);
     let warm = warm_worker_count(procs);
     let pool_ok = workers();
-    let boost = pool_ok.then(|| WorkerBoost::enter(normal, warm));
+    let mut boost = pool_ok.then(|| WorkerBoost::enter(normal, warm));
     let active_workers = if pool_ok {
         LIVE_WORKERS.load(Ordering::Acquire).max(normal)
     } else {
@@ -865,9 +1008,10 @@ fn warm_batch(
     tracing::info!(
         pipelines = total,
         listed,
-        timeout_secs = timeout.as_secs(),
+        timeout_secs = opts.timeout.as_secs(),
         workers = active_workers,
         normal_workers = normal,
+        drop_on_timeout = opts.drop_on_timeout,
         "boot pipeline warm-up starting"
     );
 
@@ -885,7 +1029,7 @@ fn warm_batch(
     } else {
         // Fallback if spawning worker threads failed: compile inline up to timeout.
         for p in &batch {
-            if started.elapsed() >= timeout {
+            if started.elapsed() >= opts.timeout {
                 break;
             }
             if deny_if_listed(p) {
@@ -898,13 +1042,18 @@ fn warm_batch(
         }
     }
 
-    let snapshot = || -> (u64, u64, usize, usize, usize) {
+    let snapshot = || -> (u64, u64, usize, usize, usize, usize) {
         let mut denied_n = 0usize;
         let mut resolved = 0usize;
         let mut succeeded = 0usize;
+        let mut in_flight = 0usize;
         for p in &batch {
             match p.made.get() {
-                None => {}
+                None => {
+                    if p.queue_state.load(Ordering::Relaxed) == MAKING {
+                        in_flight += 1;
+                    }
+                }
                 Some(Some(_)) => {
                     resolved += 1;
                     succeeded += 1;
@@ -925,7 +1074,7 @@ fn warm_batch(
         let loaded = super::library::LOADED
             .load(Ordering::Relaxed)
             .saturating_sub(loaded0);
-        (made, loaded, denied_n, failed, remaining)
+        (made, loaded, denied_n, failed, remaining, in_flight)
     };
 
     let mut last_progress = started;
@@ -938,12 +1087,12 @@ fn warm_batch(
             while next_unresolved < total && batch[next_unresolved].made.get().is_some() {
                 next_unresolved += 1;
             }
-            if next_unresolved >= total || started.elapsed() >= timeout {
+            if next_unresolved >= total || started.elapsed() >= opts.timeout {
                 break;
             }
-            if last_progress.elapsed() >= progress_every {
+            if last_progress.elapsed() >= opts.progress_every {
                 last_progress = Instant::now();
-                let (made, loaded, denied_n, failed, remaining) = snapshot();
+                let (made, loaded, denied_n, failed, remaining, _) = snapshot();
                 tracing::info!(
                     elapsed_s = format_args!("{:.1}", started.elapsed().as_secs_f64()),
                     made,
@@ -962,12 +1111,12 @@ fn warm_batch(
                 let _ = sweep_abandoned(crate::host::now_us());
                 continue;
             }
-            let rest = timeout.saturating_sub(started.elapsed());
+            let rest = opts.timeout.saturating_sub(started.elapsed());
             if rest.is_zero() {
                 break;
             }
             let until_sweep = sweep_every.saturating_sub(last_sweep.elapsed());
-            let until_progress = progress_every.saturating_sub(last_progress.elapsed());
+            let until_progress = opts.progress_every.saturating_sub(last_progress.elapsed());
             let step = rest.min(until_sweep).min(until_progress).max(Duration::from_millis(1));
             let (lock, done) = &DONE;
             let held = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -979,11 +1128,40 @@ fn warm_batch(
         }
     }
 
-    // Restore normal worker count before logging the summary and starting the title.
+    // Atomically drop un-started warm-up entries (on timeout), arm any post-boot
+    // EARLY worker cap, and restore the normal worker count before starting the title.
+    let mut dropped = 0usize;
+    let mut capped_early = None;
+    if pool_ok {
+        let timed_out_now = next_unresolved < total;
+        let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if timed_out_now && opts.drop_on_timeout {
+            dropped = drop_unstarted_early(&mut queue);
+        }
+        capped_early = arm_early_cap_under_queue(
+            &mut queue,
+            opts.after_early_workers,
+            opts.after_early_window,
+            normal,
+        );
+        if let Some(b) = boost.as_mut() {
+            b.restore_under_queue(&mut queue);
+        }
+    }
     drop(boost);
 
-    let (made, loaded, denied_n, failed, remaining) = snapshot();
+    if dropped > 0 {
+        let _ = super::library::EARLY.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+            Some(v.saturating_sub(dropped as u64))
+        });
+    }
+
+    let (made, loaded, denied_n, failed, remaining, in_flight) = snapshot();
     let timed_out = remaining > 0;
+    if !pool_ok && timed_out && opts.drop_on_timeout {
+        dropped = remaining;
+    }
+    let deferred_queued = remaining.saturating_sub(dropped).saturating_sub(in_flight);
     let elapsed = started.elapsed();
     tracing::info!(
         elapsed_s = format_args!("{:.2}", elapsed.as_secs_f64()),
@@ -994,9 +1172,35 @@ fn warm_batch(
         denied = denied_n,
         failed,
         remaining,
+        dropped,
+        in_flight,
+        deferred_queued,
         workers = normal,
+        after_early_workers = ?capped_early.map(|(w, _)| w),
+        after_early_secs = ?capped_early.map(|(_, s)| s),
         "boot pipeline warm-up finished"
     );
+    if dropped > 0 {
+        tracing::info!(
+            dropped,
+            in_flight,
+            "boot pipeline warm-up timed out; dropped un-started early pipelines to build on demand"
+        );
+    } else if deferred_queued > 0 {
+        tracing::info!(
+            deferred_queued,
+            in_flight,
+            "boot pipeline warm-up timed out; leaving remaining early pipelines queued (VICTORY_WARM_DROP_ON_TIMEOUT=0)"
+        );
+    }
+    if let Some((early_workers, window_secs)) = capped_early {
+        tracing::info!(
+            early_workers,
+            normal_workers = normal,
+            window_secs,
+            "post-boot early pipeline worker cap active (VICTORY_WARM_AFTER_WORKERS)"
+        );
+    }
 
     WarmSummary {
         total,
@@ -1005,6 +1209,8 @@ fn warm_batch(
         denied: denied_n,
         failed,
         remaining,
+        dropped,
+        in_flight,
         timed_out,
     }
 }
@@ -1013,9 +1219,19 @@ fn warm_batch(
 /// before the title's main thread spawns so early pipelines load/compile at
 /// full CPU before the title, its watchdog, or intro movies start.
 pub(crate) fn warm_boot() {
+    let after_workers =
+        parse_warm_after_workers(std::env::var("VICTORY_WARM_AFTER_WORKERS").ok().as_deref());
+    let after_window =
+        parse_warm_after_secs(std::env::var("VICTORY_WARM_AFTER_SECS").ok().as_deref());
+    let drop_on_timeout = parse_warm_drop_on_timeout(
+        std::env::var("VICTORY_WARM_DROP_ON_TIMEOUT").ok().as_deref(),
+    );
+    let normal = normal_worker_count(logical_processors());
+
     let Some(secs) =
         parse_warm_block_secs(std::env::var("VICTORY_WARM_BLOCK_SECS").ok().as_deref())
     else {
+        arm_early_cap_if_configured(after_workers, after_window, normal);
         return;
     };
     let Some(dir) = super::library::cache_dir() else {
@@ -1023,6 +1239,7 @@ pub(crate) fn warm_boot() {
             timeout_secs = secs,
             "boot pipeline warm-up skipped: no pipeline cache directory configured"
         );
+        arm_early_cap_if_configured(after_workers, after_window, normal);
         return;
     };
     let early_keys = super::library::early_keys();
@@ -1031,6 +1248,7 @@ pub(crate) fn warm_boot() {
             timeout_secs = secs,
             "boot pipeline warm-up skipped: early pipeline list is empty"
         );
+        arm_early_cap_if_configured(after_workers, after_window, normal);
         return;
     }
     let loaded = super::warm_store::load_for_keys(dir, &early_keys);
@@ -1041,6 +1259,7 @@ pub(crate) fn warm_boot() {
             skipped_incomplete = loaded.skipped,
             "boot pipeline warm-up skipped: no saved pipeline descriptors on disk yet (early-descs.bin will be populated during this run for the next launch)"
         );
+        arm_early_cap_if_configured(after_workers, after_window, normal);
         return;
     }
     if loaded.skipped > 0 {
@@ -1052,6 +1271,7 @@ pub(crate) fn warm_boot() {
     }
     if crate::host::host().is_none() {
         tracing::warn!("boot pipeline warm-up skipped: no host D3D12 device");
+        arm_early_cap_if_configured(after_workers, after_window, normal);
         return;
     }
     // Probe host view heap limit before any worker translates a shader so the
@@ -1063,8 +1283,13 @@ pub(crate) fn warm_boot() {
     let summary = warm_batch(
         loaded.pipelines,
         early_keys.len(),
-        Duration::from_secs(secs),
-        Duration::from_secs(3),
+        WarmOptions {
+            timeout: Duration::from_secs(secs),
+            progress_every: Duration::from_secs(3),
+            drop_on_timeout,
+            after_early_workers: after_workers,
+            after_early_window: after_window,
+        },
     );
     if summary.made > 0 {
         super::library::save(true);
@@ -1192,10 +1417,24 @@ const EARLY: u8 = 1;
 const REQUESTED: u8 = 2;
 const MAKING: u8 = 3;
 
+#[derive(Clone, Copy)]
+struct EarlyCap {
+    max_workers: usize,
+    until: Instant,
+}
+
+enum PopResult {
+    Job(Arc<Pending>, u64),
+    EarlyCapped(Duration),
+    Empty,
+}
+
 struct Queue {
     early: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
-    in_flight: Vec<(Arc<Pending>, u64, u64)>,
+    /// `(pending, claim_seq, claimed_us, is_early)`
+    in_flight: Vec<(Arc<Pending>, u64, u64, bool)>,
+    early_cap: Option<EarlyCap>,
 }
 
 impl Queue {
@@ -1204,6 +1443,7 @@ impl Queue {
             early: VecDeque::new(),
             requested: VecDeque::new(),
             in_flight: Vec::new(),
+            early_cap: None,
         }
     }
 
@@ -1223,12 +1463,7 @@ impl Queue {
         Some(prev == NOT_QUEUED)
     }
 
-    fn pop(&mut self) -> Option<(Arc<Pending>, u64)> {
-        let p = self.requested.pop_front().or_else(|| {
-            // An early entry can have been promoted and claimed already.
-            std::iter::from_fn(|| self.early.pop_front())
-                .find(|p| p.queue_state.load(Ordering::Relaxed) == EARLY)
-        })?;
+    fn claim(&mut self, p: Arc<Pending>, is_early: bool) -> (Arc<Pending>, u64) {
         let seq = NEXT_CLAIM_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
         let claimed_at = crate::host::now_us().max(1);
         {
@@ -1237,8 +1472,48 @@ impl Queue {
             p.claim_seq.store(seq, Ordering::Release);
             p.claimed_us.store(claimed_at, Ordering::Release);
         }
-        self.in_flight.push((p.clone(), seq, claimed_at));
-        Some((p, seq))
+        self.in_flight.push((p.clone(), seq, claimed_at, is_early));
+        (p, seq)
+    }
+
+    fn pop_at(&mut self, now: Instant) -> PopResult {
+        if let Some(p) = self.requested.pop_front() {
+            let (p, seq) = self.claim(p, false);
+            return PopResult::Job(p, seq);
+        }
+        // Discard early entries that were already promoted, dropped, or claimed.
+        while self
+            .early
+            .front()
+            .is_some_and(|p| p.queue_state.load(Ordering::Relaxed) != EARLY)
+        {
+            self.early.pop_front();
+        }
+        if self.early.is_empty() {
+            return PopResult::Empty;
+        }
+        if let Some(cap) = self.early_cap {
+            if now < cap.until {
+                let in_flight_early = self.in_flight.iter().filter(|e| e.3).count();
+                if in_flight_early >= cap.max_workers {
+                    return PopResult::EarlyCapped(cap.until.saturating_duration_since(now));
+                }
+            } else {
+                self.early_cap = None;
+                AVAILABLE.notify_all();
+            }
+        }
+        let p = self.early.pop_front().expect("checked non-empty above");
+        let (p, seq) = self.claim(p, true);
+        PopResult::Job(p, seq)
+    }
+
+    #[cfg(test)]
+    fn pop(&mut self) -> Option<(Arc<Pending>, u64)> {
+        match self.pop_at(Instant::now()) {
+            PopResult::Job(p, seq) => Some((p, seq)),
+            PopResult::EarlyCapped(_) | PopResult::Empty => None,
+        }
     }
 }
 
@@ -1317,8 +1592,11 @@ fn start(p: &Arc<Pending>, priority: u8) {
 fn next(prev_seq: Option<u64>) -> Option<(Arc<Pending>, u64)> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(seq) = prev_seq {
-        if let Some(pos) = queue.in_flight.iter().position(|(_, s, _)| *s == seq) {
-            queue.in_flight.swap_remove(pos);
+        if let Some(pos) = queue.in_flight.iter().position(|(_, s, _, _)| *s == seq) {
+            let (_, _, _, was_early) = queue.in_flight.swap_remove(pos);
+            if was_early && queue.early_cap.is_some() && !queue.early.is_empty() {
+                AVAILABLE.notify_one();
+            }
         } else if !try_reserve_live_worker() {
             // Previous claim was abandoned while this thread was stalled and no open
             // capacity slot remains; retire this surplus worker cleanly.
@@ -1331,10 +1609,18 @@ fn next(prev_seq: Option<u64>) -> Option<(Arc<Pending>, u64)> {
             TOTAL_WORKERS.fetch_sub(1, Ordering::AcqRel);
             return None;
         }
-        if let Some(job) = queue.pop() {
-            return Some(job);
+        match queue.pop_at(Instant::now()) {
+            PopResult::Job(p, seq) => return Some((p, seq)),
+            PopResult::EarlyCapped(wait_for) => {
+                queue = AVAILABLE
+                    .wait_timeout(queue, wait_for)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+            }
+            PopResult::Empty => {
+                queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
+            }
         }
-        queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
     }
 }
 
@@ -1839,8 +2125,41 @@ mod tests {
     }
 
     #[test]
+    fn parse_warm_after_and_drop_options() {
+        assert!(parse_warm_drop_on_timeout(None));
+        assert!(parse_warm_drop_on_timeout(Some("")));
+        assert!(parse_warm_drop_on_timeout(Some("1")));
+        assert!(!parse_warm_drop_on_timeout(Some("0")));
+        assert!(!parse_warm_drop_on_timeout(Some(" 0 ")));
+
+        assert_eq!(parse_warm_after_workers(None), None);
+        assert_eq!(parse_warm_after_workers(Some("")), None);
+        assert_eq!(parse_warm_after_workers(Some("   ")), None);
+        assert_eq!(parse_warm_after_workers(Some("0")), Some(0));
+        assert_eq!(parse_warm_after_workers(Some(" 2 ")), Some(2));
+        assert_eq!(parse_warm_after_workers(Some("-1")), None);
+        assert_eq!(parse_warm_after_workers(Some("abc")), None);
+
+        let default_win = Duration::from_secs(DEFAULT_WARM_AFTER_SECS);
+        assert_eq!(parse_warm_after_secs(None), default_win);
+        assert_eq!(parse_warm_after_secs(Some("")), default_win);
+        assert_eq!(parse_warm_after_secs(Some("0")), Duration::ZERO);
+        assert_eq!(parse_warm_after_secs(Some(" 15 ")), Duration::from_secs(15));
+        assert_eq!(parse_warm_after_secs(Some("-3")), default_win);
+        assert_eq!(parse_warm_after_secs(Some("bad")), default_win);
+    }
+
+    #[test]
     fn warm_batch_blocks_until_done_respects_timeout_abandons_hang_and_reuses_pending() {
         let _pool_guard = TEST_POOL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        let base_opts = |timeout: Duration| WarmOptions {
+            timeout,
+            progress_every: Duration::from_secs(1),
+            drop_on_timeout: true,
+            after_early_workers: None,
+            after_early_window: Duration::ZERO,
+        };
 
         // 1. Happy path: completes before timeout and retires boosted workers.
         let fast: Vec<Arc<Pending>> = (0..6)
@@ -1851,15 +2170,12 @@ mod tests {
                 Arc::new(p)
             })
             .collect();
-        let summary = warm_batch(
-            fast.clone(),
-            fast.len(),
-            Duration::from_secs(5),
-            Duration::from_secs(1),
-        );
+        let summary = warm_batch(fast.clone(), fast.len(), base_opts(Duration::from_secs(5)));
         assert!(!summary.timed_out);
         assert_eq!(summary.total, 6);
         assert_eq!(summary.remaining, 0);
+        assert_eq!(summary.dropped, 0);
+        assert_eq!(summary.in_flight, 0);
         assert_eq!(summary.failed, 6);
         let normal = normal_worker_count(logical_processors());
         let settle = Instant::now();
@@ -1870,7 +2186,8 @@ mod tests {
         }
         assert_eq!(LIVE_WORKERS.load(Ordering::Acquire), normal);
 
-        // 2. Timeout path: returns at timeout with remaining > 0; background finishes later.
+        // 2. Timeout path: returns at timeout with remaining > 0; already in-flight
+        //    item finishes in the background.
         let gate = Arc::new((Mutex::new(false), Condvar::new()));
         let mut slow = Pending::new(Vec::new(), None);
         slow.key = "boot-warm-timeout-test-000000001".to_owned();
@@ -1886,14 +2203,11 @@ mod tests {
             })
         });
         let slow = Arc::new(slow);
-        let summary = warm_batch(
-            vec![slow.clone()],
-            1,
-            Duration::from_millis(150),
-            Duration::from_secs(1),
-        );
+        let summary = warm_batch(vec![slow.clone()], 1, base_opts(Duration::from_millis(150)));
         assert!(summary.timed_out);
         assert_eq!(summary.remaining, 1);
+        assert_eq!(summary.in_flight, 1);
+        assert_eq!(summary.dropped, 0);
         *gate.0.lock().unwrap() = true;
         gate.1.notify_all();
         let wait_bg = Instant::now();
@@ -1928,14 +2242,10 @@ mod tests {
             })
         });
         let hung = Arc::new(hung);
-        let summary = warm_batch(
-            vec![hung.clone()],
-            1,
-            Duration::from_secs(5),
-            Duration::from_secs(1),
-        );
+        let summary = warm_batch(vec![hung.clone()], 1, base_opts(Duration::from_secs(5)));
         assert!(!summary.timed_out);
         assert_eq!(summary.remaining, 0);
+        assert_eq!(summary.dropped, 0);
         assert_eq!(summary.failed, 1);
         assert!(matches!(hung.made.get(), Some(None)));
 
@@ -1948,5 +2258,186 @@ mod tests {
         let other_g = Box::new(GraphicsState::default());
         let distinct = pending(vec![sh], Some(other_g));
         assert!(!Arc::ptr_eq(&distinct, &warmed));
+    }
+
+    #[test]
+    fn warm_batch_timeout_drops_unstarted_early_and_rebuilds_on_demand() {
+        let _pool_guard = TEST_POOL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let procs = logical_processors();
+        let warm_n = warm_worker_count(procs);
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let active = Arc::new(AtomicUsize::new(0));
+
+        struct Release(Arc<(Mutex<bool>, Condvar)>, Arc<AtomicUsize>);
+        impl Drop for Release {
+            fn drop(&mut self) {
+                *self.0.0.lock().unwrap() = true;
+                self.0.1.notify_all();
+                let start = Instant::now();
+                while self.1.load(Ordering::Acquire) > 0 && start.elapsed() < Duration::from_secs(5)
+                {
+                    std::thread::yield_now();
+                }
+            }
+        }
+        let _release = Release(gate.clone(), active.clone());
+
+        // Saturate every warm worker with a gated item, plus 4 extra un-started items.
+        let extra = 4usize;
+        let batch: Vec<Arc<Pending>> = (0..warm_n + extra)
+            .map(|i| {
+                let mut p = Pending::new(Vec::new(), None);
+                p.key = format!("boot-warm-drop-{i:026}");
+                p.make_hook = Some({
+                    let gate = gate.clone();
+                    let active = active.clone();
+                    Arc::new(move |_| {
+                        active.fetch_add(1, Ordering::AcqRel);
+                        let (lock, cv) = &*gate;
+                        let mut open = lock.lock().unwrap();
+                        let began = Instant::now();
+                        while !*open && began.elapsed() < Duration::from_secs(10) {
+                            open = cv.wait_timeout(open, Duration::from_millis(50)).unwrap().0;
+                        }
+                        active.fetch_sub(1, Ordering::AcqRel);
+                    })
+                });
+                Arc::new(p)
+            })
+            .collect();
+
+        let summary = warm_batch(
+            batch.clone(),
+            batch.len(),
+            WarmOptions {
+                timeout: Duration::from_millis(120),
+                progress_every: Duration::from_secs(1),
+                drop_on_timeout: true,
+                after_early_workers: None,
+                after_early_window: Duration::ZERO,
+            },
+        );
+        assert!(summary.timed_out);
+        assert_eq!(summary.dropped, extra);
+        assert_eq!(summary.in_flight, warm_n);
+        assert_eq!(summary.remaining, warm_n + extra);
+
+        // Release in-flight workers and confirm they finish while dropped items stay untouched.
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        let wait_inflight = Instant::now();
+        while active.load(Ordering::Acquire) > 0 && wait_inflight.elapsed() < Duration::from_secs(5)
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(80));
+
+        let dropped_items: Vec<&Arc<Pending>> = batch
+            .iter()
+            .filter(|p| p.test_attempts.load(Ordering::Acquire) == 0)
+            .collect();
+        assert_eq!(dropped_items.len(), extra);
+        for p in &dropped_items {
+            assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+            assert!(p.made.get().is_none());
+            assert!(!p.in_waiting.load(Ordering::Relaxed));
+        }
+
+        // Requesting a dropped item on demand builds it cleanly.
+        let target = dropped_items[0];
+        let _ = ready(target);
+        let wait_target = Instant::now();
+        while target.made.get().is_none() && wait_target.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(target.test_attempts.load(Ordering::Acquire), 1);
+        assert!(matches!(target.made.get(), Some(None)));
+    }
+
+    #[test]
+    fn early_cap_limits_early_without_blocking_requested_and_expires() {
+        // 1. Deterministic Queue::pop_at unit check.
+        let mut q = Queue::new();
+        let now = Instant::now();
+        q.early_cap = Some(EarlyCap {
+            max_workers: 1,
+            until: now + Duration::from_secs(10),
+        });
+        let e1 = Arc::new(Pending::new(Vec::new(), None));
+        let e2 = Arc::new(Pending::new(Vec::new(), None));
+        let r1 = Arc::new(Pending::new(Vec::new(), None));
+        assert_eq!(q.push(&e1, EARLY), Some(true));
+        assert_eq!(q.push(&e2, EARLY), Some(true));
+        assert_eq!(q.push(&r1, REQUESTED), Some(true));
+
+        // REQUESTED always pops first and is never throttled by early_cap.
+        match q.pop_at(now) {
+            PopResult::Job(p, _) => assert!(Arc::ptr_eq(&p, &r1)),
+            _ => panic!("expected REQUESTED job"),
+        }
+        // First EARLY pops (in_flight_early = 1 == max_workers).
+        match q.pop_at(now) {
+            PopResult::Job(p, _) => assert!(Arc::ptr_eq(&p, &e1)),
+            _ => panic!("expected first EARLY job"),
+        }
+        // Second EARLY is capped while within the grace window.
+        assert!(matches!(q.pop_at(now), PopResult::EarlyCapped(_)));
+        // Once the grace window elapses, early_cap clears and e2 pops.
+        match q.pop_at(now + Duration::from_secs(11)) {
+            PopResult::Job(p, _) => assert!(Arc::ptr_eq(&p, &e2)),
+            _ => panic!("expected second EARLY job after window"),
+        }
+        assert!(q.early_cap.is_none());
+
+        // 2. Live worker pool check: max_workers = 0 blocks EARLY until window expires,
+        //    while REQUESTED runs immediately and EARLY wakes up on expiry without new pushes.
+        let _pool_guard = TEST_POOL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(workers());
+        struct ClearCap;
+        impl Drop for ClearCap {
+            fn drop(&mut self) {
+                let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                queue.early_cap = None;
+                AVAILABLE.notify_all();
+            }
+        }
+        let _clear = ClearCap;
+        {
+            let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            queue.early_cap = Some(EarlyCap {
+                max_workers: 0,
+                until: Instant::now() + Duration::from_millis(200),
+            });
+            AVAILABLE.notify_all();
+        }
+
+        let mut early_job = Pending::new(Vec::new(), None);
+        early_job.key = "early-cap-live-early-00000000001".to_owned();
+        early_job.make_hook = Some(Arc::new(|_| {}));
+        let early_job = Arc::new(early_job);
+
+        let mut req_job = Pending::new(Vec::new(), None);
+        req_job.key = "early-cap-live-req-0000000000001".to_owned();
+        req_job.make_hook = Some(Arc::new(|_| {}));
+        let req_job = Arc::new(req_job);
+
+        start(&early_job, EARLY);
+        start(&req_job, REQUESTED);
+
+        // REQUESTED must finish well before the 200 ms early cap expires.
+        let wait_req = Instant::now();
+        while req_job.made.get().is_none() && wait_req.elapsed() < Duration::from_millis(120) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(matches!(req_job.made.get(), Some(None)));
+        assert_eq!(early_job.test_attempts.load(Ordering::Acquire), 0);
+
+        // Without pushing anything else, the worker wakes when the cap expires and runs early_job.
+        let wait_early = Instant::now();
+        while early_job.made.get().is_none() && wait_early.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(early_job.test_attempts.load(Ordering::Acquire), 1);
+        assert!(matches!(early_job.made.get(), Some(None)));
     }
 }
