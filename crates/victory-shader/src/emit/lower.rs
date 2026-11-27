@@ -75,6 +75,9 @@ pub(crate) struct Lowered {
     /// Whether the program uses wave operations.
     #[cfg(test)]
     pub wave_ops: bool,
+    /// Whether the program declares D3D12's early depth-stencil test.
+    #[cfg(test)]
+    pub early_depth: bool,
     /// Post-optimisation census (tests only).
     #[cfg(test)]
     pub census: super::bitcode::census::Census,
@@ -3377,6 +3380,16 @@ impl<'a> Lower<'a> {
         s.ordered = s.pixel && p.blocks.iter().flat_map(|b| &b.insts).any(sets_pops_packer);
         s.inputs = x.inputs.clone();
         s.outputs = x.outputs.clone();
+        // The console's early depth test, where it asks for one and the
+        // switch is on (`VICTORY_EARLY_DEPTH=1`).
+        if let StageIo::Ps {
+            db_shader_control, ..
+        } = &x.native.io
+            && super::early_depth_of(*db_shader_control, &s.outputs, super::early_depth())
+                == super::EarlyDepth::Given
+        {
+            s.flags |= flags::EARLY_DEPTH_STENCIL;
+        }
         // (the signatures stay whole while the program is lowered: rows of 16-bit values and
         // the like are found by the elements around them; what is left out goes at the end)
         let (drop_in, drop_out) = super::link::left_out(&x.inputs, &x.outputs);
@@ -4997,6 +5010,8 @@ impl<'a> Lower<'a> {
         #[cfg(test)]
         let wave_ops = self.s.flags & flags::WAVE_OPS != 0;
         #[cfg(test)]
+        let early_depth = self.s.flags & flags::EARLY_DEPTH_STENCIL != 0;
+        #[cfg(test)]
         let (dxil, census, all_priv_unnamed) = self.s.finish_with_census();
         #[cfg(not(test))]
         let dxil = self.s.finish();
@@ -5010,6 +5025,8 @@ impl<'a> Lower<'a> {
             nonuniform_handles,
             #[cfg(test)]
             wave_ops,
+            #[cfg(test)]
+            early_depth,
             #[cfg(test)]
             census,
             #[cfg(test)]
