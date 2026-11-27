@@ -93,6 +93,10 @@ pub(crate) struct Staging {
     /// a recorded upload copy (`VICTORY_TEXTURE_PARTIAL_MINLOD=1`). Taken at
     /// the submission whose copy carries those bytes ([`take_copied_clamps`]).
     pending_clamp: Mutex<Option<crate::partial_minlod::MipClamp>>,
+    /// The missing-interval signature of the last residency noted here and
+    /// the clamp it gave (`partial_minlod::missing_signature`): an unchanged
+    /// residency reuses it instead of analysing again.
+    residency_seen: Mutex<Option<(u64, crate::partial_minlod::MipClamp)>>,
 }
 
 thread_local! {
@@ -1278,6 +1282,21 @@ impl Staging {
             // Fully resident and nothing committed: drop any clamp an earlier
             // refresh left waiting for a copy.
             *self.pending_clamp.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *self.residency_seen.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            return;
+        }
+        // The same missing pages as the last refresh: the same clamp. Re-armed
+        // for the next copy as before (the commit finds it unchanged), without
+        // analysing, sampling or counting it again.
+        let signature = crate::partial_minlod::missing_signature(missing);
+        let seen = *self.residency_seen.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((seen_signature, clamp)) = seen
+            && seen_signature == signature
+        {
+            crate::partial_minlod::RESIDENCY_REUSED
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            *self.pending_clamp.lock().unwrap_or_else(|e| e.into_inner()) =
+                (clamp.is_clamped() || was_clamped).then_some(clamp);
             return;
         }
         let ranges =
@@ -1304,6 +1323,8 @@ impl Staging {
         // the copy that carries the newly mapped mips has run.
         *self.pending_clamp.lock().unwrap_or_else(|e| e.into_inner()) =
             (analysis.clamp.is_clamped() || was_clamped).then_some(analysis.clamp);
+        *self.residency_seen.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((signature, analysis.clamp));
     }
 
     fn refresh_timed(&self) -> usize {
@@ -1735,15 +1756,22 @@ pub(crate) fn is_staged(resource: This) -> bool {
     map.as_ref().is_some_and(|map| map.contains_key(&(resource as usize)))
 }
 
-/// The bytes of a title texture's memory, and whether all of it is mapped,
-/// if the texture has been staged for upload.
+/// The bytes of a title texture's memory, and whether all of the memory its
+/// staging reads is mapped, if the texture has been staged for upload.
+/// Whole is judged over the retained prefix (`staging_layout`, cropped by
+/// `VICTORY_TEXTURE_DROP_MIPS`), the bytes a refresh reads and the queue
+/// measures (`resource::placed_retained_bytes`): judged over all of the
+/// title's bytes, a texture whose only unmapped pages lie in dropped mips was
+/// never whole, and with `VICTORY_TEXTURE_PARTIAL_RETRY=8` the heap pass
+/// staged, detiled and uploaded it again every 8 frames for the rest of the
+/// run (ge-meeyao-blackfix2-walk-r1: 121,683 such uploads a minute in the
+/// static cell). The byte count stays the title's, the budget it was.
 pub(crate) fn staged(resource: This) -> Option<(u64, bool)> {
     let s = {
         let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
         map.as_ref()?.get(&(resource as usize))?.clone()
     };
-    let size = s.title_bytes;
-    Some((size as u64, committed(s.memory, size)))
+    Some((s.title_bytes as u64, committed(s.memory, s.layout.size as usize)))
 }
 
 /// Whether `[at, at + len)` is committed memory (streamed textures may be
@@ -1837,6 +1865,42 @@ fn committed_by_query(at: *const u8, len: usize) -> bool {
     true
 }
 
+/// `VICTORY_MAPPED_BY_PAGE=1`: [`mapped_bytes`] counts by page, not by block.
+fn by_page() -> bool {
+    static BY_PAGE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *BY_PAGE.get_or_init(|| std::env::var_os("VICTORY_MAPPED_BY_PAGE").is_some_and(|v| v == "1"))
+}
+
+/// [`mapped_bytes`] with the set of 64 KiB blocks it found mapped
+/// ([`crate::texture_retry::ResidencySig`]), from the same walk. Under
+/// `VICTORY_COMMITTED_QUERY=1` or `VICTORY_MAPPED_BY_PAGE=1` the set is not
+/// taken (`set == 0`: compared by byte count alone).
+pub(crate) fn mapped_signature(at: *const u8, len: usize) -> crate::texture_retry::ResidencySig {
+    use crate::texture_retry::{ResidencySig, ResidencySigBuilder};
+    if len == 0 {
+        return ResidencySig::default();
+    }
+    let start = at as usize;
+    let end = start.saturating_add(len);
+    if !committed(at, 1) && !committed((end - 1) as *const u8, 1) {
+        return ResidencySig::default();
+    }
+    if by_query() || by_page() {
+        return ResidencySig { mapped: mapped_bytes(at, len), set: 0 };
+    }
+    const BLOCK: usize = 64 << 10;
+    let mut sig = ResidencySigBuilder::default();
+    let first = start & !(BLOCK - 1);
+    let mut block = first;
+    while block < end {
+        let (lo, hi) = (block.max(start), block.saturating_add(BLOCK).min(end));
+        let present = readable(lo, 1, true).0 == 1;
+        sig.block(((block - first) / BLOCK) as u64, (hi - lo) as u64, present);
+        block = block.saturating_add(BLOCK);
+    }
+    sig.finish()
+}
+
 /// How many bytes of `[at, at + len)` are committed memory: all of a
 /// texture that is there, some of one streaming in (its smaller mips lie
 /// at the start of its memory, and their pages are mapped first), none of
@@ -1854,8 +1918,7 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
         return 0;
     }
     if !by_query() {
-        static BY_PAGE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *BY_PAGE.get_or_init(|| std::env::var_os("VICTORY_MAPPED_BY_PAGE").is_some_and(|v| v == "1")) {
+        if by_page() {
             // By page, without the walk: whole pages, cut to the range.
             let (there, _) = readable(start, len, false);
             return (there as u64 * 4096).min(len as u64);
@@ -2053,6 +2116,7 @@ fn staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<Staging>> {
         host_copy,
         meta,
         pending_clamp: Mutex::new(None),
+        residency_seen: Mutex::new(None),
     });
     map.insert(resource as usize, s.clone());
     Some(s)

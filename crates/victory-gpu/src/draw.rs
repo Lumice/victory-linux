@@ -2677,16 +2677,29 @@ impl State {
                     );
                 }
             }
-            let mut partly: Option<(u64, u64, bool)> = None;
+            // (mapped, block set, content print, same-mapped reupload)
+            let mut partly: Option<(u64, u64, u64, bool)> = None;
+            let retry_frames = crate::texture_retry::partial_retry();
             if let Some((View::Placed(false, resource, desc), _)) = &record {
                 let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-                let retry_frames = crate::texture_retry::partial_retry();
                 let len = if retry_frames > 0 || crate::partial_minlod::enabled() {
                     crate::resource::placed_retained_bytes(resource).unwrap_or(1)
                 } else {
                     crate::resource::placed_bytes(resource).unwrap_or(1)
                 };
-                let mapped = crate::texture::mapped_bytes(address as *const u8, len as usize);
+                // With `VICTORY_TEXTURE_PARTIAL_RETRY > 0` a partly-mapped
+                // texture is uploaded again only when its mapped block set
+                // changes (`texture_retry::residency_change`): more blocks, or
+                // as many but others. Without it, by byte count, as before.
+                let sig = if retry_frames > 0 {
+                    crate::texture::mapped_signature(address as *const u8, len as usize)
+                } else {
+                    crate::texture_retry::ResidencySig {
+                        mapped: crate::texture::mapped_bytes(address as *const u8, len as usize),
+                        set: 0,
+                    }
+                };
+                let mapped = sig.mapped;
                 if mapped == 0 {
                     HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
                     // Streamed out: what the slot showed is let go.
@@ -2695,10 +2708,23 @@ impl State {
                     continue;
                 }
                 if mapped < len {
-                    let prev_mapped = host.texture_slot_mapped(index);
-                    if mapped <= prev_mapped {
+                    use crate::texture_retry::{ResidencyChange, ResidencySig, residency_change};
+                    let part = host.texture_slot_part(index);
+                    let prev = ResidencySig {
+                        mapped: part.mapped,
+                        set: if retry_frames > 0 { part.set } else { 0 },
+                    };
+                    let change = residency_change(prev, sig);
+                    if change == ResidencyChange::Moved {
+                        crate::texture_retry::QUEUE_PARTIAL_MOVED.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if !change.uploads() {
+                        if change == ResidencyChange::Shrank && retry_frames > 0 {
+                            crate::texture_retry::QUEUE_PARTIAL_SHRANK
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
                         let (looks, prev_print, part_reuploads) =
-                            host.texture_slot_partial_state(index);
+                            (part.looks, part.print, part.reuploads);
                         let content_changed = if prev_print != 0
                             && crate::texture_retry::should_recheck_partial_content(
                                 looks,
@@ -2713,7 +2739,9 @@ impl State {
                         if let Some(new_print) = content_changed {
                             crate::texture_retry::QUEUE_PARTIAL_REUPLOAD_SAME_MAPPED
                                 .fetch_add(1, Ordering::Relaxed);
-                            partly = Some((mapped, new_print, true));
+                            // Keep the recorded (larger, on Shrank) residency.
+                            let kept = if change == ResidencyChange::Shrank { prev } else { sig };
+                            partly = Some((kept.mapped.max(mapped), kept.set, new_print, true));
                         } else {
                             HEAP_TEXTURES_PARTLY[0].fetch_add(1, Ordering::Relaxed);
                             let page0 = if retry_frames > 0 {
@@ -2747,7 +2775,7 @@ impl State {
                         } else {
                             0
                         };
-                        partly = Some((mapped, print, false));
+                        partly = Some((mapped, sig.set, print, false));
                     }
                 }
             }
@@ -2886,12 +2914,31 @@ impl State {
             // then on as a slot with nothing new (a placed texture: until
             // more of it is mapped; a texture object at an address the
             // title mapped: again in 120 frames, as before).
-            let obj_retry = crate::texture_retry::object_partial_retry_delay(
-                crate::texture_retry::partial_retry(),
-            );
+            // A `!whole` texture object (or a placed texture whole by the
+            // queue's measure that its staging still finds partly mapped)
+            // backs off: `retry_frames`, doubling per try, up to 120 frames.
             let again = match partly {
-                Some((mapped, print, same_mapped)) => Some((frame + 1, mapped, print, same_mapped)),
-                None => (!whole).then_some((frame + obj_retry, 0, 0, false)),
+                Some((mapped, set, print, same_mapped)) => Some(crate::descriptor::host::PartUpload {
+                    due: frame + 1,
+                    mapped,
+                    set,
+                    print,
+                    same_mapped,
+                    object: false,
+                }),
+                None if !whole => {
+                    let tries = host.texture_slot_part(index).obj_tries;
+                    let wait = crate::texture_retry::object_partial_retry_backoff(retry_frames, tries);
+                    if retry_frames > 0 && wait > retry_frames {
+                        crate::texture_retry::OBJECT_PARTIAL_BACKED_OFF.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Some(crate::descriptor::host::PartUpload {
+                        due: frame + wait,
+                        object: true,
+                        ..Default::default()
+                    })
+                }
+                None => None,
             };
             if again.is_some() {
                 HEAP_TEXTURES_PARTLY[1].fetch_add(1, Ordering::Relaxed);

@@ -209,6 +209,26 @@ pub(crate) struct ClampAnalysis {
     pub(crate) missing_64k_tiles: u32,
 }
 
+/// Signature of a refresh's missing intervals (never 0): two refreshes of the
+/// same staging with equal signatures have the same residency, so the clamp
+/// analysis of the first stands for the second.
+pub(crate) fn missing_signature(missing: &[(u64, u64)]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ missing.len() as u64;
+    for &(start, end) in missing {
+        for v in [start, end] {
+            h ^= v;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            h ^= h >> 29;
+        }
+    }
+    h | 1
+}
+
+/// Refreshes whose missing intervals matched the previous refresh of the same
+/// staging buffer: the previous clamp analysis was reused (no re-analysis, no
+/// residency sample, not counted as a clamped refresh).
+pub(crate) static RESIDENCY_REUSED: AtomicU64 = AtomicU64::new(0);
+
 /// Byte ranges `(start, end)` within slice 0 of `layout` for each host mip
 /// `0..host_mips` (where host mip `h` reads layout mip `first_mip + h`).
 ///
@@ -775,6 +795,21 @@ pub(crate) fn log_widened_sample(address: u64, new_clamp: MipClamp, ready_fence:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_signature_changes_only_with_residency() {
+        let a = [(0u64, 65536u64), (131072, 196608)];
+        assert_eq!(missing_signature(&a), missing_signature(&a.clone()));
+        assert_ne!(missing_signature(&a), 0);
+        assert_ne!(missing_signature(&[]), 0);
+        assert_ne!(missing_signature(&a), missing_signature(&[]));
+        // A page arrives: the interval list shrinks.
+        assert_ne!(missing_signature(&a), missing_signature(&a[..1]));
+        // Same count of missing bytes, other pages.
+        assert_ne!(missing_signature(&a), missing_signature(&[(65536, 131072), (131072, 196608)]));
+        // Swapped endpoints are not the same residency.
+        assert_ne!(missing_signature(&[(1, 2)]), missing_signature(&[(2, 1)]));
+    }
     use victory_formats::texture::{Desc, Dimension, Swizzle};
 
     fn make_2d_layout(width: u32, height: u32, mips: u32, depth: u32, swizzle: Swizzle) -> Layout {

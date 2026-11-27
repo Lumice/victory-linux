@@ -762,6 +762,41 @@ struct Waiting {
     /// `mapped` last grew (`VICTORY_TEXTURE_PARTIAL_RETRY > 0`).
     part_print: u64,
     part_reuploads: u8,
+    /// Hash of which 64 KiB blocks were mapped at the last partial upload
+    /// (`texture_retry::ResidencySig::set`; 0: compared by `mapped` alone).
+    part_set: u64,
+    /// `!whole` texture-object uploads in a row since the slot was written
+    /// (`texture_retry::object_partial_retry_backoff`).
+    obj_tries: u8,
+}
+
+/// What a pass did at a slot it uploaded without all of its memory there
+/// ([`HostHeap::texture_slot_done_printed`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PartUpload {
+    /// Looked at again from this frame.
+    pub(crate) due: u64,
+    /// Bytes mapped at this upload (0 for a texture object: recorded as 1).
+    pub(crate) mapped: u64,
+    /// Which blocks were mapped (`texture_retry::ResidencySig::set`; 0: none taken).
+    pub(crate) set: u64,
+    /// Content fingerprint of the mapped part (0: none).
+    pub(crate) print: u64,
+    /// A same-mapped content-change reupload (bounded per residency).
+    pub(crate) same_mapped: bool,
+    /// A `!whole` texture object (not a placed texture): counts a try.
+    pub(crate) object: bool,
+}
+
+/// What the queue knows of a partly-uploaded slot ([`HostHeap::texture_slot_part`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PartState {
+    pub(crate) looks: u8,
+    pub(crate) mapped: u64,
+    pub(crate) set: u64,
+    pub(crate) print: u64,
+    pub(crate) reuploads: u8,
+    pub(crate) obj_tries: u8,
 }
 
 thread_local! {
@@ -804,6 +839,8 @@ impl TextureQueue {
                 checked: (0, 0, 0, 0, 0),
                 part_print: 0,
                 part_reuploads: 0,
+                part_set: 0,
+                obj_tries: 0,
             },
         );
     }
@@ -912,36 +949,36 @@ impl TextureQueue {
     /// not all of it: looked at again from frame `due`.
     #[cfg_attr(not(test), allow(dead_code))]
     fn partly(&mut self, index: u32, write: u64, due: u64, mapped: u64) {
-        self.partly_printed(index, write, due, mapped, 0, false);
+        self.partly_printed(index, write, PartUpload { due, mapped, ..PartUpload::default() });
     }
 
-    /// Like [`Self::partly`], also recording a content fingerprint (`part_print`)
-    /// and bounded same-mapped reupload counter.
-    fn partly_printed(
-        &mut self,
-        index: u32,
-        write: u64,
-        due: u64,
-        mapped: u64,
-        part_print: u64,
-        same_mapped_reupload: bool,
-    ) {
+    /// Like [`Self::partly`], also recording the residency signature
+    /// (`part_set`), a content fingerprint (`part_print`), the bounded
+    /// same-mapped reupload counter and the texture-object try counter.
+    fn partly_printed(&mut self, index: u32, write: u64, up: PartUpload) {
         if let Some(w) = self.same(index, write) {
-            let new_mapped = mapped.max(1);
-            if same_mapped_reupload {
+            let new_mapped = up.mapped.max(1);
+            if up.same_mapped {
                 w.part_reuploads = w.part_reuploads.saturating_add(1);
-            } else if new_mapped > w.mapped {
+            } else if new_mapped > w.mapped || (up.set != 0 && up.set != w.part_set) {
                 w.part_reuploads = 0;
             }
-            (w.due, w.looks, w.mapped, w.part_print) = (due, 0, new_mapped, part_print);
+            w.obj_tries = if up.object { w.obj_tries.saturating_add(1) } else { 0 };
+            (w.due, w.looks, w.mapped, w.part_print, w.part_set) =
+                (up.due, 0, new_mapped, up.print, up.set);
         }
     }
 
-    /// Returns `(looks, part_print, part_reuploads)` for partial slot `index`.
-    fn partial_state(&self, index: u32) -> (u8, u64, u8) {
-        self.slots
-            .get(&index)
-            .map_or((0, 0, 0), |w| (w.looks, w.part_print, w.part_reuploads))
+    /// What the queue knows of partial slot `index`.
+    fn part(&self, index: u32) -> PartState {
+        self.slots.get(&index).map_or_else(PartState::default, |w| PartState {
+            looks: w.looks,
+            mapped: w.mapped,
+            set: w.part_set,
+            print: w.part_print,
+            reuploads: w.part_reuploads,
+            obj_tries: w.obj_tries,
+        })
     }
 
     /// Slot `index` was uploaded whole from memory `at` (address, bytes)
@@ -951,7 +988,8 @@ impl TextureQueue {
     #[allow(clippy::too_many_arguments)]
     fn recheck(&mut self, index: u32, write: u64, due: u64, at: (u64, u64), print: u64, looks: u8, uploaded: u64) {
         if let Some(w) = self.same(index, write) {
-            (w.due, w.looks, w.mapped, w.part_print, w.part_reuploads) = (due, 1, 0, 0, 0);
+            (w.due, w.looks, w.mapped, w.part_print, w.part_reuploads, w.part_set, w.obj_tries) =
+                (due, 1, 0, 0, 0, 0, 0);
             w.checked = (at.0, at.1, print, looks, uploaded);
         }
     }
@@ -981,12 +1019,15 @@ impl TextureQueue {
                 checked: (0, 0, 0, 0, 0),
                 part_print: 0,
                 part_reuploads: 0,
+                part_set: 0,
+                obj_tries: 0,
             },
         );
     }
 
     /// Bytes of slot `index`'s memory that were mapped at its last upload
     /// (0: not uploaded, or all of it was).
+    #[cfg_attr(not(test), allow(dead_code))]
     fn mapped(&self, index: u32) -> u64 {
         self.slots.get(&index).map_or(0, |w| w.mapped)
     }
@@ -2136,22 +2177,19 @@ impl HostHeap {
     /// that many bytes of its memory there, not all), or not until the
     /// slot is written again.
     pub(crate) fn texture_slot_done(&self, index: u32, write: u64, again: Option<(u64, u64)>) {
-        self.texture_slot_done_printed(index, write, again.map(|(due, mapped)| (due, mapped, 0, false)));
+        self.texture_slot_done_printed(
+            index,
+            write,
+            again.map(|(due, mapped)| PartUpload { due, mapped, ..PartUpload::default() }),
+        );
     }
 
-    /// Like [`Self::texture_slot_done`], carrying an optional partial-upload
-    /// content fingerprint and whether this upload was a same-mapped reupload.
-    pub(crate) fn texture_slot_done_printed(
-        &self,
-        index: u32,
-        write: u64,
-        again: Option<(u64, u64, u64, bool)>,
-    ) {
+    /// Like [`Self::texture_slot_done`], carrying what the partial upload
+    /// saw ([`PartUpload`]).
+    pub(crate) fn texture_slot_done_printed(&self, index: u32, write: u64, again: Option<PartUpload>) {
         let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
         match again {
-            Some((frame, mapped, print, same_mapped)) => {
-                textures.partly_printed(index, write, frame, mapped, print, same_mapped);
-            }
+            Some(up) => textures.partly_printed(index, write, up),
             None => textures.done(index, write),
         }
     }
@@ -2192,12 +2230,9 @@ impl HostHeap {
         textures.later_at(index, write, due);
     }
 
-    /// Returns `(looks, part_print, part_reuploads)` for partial slot `index`.
-    pub(crate) fn texture_slot_partial_state(&self, index: u32) -> (u8, u64, u8) {
-        self.textures
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .partial_state(index)
+    /// What the queue knows of partial slot `index` ([`PartState`]).
+    pub(crate) fn texture_slot_part(&self, index: u32) -> PartState {
+        self.textures.lock().unwrap_or_else(|e| e.into_inner()).part(index)
     }
 
     /// See [`TextureQueue::hold`]. When `VICTORY_KEEP_SHOWN > 0` and the slot
@@ -2231,12 +2266,6 @@ impl HostHeap {
     /// See [`TextureQueue::room`].
     pub(crate) fn texture_slots_room(&self, frame: u64) -> usize {
         self.textures.lock().unwrap_or_else(|e| e.into_inner()).room(frame)
-    }
-
-    /// Bytes of title slot `index`'s memory that were mapped when it was
-    /// last uploaded in part (0: not uploaded, or whole).
-    pub(crate) fn texture_slot_mapped(&self, index: u32) -> u64 {
-        self.textures.lock().unwrap_or_else(|e| e.into_inner()).mapped(index)
     }
 
     /// Takes the ranges of title memory the runtime mapped, unmapped or
@@ -4998,6 +5027,41 @@ mod tests {
     /// slot whose memory is not there is looked at again after
     /// 1, 2, 4 frames up to the limit; and what the pass reports about a
     /// slot written again meanwhile is dropped.
+    /// A partial upload records its residency signature and texture-object
+    /// tries; a slot written again forgets them; a same-mapped reupload is
+    /// counted, a moved block set resets that count.
+    #[test]
+    fn the_texture_queue_keeps_a_partial_slots_residency() {
+        let mut q = TextureQueue::default();
+        q.written(7, 1, 0, false);
+        let w = q.due(1, 8)[0].1;
+        let up = PartUpload { due: 2, mapped: 4096, set: 0xa1, print: 0x33, ..PartUpload::default() };
+        q.partly_printed(7, w, up);
+        let part = q.part(7);
+        assert_eq!((part.mapped, part.set, part.print, part.looks), (4096, 0xa1, 0x33, 0));
+        assert_eq!((part.reuploads, part.obj_tries), (0, 0));
+        q.partly_printed(7, w, PartUpload { same_mapped: true, ..up });
+        assert_eq!(q.part(7).reuploads, 1);
+        // Other blocks at the same count: a real residency change.
+        q.partly_printed(7, w, PartUpload { set: 0xb3, ..up });
+        assert_eq!((q.part(7).reuploads, q.part(7).set), (0, 0xb3));
+        // Texture-object tries count up, and a placed upload resets them.
+        let object = PartUpload { due: 10, object: true, ..PartUpload::default() };
+        q.partly_printed(7, w, object);
+        q.partly_printed(7, w, object);
+        assert_eq!((q.part(7).obj_tries, q.part(7).mapped), (2, 1));
+        q.partly_printed(7, w, up);
+        assert_eq!(q.part(7).obj_tries, 0);
+        // Written again: nothing of the old residency is kept.
+        q.written(7, 3, 0, false);
+        assert_eq!(q.part(7), PartState::default());
+        // Memory remapped under it: the same.
+        let w = q.due(3, 8)[0].1;
+        q.partly_printed(7, w, up);
+        q.changed(7, 4, 5);
+        assert_eq!(q.part(7), PartState::default());
+    }
+
     #[test]
     fn the_texture_queue_serves_the_newest_writes_first() {
         let mut q = TextureQueue::default();

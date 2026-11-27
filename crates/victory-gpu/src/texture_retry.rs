@@ -14,7 +14,9 @@
 //!   from 30 frames down to `<frames>` (and down to `min(<frames>, 2)` while
 //!   never detiled or missing page 0), caps `heap_textures` backoff for
 //!   page-0-missing placed textures at `<frames>`, and lowers `!whole` texture
-//!   object retry from 120 frames to `<frames>`.
+//!   object retry from 120 frames to `<frames>`, doubling per try back up to
+//!   120. Placed partial slots are uploaded again only when their mapped
+//!   64 KiB block set changes ([`ResidencySig`]).
 
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicU64;
@@ -111,7 +113,9 @@ pub(crate) struct QueueRetryDecision {
 ///   `retry_frames.min(4).max(1)` while page 0 is missing) for a bounded number
 ///   of looks (`QUEUE_FAST_LOOKS_PAGE0` / `QUEUE_FAST_LOOKS_NO_PAGE0`) so
 ///   streaming textures catch late-arriving pages quickly, then relaxes back to
-///   `most` so permanently sparse textures do not hammer `heap_worker`.
+///   `most` so permanently sparse textures do not hammer `heap_worker`, and
+///   after [`QUEUE_SETTLED_AFTER`] more looks to `most *`
+///   [`QUEUE_SETTLED_MOST_MULT`].
 pub(crate) fn queue_partial_retry_decision(
     looks: u8,
     most: u64,
@@ -146,8 +150,15 @@ pub(crate) fn queue_partial_retry_decision(
             relaxed_now: false,
         }
     } else {
+        // Settled: no residency change for many looks. The runtime's own
+        // mapping changes reset the slot, so look less often still.
+        let cap = if looks >= fast_limit.saturating_add(QUEUE_SETTLED_AFTER) {
+            cap_most.saturating_mul(QUEUE_SETTLED_MOST_MULT)
+        } else {
+            cap_most
+        };
         QueueRetryDecision {
-            wait: legacy_wait,
+            wait: exp.min(cap),
             is_fast: false,
             relaxed_now: looks == fast_limit && legacy_wait > fast_cap,
         }
@@ -170,14 +181,126 @@ pub(crate) const fn should_recheck_partial_content(
         && matches!(looks, 1 | 3 | 6)
 }
 
-/// Retry delay (in frames) for `!whole` texture objects in `heap_textures`.
-pub(crate) const fn object_partial_retry_delay(retry_frames: u64) -> u64 {
-    if retry_frames == 0 {
-        LEGACY_OBJECT_PARTIAL_RETRY_FRAMES
-    } else {
-        retry_frames
+/// Looks after the fast window during which a still-partial `TextureQueue`
+/// slot keeps the legacy `most` cap, before the settled cap applies.
+pub(crate) const QUEUE_SETTLED_AFTER: u8 = 4;
+/// Settled backoff cap for a partial slot whose residency has not changed for
+/// many looks, as a multiple of `most` (about four seconds of frames). The
+/// runtime reports every mapping change it makes (`descriptor::host::remapped`
+/// resets the slot), so these looks only catch what it does not report.
+pub(crate) const QUEUE_SETTLED_MOST_MULT: u64 = 4;
+
+/// The mapped part of a partly-mapped texture, as seen by the 64 KiB block
+/// walk of `texture::mapped_bytes`: the bytes mapped and an order-dependent
+/// hash of which blocks are mapped (`set`, never 0 when `mapped > 0`).
+///
+/// Two signatures with the same `mapped` and a different `set` mean pages were
+/// mapped in place of others; a byte count alone misses that.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ResidencySig {
+    pub(crate) mapped: u64,
+    pub(crate) set: u64,
+}
+
+/// Builds a [`ResidencySig`] one block at a time, in address order.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ResidencySigBuilder {
+    mapped: u64,
+    hash: u64,
+}
+
+impl ResidencySigBuilder {
+    /// Block number `index` (from the texture's first block) covering `bytes`
+    /// of the texture's range, mapped or not.
+    pub(crate) fn block(&mut self, index: u64, bytes: u64, present: bool) {
+        if !present {
+            return;
+        }
+        self.mapped += bytes;
+        // splitmix64 step over the present block numbers.
+        let mut z = (self.hash ^ index).wrapping_add(0x9e37_79b9_7f4a_7c15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        self.hash = z ^ (z >> 31);
+    }
+
+    pub(crate) fn finish(self) -> ResidencySig {
+        ResidencySig {
+            mapped: self.mapped,
+            set: if self.mapped == 0 { 0 } else { self.hash | 1 },
+        }
     }
 }
+
+/// What changed between the residency recorded at a partly-mapped slot's last
+/// upload (`prev`) and now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ResidencyChange {
+    /// Never uploaded in part (`prev.mapped == 0`): upload.
+    First,
+    /// More bytes mapped than at the last upload: upload.
+    Grew,
+    /// As many bytes mapped, but other blocks (pages mapped in place of
+    /// others): upload.
+    Moved,
+    /// Fewer bytes mapped: the host copy keeps what it had (better than
+    /// zeros); no upload, and the recorded residency stays the larger one so
+    /// pages that come back do not upload again.
+    Shrank,
+    /// The same blocks: nothing new to upload.
+    Same,
+}
+
+impl ResidencyChange {
+    /// Whether the slot's texture should be uploaded again.
+    pub(crate) const fn uploads(self) -> bool {
+        matches!(self, Self::First | Self::Grew | Self::Moved)
+    }
+}
+
+/// Compares a partly-mapped slot's residency with the one at its last upload.
+/// `prev.set == 0` with `prev.mapped > 0` is a slot recorded by byte count
+/// alone: an equal count is then `Same`.
+pub(crate) const fn residency_change(prev: ResidencySig, now: ResidencySig) -> ResidencyChange {
+    if prev.mapped == 0 {
+        ResidencyChange::First
+    } else if now.mapped > prev.mapped {
+        ResidencyChange::Grew
+    } else if now.mapped < prev.mapped {
+        ResidencyChange::Shrank
+    } else if prev.set != 0 && now.set != prev.set {
+        ResidencyChange::Moved
+    } else {
+        ResidencyChange::Same
+    }
+}
+
+/// Retry delay (in frames) for a `!whole` texture object in `heap_textures`
+/// after `tries` partial uploads in a row with no slot write in between:
+/// `retry_frames`, doubling with each try, up to the legacy 120 frames.
+/// `retry_frames == 0`: the legacy 120 frames.
+pub(crate) const fn object_partial_retry_backoff(retry_frames: u64, tries: u8) -> u64 {
+    if retry_frames == 0 {
+        return LEGACY_OBJECT_PARTIAL_RETRY_FRAMES;
+    }
+    let shift = if tries > 8 { 8 } else { tries as u32 };
+    let wait = retry_frames << shift;
+    if wait > LEGACY_OBJECT_PARTIAL_RETRY_FRAMES {
+        LEGACY_OBJECT_PARTIAL_RETRY_FRAMES
+    } else {
+        wait
+    }
+}
+
+/// Partial slots whose mapped byte count stayed the same while other blocks
+/// were mapped (`ResidencyChange::Moved`), uploaded again.
+pub(crate) static QUEUE_PARTIAL_MOVED: AtomicU64 = AtomicU64::new(0);
+/// Looks at partial slots that found fewer bytes mapped than at the last
+/// upload (`ResidencyChange::Shrank`): not uploaded.
+pub(crate) static QUEUE_PARTIAL_SHRANK: AtomicU64 = AtomicU64::new(0);
+/// `!whole` texture-object retries scheduled later than `retry_frames`
+/// because of [`object_partial_retry_backoff`].
+pub(crate) static OBJECT_PARTIAL_BACKED_OFF: AtomicU64 = AtomicU64::new(0);
 
 /// Counters since start for `VICTORY_TEXTURE_NO_WAIT_MAPPED=1`:
 /// `[rescued_non_zero, still_all_zero]`.
@@ -291,8 +414,102 @@ mod tests {
             QueueRetryDecision { wait: 4, is_fast: false, relaxed_now: false }
         );
 
-        assert_eq!(object_partial_retry_delay(0), 120);
-        assert_eq!(object_partial_retry_delay(8), 8);
+        assert_eq!(object_partial_retry_backoff(0, 0), 120);
+        assert_eq!(object_partial_retry_backoff(8, 0), 8);
+    }
+
+    fn sig(blocks: &[bool]) -> ResidencySig {
+        let mut b = ResidencySigBuilder::default();
+        for (i, &present) in blocks.iter().enumerate() {
+            b.block(i as u64, 64 << 10, present);
+        }
+        b.finish()
+    }
+
+    #[test]
+    fn residency_signature_tracks_the_mapped_block_set() {
+        // Nothing mapped: an empty signature.
+        assert_eq!(sig(&[false, false]), ResidencySig::default());
+        let a = sig(&[true, true, false, false]);
+        assert_eq!(a.mapped, 128 << 10);
+        assert_ne!(a.set, 0);
+        // The same blocks: the same signature, every time.
+        assert_eq!(a, sig(&[true, true, false, false]));
+        // As many bytes, other blocks: same count, another set.
+        let b = sig(&[true, false, true, false]);
+        assert_eq!(b.mapped, a.mapped);
+        assert_ne!(b.set, a.set);
+        let c = sig(&[false, true, true, false]);
+        assert_ne!(c.set, a.set);
+        assert_ne!(c.set, b.set);
+        // A short last block counts its own bytes.
+        let mut short = ResidencySigBuilder::default();
+        short.block(0, 64 << 10, true);
+        short.block(1, 4096, true);
+        assert_eq!(short.finish().mapped, (64 << 10) + 4096);
+    }
+
+    #[test]
+    fn partial_slot_uploads_only_on_new_residency() {
+        let two = sig(&[true, true, false, false]);
+        let three = sig(&[true, true, true, false]);
+        let moved = sig(&[true, false, true, false]);
+        let one = sig(&[true, false, false, false]);
+        // Never uploaded in part.
+        assert_eq!(residency_change(ResidencySig::default(), two), ResidencyChange::First);
+        // The static scene: the same pages look after look, no upload.
+        assert_eq!(residency_change(two, two), ResidencyChange::Same);
+        assert!(!residency_change(two, two).uploads());
+        // Pages arrive: upload.
+        assert_eq!(residency_change(two, three), ResidencyChange::Grew);
+        assert!(residency_change(two, three).uploads());
+        // Pages mapped in place of others: upload, though the count is the same.
+        assert_eq!(residency_change(two, moved), ResidencyChange::Moved);
+        assert!(residency_change(two, moved).uploads());
+        // Pages leave: keep the host copy, no upload.
+        assert_eq!(residency_change(three, one), ResidencyChange::Shrank);
+        assert!(!residency_change(three, one).uploads());
+        // Recorded by byte count alone (no set): equal count is unchanged.
+        let counted = ResidencySig { mapped: two.mapped, set: 0 };
+        assert_eq!(residency_change(counted, moved), ResidencyChange::Same);
+        assert_eq!(residency_change(counted, three), ResidencyChange::Grew);
+    }
+
+    #[test]
+    fn settled_partial_slots_back_off_past_most() {
+        let most = 40;
+        // Fast window, then `most` for QUEUE_SETTLED_AFTER looks, then 4x `most`.
+        let waits: Vec<u64> = (0..20u8)
+            .map(|looks| queue_partial_retry_decision(looks, most, true, 8).wait)
+            .collect();
+        assert_eq!(&waits[..8], &[1, 2, 4, 8, 8, 8, 8, 8]);
+        let settled_at = usize::from(QUEUE_FAST_LOOKS_PAGE0 + QUEUE_SETTLED_AFTER);
+        assert!(waits[8..settled_at].iter().all(|&w| w == most));
+        assert!(waits[settled_at..].iter().all(|&w| w == most * QUEUE_SETTLED_MOST_MULT));
+        // Never faster than the legacy backoff once out of the fast window.
+        for looks in QUEUE_FAST_LOOKS_PAGE0..40 {
+            let legacy = queue_partial_retry_decision(looks, most, true, 0).wait;
+            assert!(queue_partial_retry_decision(looks, most, true, 8).wait >= legacy);
+        }
+        // Page 0 missing: the same settling after its longer fast window.
+        let settled_no_page0 = QUEUE_FAST_LOOKS_NO_PAGE0 + QUEUE_SETTLED_AFTER;
+        assert_eq!(
+            queue_partial_retry_decision(settled_no_page0, most, false, 8).wait,
+            most * QUEUE_SETTLED_MOST_MULT
+        );
+        // Legacy (retry 0) is unchanged: capped at `most` forever.
+        assert_eq!(queue_partial_retry_decision(30, most, true, 0).wait, most);
+    }
+
+    #[test]
+    fn object_partial_retries_back_off_to_the_legacy_wait() {
+        assert_eq!(object_partial_retry_backoff(0, 0), LEGACY_OBJECT_PARTIAL_RETRY_FRAMES);
+        assert_eq!(object_partial_retry_backoff(0, 9), LEGACY_OBJECT_PARTIAL_RETRY_FRAMES);
+        let waits: Vec<u64> = (0..8).map(|t| object_partial_retry_backoff(8, t)).collect();
+        assert_eq!(waits, [8, 16, 32, 64, 120, 120, 120, 120]);
+        assert_eq!(object_partial_retry_backoff(8, u8::MAX), LEGACY_OBJECT_PARTIAL_RETRY_FRAMES);
+        assert_eq!(object_partial_retry_backoff(30, 0), 30);
+        assert_eq!(object_partial_retry_backoff(30, 2), 120);
     }
 
     #[test]

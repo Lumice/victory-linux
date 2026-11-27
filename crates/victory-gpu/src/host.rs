@@ -11688,12 +11688,20 @@ impl Meter {
                     crate::texture_retry::QUEUE_PARTIAL_REUPLOAD_SAME_MAPPED.load(Ordering::Relaxed);
                 let queue_relaxed =
                     crate::texture_retry::QUEUE_PARTIAL_RELAXED.load(Ordering::Relaxed);
+                let [queue_moved, queue_shrank, object_backoff] = [
+                    &crate::texture_retry::QUEUE_PARTIAL_MOVED,
+                    &crate::texture_retry::QUEUE_PARTIAL_SHRANK,
+                    &crate::texture_retry::OBJECT_PARTIAL_BACKED_OFF,
+                ]
+                .map(|c| c.load(Ordering::Relaxed));
                 if rescued + still_zero + fast_retries + queue_fast + queue_same + queue_relaxed > 0 {
                     tracing::info!(
                         "partial texture recovery (VICTORY_TEXTURE_NO_WAIT_MAPPED={}, VICTORY_TEXTURE_PARTIAL_RETRY={}), since the start: \
                          copy_mapped rescued {rescued} never-filled textures ({still_zero} still all-zero), \
                          {fast_retries} staging fast retries (<30f), \
-                         {queue_fast} queue fast retries ({queue_same} same-mapped content reuploads, {queue_relaxed} relaxed to backoff)",
+                         {queue_fast} queue fast retries ({queue_same} same-mapped content reuploads, {queue_relaxed} relaxed to backoff); \
+                         residency signature: {queue_moved} reuploads of moved pages, {queue_shrank} looks found pages gone (kept); \
+                         {object_backoff} partial texture-object retries backed off",
                         u8::from(crate::texture_retry::no_wait_mapped()),
                         crate::texture_retry::partial_retry(),
                     );
@@ -11801,9 +11809,11 @@ impl Meter {
                     .map(|c| c.load(Ordering::Relaxed));
                 tracing::info!(
                     "partial texture mip clamp (VICTORY_TEXTURE_PARTIAL_MINLOD=1), since the start: \
+                     {} refreshes with unchanged residency (analysis reused); \
                      {} clamped refreshes ({} half-mapped checkerboard, {} no valid mip); \
                      {} narrowed, {} widened, {} active clamped now; \
                      {} fenced residency publishes scheduled ({} skipped, slot busy), {} clamped SRVs created, {} live slots remade",
+                    crate::partial_minlod::RESIDENCY_REUSED.load(Ordering::Relaxed),
                     pm[0],
                     pm[1],
                     pm[2],
