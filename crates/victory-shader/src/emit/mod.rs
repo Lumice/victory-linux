@@ -277,6 +277,41 @@ pub(crate) fn with_shader_fast_bits<R>(bits: u64, f: impl FnOnce() -> R) -> R {
     r
 }
 
+/// Omit synthetic `count_iteration` loop-limit counters on loops whose trip
+/// count is provably bounded `<=` the stage's loop limit regardless of memory
+/// contents (`VICTORY_SHADER_BOUNDED_LOOPS=1`, off by default so legacy output
+/// is unchanged):
+/// - constant-step monotone integer induction loops against a constant or
+///   upper-bounded limit (no wraparound possible);
+/// - monotone 32-bit bitmask-shrinking loops (`m >>= k`, `m <<= k`,
+///   `m &= m - 1`, `m = bitset0(ff1(m), m)` -> `<= 32` iterations).
+///
+/// Part of the translation: `build.rs` hashes `VICTORY_SHADER_BOUNDED_LOOPS`
+/// into [`translation_fingerprint`].
+pub fn shader_bounded_loops() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_BOUNDED_LOOPS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_SHADER_BOUNDED_LOOPS").is_some_and(|v| v == "1")
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_BOUNDED_LOOPS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_shader_bounded_loops<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let prev = TEST_BOUNDED_LOOPS.replace(Some(on));
+    let r = f();
+    TEST_BOUNDED_LOOPS.set(prev);
+    r
+}
+
 /// Everything a translation depends on besides the container: the
 /// translator's own source (hashed at build time), the value of every
 /// `VICTORY_*` switch it reads, the host facts the device hands it (widest

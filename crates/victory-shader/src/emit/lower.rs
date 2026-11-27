@@ -1298,6 +1298,867 @@ fn find_div_idioms(p: &Program) -> HashSet<usize> {
     out
 }
 
+/// Returns loop headers in `p` whose iteration count is mathematically bounded
+/// to `<= stage_limit` on every execution regardless of buffer/memory contents.
+/// Never includes the entry block (`order[0]`).
+fn find_bounded_loops(
+    p: &Program,
+    st: &Structured,
+    order: &[usize],
+    rpo: &[usize],
+    stage_limit: u32,
+) -> HashSet<usize> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum CmpOp {
+        LtU,
+        LeU,
+        GtU,
+        GeU,
+        LtS,
+        LeS,
+        GtS,
+        GeS,
+        Eq,
+        Ne,
+    }
+    impl CmpOp {
+        fn negate(self) -> Self {
+            match self {
+                Self::LtU => Self::GeU,
+                Self::LeU => Self::GtU,
+                Self::GtU => Self::LeU,
+                Self::GeU => Self::LtU,
+                Self::LtS => Self::GeS,
+                Self::LeS => Self::GtS,
+                Self::GtS => Self::LeS,
+                Self::GeS => Self::LtS,
+                Self::Eq => Self::Ne,
+                Self::Ne => Self::Eq,
+            }
+        }
+        fn swap(self) -> Self {
+            match self {
+                Self::LtU => Self::GtU,
+                Self::LeU => Self::GeU,
+                Self::GtU => Self::LtU,
+                Self::GeU => Self::LeU,
+                Self::LtS => Self::GtS,
+                Self::LeS => Self::GeS,
+                Self::GtS => Self::LtS,
+                Self::GeS => Self::LeS,
+                Self::Eq => Self::Eq,
+                Self::Ne => Self::Ne,
+            }
+        }
+    }
+    #[derive(Clone, Copy)]
+    enum OpVal {
+        Val(Value),
+        Const(u32),
+    }
+
+    // Collect loop headers first; skip all work if the program has no loops.
+    let headers: Vec<usize> = order
+        .iter()
+        .copied()
+        .skip(1)
+        .filter(|&b| {
+            p.blocks[b]
+                .preds
+                .iter()
+                .any(|&q| rpo[q] != usize::MAX && rpo[b] <= rpo[q])
+        })
+        .collect();
+    if headers.is_empty() {
+        return HashSet::new();
+    }
+
+    let idom = crate::ir::idoms(&p.blocks, order, rpo);
+    let dominates = |a: usize, mut b: usize| -> bool {
+        while b != a {
+            let next = idom[b];
+            if next == b || next == usize::MAX {
+                return false;
+            }
+            b = next;
+        }
+        true
+    };
+
+    let mut def_inst: HashMap<Value, (usize, usize)> = HashMap::new();
+    let mut def_block: HashMap<Value, usize> = HashMap::new();
+    for &b in order {
+        for phi in &p.blocks[b].phis {
+            def_block.insert(phi.value, b);
+        }
+        for (i, inst) in p.blocks[b].insts.iter().enumerate() {
+            for &(_, w) in &inst.writes {
+                def_inst.insert(w, (b, i));
+                def_block.insert(w, b);
+            }
+        }
+    }
+
+    let read_op = |inst: &Inst, op: &Operand| -> Option<OpVal> {
+        match *op {
+            Operand::Vector { reg, .. } => inst.read(Reg::V(reg)).map(OpVal::Val),
+            Operand::Scalar { code, .. } if code != NULL => {
+                inst.read(Reg::S(code)).map(OpVal::Val)
+            }
+            Operand::Scalar { .. } => Some(OpVal::Const(0)),
+            Operand::Const(c) => crate::resource::inline(c).map(OpVal::Const),
+            Operand::Literal(x) => Some(OpVal::Const(x)),
+            Operand::Attr { .. } => None,
+        }
+    };
+
+    // Resolve a constant u32 value through plain moves and integer unary/binary folds.
+    fn const_u32(
+        p: &Program,
+        def_inst: &HashMap<Value, (usize, usize)>,
+        ov: OpVal,
+        depth: u8,
+    ) -> Option<u32> {
+        let v = match ov {
+            OpVal::Const(k) => return Some(k),
+            OpVal::Val(v) => v,
+        };
+        if depth == 0 {
+            return None;
+        }
+        let &(b, i) = def_inst.get(&v)?;
+        let inst = &p.blocks[b].insts[i];
+        let name = inst.name();
+        let read = |op: &Operand| -> Option<OpVal> {
+            match *op {
+                Operand::Vector { reg, .. } => inst.read(Reg::V(reg)).map(OpVal::Val),
+                Operand::Scalar { code, .. } if code != NULL => {
+                    inst.read(Reg::S(code)).map(OpVal::Val)
+                }
+                Operand::Scalar { .. } => Some(OpVal::Const(0)),
+                Operand::Const(c) => crate::resource::inline(c).map(OpVal::Const),
+                Operand::Literal(x) => Some(OpVal::Const(x)),
+                Operand::Attr { .. } => None,
+            }
+        };
+        match &inst.fields {
+            Fields::Sop { src, imm, .. } => match name {
+                "s_mov_b32" => const_u32(p, def_inst, read(src.first()?)?, depth - 1),
+                "s_movk_i32" => Some(i32::from((*imm)? as i16) as u32),
+                _ => None,
+            },
+            Fields::Valu(vf)
+                if name == "v_mov_b32"
+                    && vf.abs == 0
+                    && vf.neg == 0
+                    && !vf.clamp
+                    && vf.omod == 0
+                    && vf.dpp.is_none()
+                    && vf.sdwa.is_none() =>
+            {
+                const_u32(p, def_inst, read(vf.src.first()?)?, depth - 1)
+            }
+            _ => None,
+        }
+    }
+
+    // Provable unsigned upper bound of `ov` regardless of memory contents.
+    fn max_u32(
+        p: &Program,
+        def_inst: &HashMap<Value, (usize, usize)>,
+        ov: OpVal,
+        depth: u8,
+    ) -> Option<u32> {
+        if let Some(k) = const_u32(p, def_inst, ov, depth) {
+            return Some(k);
+        }
+        let OpVal::Val(v) = ov else { return None };
+        if depth == 0 {
+            return None;
+        }
+        let &(b, i) = def_inst.get(&v)?;
+        let inst = &p.blocks[b].insts[i];
+        let name = inst.name();
+        let read = |op: &Operand| -> Option<OpVal> {
+            match *op {
+                Operand::Vector { reg, .. } => inst.read(Reg::V(reg)).map(OpVal::Val),
+                Operand::Scalar { code, .. } if code != NULL => {
+                    inst.read(Reg::S(code)).map(OpVal::Val)
+                }
+                Operand::Scalar { .. } => Some(OpVal::Const(0)),
+                Operand::Const(c) => crate::resource::inline(c).map(OpVal::Const),
+                Operand::Literal(x) => Some(OpVal::Const(x)),
+                Operand::Attr { .. } => None,
+            }
+        };
+        match &inst.fields {
+            Fields::Sop { src, .. } => match name {
+                "s_mov_b32" => max_u32(p, def_inst, read(src.first()?)?, depth - 1),
+                "s_and_b32" => {
+                    let a = max_u32(p, def_inst, read(src.first()?)?, depth - 1);
+                    let b = max_u32(p, def_inst, read(src.get(1)?)?, depth - 1);
+                    match (a, b) {
+                        (Some(x), Some(y)) => Some(x.min(y)),
+                        (Some(x), None) | (None, Some(x)) => Some(x),
+                        (None, None) => None,
+                    }
+                }
+                "s_min_u32" => {
+                    let a = max_u32(p, def_inst, read(src.first()?)?, depth - 1);
+                    let b = max_u32(p, def_inst, read(src.get(1)?)?, depth - 1);
+                    match (a, b) {
+                        (Some(x), Some(y)) => Some(x.min(y)),
+                        (Some(x), None) | (None, Some(x)) => Some(x),
+                        (None, None) => None,
+                    }
+                }
+                "s_lshr_b32" => {
+                    let sh = const_u32(p, def_inst, read(src.get(1)?)?, depth - 1)? & 31;
+                    if sh == 0 {
+                        max_u32(p, def_inst, read(src.first()?)?, depth - 1)
+                    } else {
+                        let base = max_u32(p, def_inst, read(src.first()?)?, depth - 1)
+                            .unwrap_or(u32::MAX);
+                        Some(base >> sh)
+                    }
+                }
+                "s_bfe_u32" => {
+                    let k = const_u32(p, def_inst, read(src.get(1)?)?, depth - 1)?;
+                    let w = (k >> 16) & 0x7F;
+                    (w < 32).then(|| if w == 0 { 0 } else { (1u32 << w) - 1 })
+                }
+                "s_bcnt1_i32_b32" => Some(32),
+                "s_bcnt1_i32_b64" => Some(64),
+                _ => None,
+            },
+            Fields::Valu(vf)
+                if vf.abs == 0
+                    && vf.neg == 0
+                    && !vf.clamp
+                    && vf.omod == 0
+                    && vf.dpp.is_none()
+                    && vf.sdwa.is_none() =>
+            {
+                match name {
+                    "v_mov_b32" | "v_readfirstlane_b32" => {
+                        max_u32(p, def_inst, read(vf.src.first()?)?, depth - 1)
+                    }
+                    "v_and_b32" | "v_min_u32" => {
+                        let a = max_u32(p, def_inst, read(vf.src.first()?)?, depth - 1);
+                        let b = max_u32(p, def_inst, read(vf.src.get(1)?)?, depth - 1);
+                        match (a, b) {
+                            (Some(x), Some(y)) => Some(x.min(y)),
+                            (Some(x), None) | (None, Some(x)) => Some(x),
+                            (None, None) => None,
+                        }
+                    }
+                    "v_lshrrev_b32" => {
+                        let sh = const_u32(p, def_inst, read(vf.src.first()?)?, depth - 1)? & 31;
+                        if sh == 0 {
+                            max_u32(p, def_inst, read(vf.src.get(1)?)?, depth - 1)
+                        } else {
+                            let base = max_u32(p, def_inst, read(vf.src.get(1)?)?, depth - 1)
+                                .unwrap_or(u32::MAX);
+                            Some(base >> sh)
+                        }
+                    }
+                    "v_bfe_u32" => {
+                        let w = const_u32(p, def_inst, read(vf.src.get(2)?)?, depth - 1)? & 31;
+                        Some(if w == 0 { 0 } else { (1u32 << w) - 1 })
+                    }
+                    "v_mbcnt_lo_u32_b32" => Some(32),
+                    "v_mbcnt_hi_u32_b32" => Some(64),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    // Returns true iff `(b == want_branch)` implies `(target == target_val)`.
+    let bdd_implies = |b: Bool, want_branch: bool, target: Atom, target_val: bool| -> bool {
+        fn can_reach(
+            bools: &crate::structure::Bools,
+            node: Bool,
+            want: bool,
+            target: Atom,
+            forced: bool,
+            seen: &mut HashSet<Bool>,
+        ) -> bool {
+            if node == Bool::FALSE {
+                return !want;
+            }
+            if node == Bool::TRUE {
+                return want;
+            }
+            if seen.len() >= 512 {
+                // Bail out conservatively (pretend reachable -> not implied).
+                return true;
+            }
+            if !seen.insert(node) {
+                return false;
+            }
+            let Some((atom, lo, hi)) = bools.node(node) else {
+                return true;
+            };
+            if atom == target {
+                let next = if forced { hi } else { lo };
+                can_reach(bools, next, want, target, forced, seen)
+            } else {
+                can_reach(bools, lo, want, target, forced, seen)
+                    || can_reach(bools, hi, want, target, forced, seen)
+            }
+        }
+        let mut seen = HashSet::new();
+        !can_reach(&st.bools, b, want_branch, target, !target_val, &mut seen)
+    };
+
+    // Match an update instruction `next_v` as `phi_val + step` (non-zero i32).
+    let const_step = |next_v: Value, phi_val: Value| -> Option<i32> {
+        let &(ub, ui) = def_inst.get(&next_v)?;
+        let inst = &p.blocks[ub].insts[ui];
+        let name = inst.name();
+        match &inst.fields {
+            Fields::Sop { dst, src, imm } => match name {
+                "s_addk_i32" => {
+                    let cur = read_op(inst, dst.as_ref()?)?;
+                    let OpVal::Val(cv) = cur else { return None };
+                    let k = i32::from((*imm)? as i16);
+                    (cv == phi_val && k != 0).then_some(k)
+                }
+                "s_add_i32" | "s_add_u32" => {
+                    let (a, b) = (read_op(inst, src.first()?)?, read_op(inst, src.get(1)?)?);
+                    match (a, b) {
+                        (OpVal::Val(v), other) | (other, OpVal::Val(v)) if v == phi_val => {
+                            let k = const_u32(p, &def_inst, other, 4)? as i32;
+                            (k != 0).then_some(k)
+                        }
+                        _ => None,
+                    }
+                }
+                "s_sub_i32" | "s_sub_u32" => {
+                    let (a, b) = (read_op(inst, src.first()?)?, read_op(inst, src.get(1)?)?);
+                    let OpVal::Val(v) = a else { return None };
+                    if v != phi_val {
+                        return None;
+                    }
+                    let k = const_u32(p, &def_inst, b, 4)? as i32;
+                    let neg = k.checked_neg()?;
+                    (neg != 0).then_some(neg)
+                }
+                _ => None,
+            },
+            Fields::Valu(vf)
+                if vf.abs == 0
+                    && vf.neg == 0
+                    && !vf.clamp
+                    && vf.omod == 0
+                    && vf.dpp.is_none()
+                    && vf.sdwa.is_none() =>
+            {
+                match name {
+                    "v_add_nc_u32" | "v_add_co_u32" => {
+                        let (a, b) =
+                            (read_op(inst, vf.src.first()?)?, read_op(inst, vf.src.get(1)?)?);
+                        match (a, b) {
+                            (OpVal::Val(v), other) | (other, OpVal::Val(v)) if v == phi_val => {
+                                let k = const_u32(p, &def_inst, other, 4)? as i32;
+                                (k != 0).then_some(k)
+                            }
+                            _ => None,
+                        }
+                    }
+                    "v_sub_nc_u32" | "v_sub_co_u32" => {
+                        let (a, b) =
+                            (read_op(inst, vf.src.first()?)?, read_op(inst, vf.src.get(1)?)?);
+                        let OpVal::Val(v) = a else { return None };
+                        if v != phi_val {
+                            return None;
+                        }
+                        let k = const_u32(p, &def_inst, b, 4)? as i32;
+                        let neg = k.checked_neg()?;
+                        (neg != 0).then_some(neg)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    };
+
+    // Match a monotone 32-bit bitmask-shrinking update on `phi_val` -> max trips <= 32.
+    let bitmask_shrink_trips = |next_v: Value, phi_val: Value| -> Option<u64> {
+        let &(ub, ui) = def_inst.get(&next_v)?;
+        let inst = &p.blocks[ub].insts[ui];
+        let name = inst.name();
+        let is_phi_minus_one = |ov: OpVal| -> bool {
+            let OpVal::Val(v) = ov else { return false };
+            const_step(v, phi_val) == Some(-1)
+        };
+        let is_firstbit_of_phi = |ov: OpVal| -> bool {
+            let OpVal::Val(v) = ov else { return false };
+            let Some(&(fb, fi)) = def_inst.get(&v) else {
+                return false;
+            };
+            let finst = &p.blocks[fb].insts[fi];
+            match &finst.fields {
+                Fields::Sop { src, .. }
+                    if matches!(finst.name(), "s_ff1_i32_b32" | "s_flbit_i32_b32") =>
+                {
+                    matches!(read_op(finst, src.first().unwrap_or(&Operand::Literal(0))), Some(OpVal::Val(x)) if x == phi_val)
+                }
+                Fields::Valu(vf)
+                    if matches!(finst.name(), "v_ffbl_b32" | "v_ffbh_u32")
+                        && vf.dpp.is_none()
+                        && vf.sdwa.is_none() =>
+                {
+                    matches!(read_op(finst, vf.src.first().unwrap_or(&Operand::Literal(0))), Some(OpVal::Val(x)) if x == phi_val)
+                }
+                _ => false,
+            }
+        };
+        match &inst.fields {
+            Fields::Sop { dst, src, .. } => match name {
+                "s_lshr_b32" | "s_lshl_b32" => {
+                    let OpVal::Val(v) = read_op(inst, src.first()?)? else {
+                        return None;
+                    };
+                    if v != phi_val {
+                        return None;
+                    }
+                    let sh = const_u32(p, &def_inst, read_op(inst, src.get(1)?)?, 4)? & 31;
+                    (sh > 0).then(|| 32u64.div_ceil(u64::from(sh)))
+                }
+                "s_and_b32" => {
+                    let (a, b) = (read_op(inst, src.first()?)?, read_op(inst, src.get(1)?)?);
+                    let ok = matches!(a, OpVal::Val(v) if v == phi_val) && is_phi_minus_one(b)
+                        || matches!(b, OpVal::Val(v) if v == phi_val) && is_phi_minus_one(a);
+                    ok.then_some(32)
+                }
+                "s_bitset0_b32" => {
+                    let cur = read_op(inst, dst.as_ref()?)?;
+                    let bit = read_op(inst, src.first()?)?;
+                    (matches!(cur, OpVal::Val(v) if v == phi_val) && is_firstbit_of_phi(bit))
+                        .then_some(32)
+                }
+                "s_andn2_b32" => {
+                    let (a, b) = (read_op(inst, src.first()?)?, read_op(inst, src.get(1)?)?);
+                    if !matches!(a, OpVal::Val(v) if v == phi_val) {
+                        return None;
+                    }
+                    // s_andn2_b32 m, (1 << ff1(m))
+                    let OpVal::Val(mask_v) = b else { return None };
+                    let &(mb, mi) = def_inst.get(&mask_v)?;
+                    let minst = &p.blocks[mb].insts[mi];
+                    if minst.name() == "s_lshl_b32"
+                        && let Fields::Sop { src: msrc, .. } = &minst.fields
+                        && const_u32(p, &def_inst, read_op(minst, msrc.first()?)?, 4) == Some(1)
+                        && is_firstbit_of_phi(read_op(minst, msrc.get(1)?)?)
+                    {
+                        return Some(32);
+                    }
+                    None
+                }
+                _ => None,
+            },
+            Fields::Valu(vf)
+                if vf.abs == 0
+                    && vf.neg == 0
+                    && !vf.clamp
+                    && vf.omod == 0
+                    && vf.dpp.is_none()
+                    && vf.sdwa.is_none() =>
+            {
+                match name {
+                    "v_lshrrev_b32" | "v_lshlrev_b32" => {
+                        let OpVal::Val(v) = read_op(inst, vf.src.get(1)?)? else {
+                            return None;
+                        };
+                        if v != phi_val {
+                            return None;
+                        }
+                        let sh = const_u32(p, &def_inst, read_op(inst, vf.src.first()?)?, 4)? & 31;
+                        (sh > 0).then(|| 32u64.div_ceil(u64::from(sh)))
+                    }
+                    "v_and_b32" => {
+                        let (a, b) =
+                            (read_op(inst, vf.src.first()?)?, read_op(inst, vf.src.get(1)?)?);
+                        let ok = matches!(a, OpVal::Val(v) if v == phi_val) && is_phi_minus_one(b)
+                            || matches!(b, OpVal::Val(v) if v == phi_val) && is_phi_minus_one(a);
+                        ok.then_some(32)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    };
+
+    // Decode a comparison or nonzero-SCC instruction defining `v`.
+    let decode_cmp = |v: Value| -> Option<(OpVal, CmpOp, OpVal)> {
+        let &(cb, ci) = def_inst.get(&v)?;
+        let inst = &p.blocks[cb].insts[ci];
+        let name = inst.name();
+        match &inst.fields {
+            Fields::Sop { src, imm, .. } => {
+                if let Some(op) = name.strip_prefix("s_cmp_").or(name.strip_prefix("s_cmpk_")) {
+                    if op.ends_with("64") {
+                        return None;
+                    }
+                    let (a, b) = if name.starts_with("s_cmpk_") {
+                        let k = if op.ends_with("_i32") {
+                            i32::from((*imm)? as i16) as u32
+                        } else {
+                            u32::from((*imm)?)
+                        };
+                        (read_op(inst, src.first()?)?, OpVal::Const(k))
+                    } else {
+                        (read_op(inst, src.first()?)?, read_op(inst, src.get(1)?)?)
+                    };
+                    let signed = op.ends_with("_i32");
+                    let cop = match op.get(..2)? {
+                        "eq" => CmpOp::Eq,
+                        "lg" => CmpOp::Ne,
+                        "lt" => if signed { CmpOp::LtS } else { CmpOp::LtU },
+                        "le" => if signed { CmpOp::LeS } else { CmpOp::LeU },
+                        "gt" => if signed { CmpOp::GtS } else { CmpOp::GtU },
+                        "ge" => if signed { CmpOp::GeS } else { CmpOp::GeU },
+                        _ => return None,
+                    };
+                    return Some((a, cop, b));
+                }
+                // RDNA2 ISA §12.1: bitwise & shift SOP2 instructions write SCC = (result != 0).
+                if matches!(
+                    name,
+                    "s_and_b32" | "s_andn2_b32" | "s_lshr_b32" | "s_lshl_b32"
+                ) && inst.write(Reg::Scc) == Some(v)
+                {
+                    let res = inst
+                        .writes
+                        .iter()
+                        .find(|(r, _)| matches!(r, Reg::S(_)))
+                        .map(|&(_, w)| w)?;
+                    return Some((OpVal::Val(res), CmpOp::Ne, OpVal::Const(0)));
+                }
+                None
+            }
+            Fields::Valu(vf)
+                if vf.abs == 0
+                    && vf.neg == 0
+                    && !vf.clamp
+                    && vf.omod == 0
+                    && vf.dpp.is_none()
+                    && vf.sdwa.is_none() =>
+            {
+                let rest = name
+                    .strip_prefix("v_cmp_")
+                    .or_else(|| name.strip_prefix("v_cmpx_"))?;
+                if rest.ends_with("64") || rest.ends_with("_f32") || rest.ends_with("_f16") {
+                    return None;
+                }
+                let signed = rest.ends_with("_i32");
+                if !signed && !rest.ends_with("_u32") {
+                    return None;
+                }
+                let cop = match rest.get(..2)? {
+                    "eq" => CmpOp::Eq,
+                    "ne" | "lg" => CmpOp::Ne,
+                    "lt" => if signed { CmpOp::LtS } else { CmpOp::LtU },
+                    "le" => if signed { CmpOp::LeS } else { CmpOp::LeU },
+                    "gt" => if signed { CmpOp::GtS } else { CmpOp::GtU },
+                    "ge" => if signed { CmpOp::GeS } else { CmpOp::GeU },
+                    _ => return None,
+                };
+                let (a, b) = (read_op(inst, vf.src.first()?)?, read_op(inst, vf.src.get(1)?)?);
+                Some((a, cop, b))
+            }
+            _ => None,
+        }
+    };
+
+    let mut bounded = HashSet::new();
+    let limit = u64::from(stage_limit);
+    for h in headers {
+        let latches: Vec<usize> = p.blocks[h]
+            .preds
+            .iter()
+            .copied()
+            .filter(|&q| rpo[q] != usize::MAX && rpo[h] <= rpo[q])
+            .collect();
+        if latches.is_empty() || !latches.iter().all(|&q| dominates(h, q)) {
+            continue;
+        }
+        // Natural loop body.
+        let mut body: HashSet<usize> = HashSet::new();
+        body.insert(h);
+        let mut stack = latches.clone();
+        while let Some(u) = stack.pop() {
+            if body.insert(u) {
+                for &pred in &p.blocks[u].preds {
+                    if rpo[pred] != usize::MAX && !body.contains(&pred) {
+                        stack.push(pred);
+                    }
+                }
+            }
+        }
+        // Single-entry check.
+        let reducible = body.iter().all(|&u| {
+            u == h
+                || p.blocks[u]
+                    .preds
+                    .iter()
+                    .all(|&pred| rpo[pred] == usize::MAX || body.contains(&pred))
+        });
+        if !reducible {
+            continue;
+        }
+        // Find guarding exit blocks (dominate all latches, branch out of body).
+        let mut proven = false;
+        'exits: for &e in &body {
+            if !latches.iter().all(|&q| dominates(e, q)) {
+                continue;
+            }
+            let LaneExit::Branch {
+                when,
+                taken,
+                not_taken,
+            } = st.exits[e]
+            else {
+                continue;
+            };
+            let (in_t, in_f) = (body.contains(&taken), body.contains(&not_taken));
+            if in_t == in_f {
+                continue;
+            }
+            let stay_val = in_t;
+            for atom in st.bools.support(when) {
+                let cmp_val = match atom {
+                    Atom::Uniform(v) | Atom::Lane(v) => v,
+                    _ => continue,
+                };
+                let need = if bdd_implies(when, stay_val, atom, true) {
+                    true
+                } else if bdd_implies(when, stay_val, atom, false) {
+                    false
+                } else {
+                    continue;
+                };
+                let Some((lhs, raw_op, rhs)) = decode_cmp(cmp_val) else {
+                    continue;
+                };
+                let stay_op = if need { raw_op } else { raw_op.negate() };
+                // Test against each header phi.
+                for phi in &p.blocks[h].phis {
+                    // Collect preheader and back-edge incoming values.
+                    let mut pre_inits = Vec::new();
+                    let mut back_next: Option<Value> = None;
+                    let mut back_ok = true;
+                    for (&pred, &arg) in p.blocks[h].preds.iter().zip(&phi.args) {
+                        if rpo[pred] == usize::MAX {
+                            continue;
+                        }
+                        if body.contains(&pred) {
+                            match back_next {
+                                None => back_next = Some(arg),
+                                Some(prev) if prev == arg => {}
+                                Some(_) => back_ok = false,
+                            }
+                        } else {
+                            pre_inits.push(arg);
+                        }
+                    }
+                    let Some(next_val) = back_next.filter(|_| back_ok && !pre_inits.is_empty())
+                    else {
+                        continue;
+                    };
+                    // Update must dominate every latch and (for VGPRs) be unguarded in a per-lane loop.
+                    let Some(&(ub, ui)) = def_inst.get(&next_val) else {
+                        continue;
+                    };
+                    if !body.contains(&ub) || !latches.iter().all(|&q| dominates(ub, q)) {
+                        continue;
+                    }
+                    if matches!(phi.reg, Reg::V(_))
+                        && (st.guards[ub][ui].is_some() || st.wide.contains(&e))
+                    {
+                        continue;
+                    }
+                    // Orient comparison so `var` (either `phi.value` or `next_val`) is on the left.
+                    let (is_post, op, bound) = match (lhs, rhs) {
+                        (OpVal::Val(v), b) if v == phi.value => (false, stay_op, b),
+                        (OpVal::Val(v), b) if v == next_val => (true, stay_op, b),
+                        (b, OpVal::Val(v)) if v == phi.value => (false, stay_op.swap(), b),
+                        (b, OpVal::Val(v)) if v == next_val => (true, stay_op.swap(), b),
+                        _ => continue,
+                    };
+                    // `bound` must be loop-invariant.
+                    let bound_invariant = match bound {
+                        OpVal::Const(_) => true,
+                        OpVal::Val(bv) => def_block.get(&bv).is_none_or(|b| !body.contains(b)),
+                    };
+                    if !bound_invariant {
+                        continue;
+                    }
+
+                    // Pattern 2: Monotone 32-bit bitmask-shrinking loop (`x != 0` / `x >u 0`).
+                    if matches!(op, CmpOp::Ne | CmpOp::GtU)
+                        && const_u32(p, &def_inst, bound, 4) == Some(0)
+                        && let Some(trips) = bitmask_shrink_trips(next_val, phi.value)
+                        && trips <= limit
+                    {
+                        proven = true;
+                        break 'exits;
+                    }
+
+                    // Pattern 1: Constant-step monotone induction variable.
+                    let Some(step) = const_step(next_val, phi.value) else {
+                        continue;
+                    };
+                    let inits: Option<Vec<u32>> = pre_inits
+                        .iter()
+                        .map(|&v| const_u32(p, &def_inst, OpVal::Val(v), 4))
+                        .collect();
+                    let Some(inits) = inits else { continue };
+                    let trips: Option<u64> = if step > 0 {
+                        let s = step as u64;
+                        let init_u_min = *inits.iter().min().unwrap();
+                        let init_s_min = inits.iter().map(|&x| x as i32).min().unwrap();
+                        let init_s_max = inits.iter().map(|&x| x as i32).max().unwrap();
+                        match op {
+                            CmpOp::LtU | CmpOp::LeU => {
+                                max_u32(p, &def_inst, bound, 5).and_then(|mb| {
+                                    let no_wrap = u64::from(mb) + s <= u64::from(u32::MAX)
+                                        && (!is_post
+                                            || u64::from(init_u_min) + s <= u64::from(u32::MAX));
+                                    if !no_wrap {
+                                        return None;
+                                    }
+                                    if init_u_min > mb {
+                                        Some(0)
+                                    } else {
+                                        Some(((u64::from(mb) - u64::from(init_u_min)) / s) + 1)
+                                    }
+                                })
+                            }
+                            CmpOp::LtS | CmpOp::LeS => {
+                                const_u32(p, &def_inst, bound, 4).and_then(|kb| {
+                                    let kb = kb as i32;
+                                    let no_wrap = i64::from(kb) + i64::from(step)
+                                        <= i64::from(i32::MAX)
+                                        && i64::from(init_s_max) + i64::from(step)
+                                            <= i64::from(i32::MAX);
+                                    if !no_wrap {
+                                        return None;
+                                    }
+                                    if init_s_min > kb {
+                                        Some(0)
+                                    } else {
+                                        let span = (i64::from(kb) - i64::from(init_s_min)) as u64;
+                                        Some((span / s) + 1)
+                                    }
+                                })
+                            }
+                            CmpOp::Ne => const_u32(p, &def_inst, bound, 4).and_then(|kb| {
+                                let mut worst = 0u64;
+                                for &init_k in &inits {
+                                    let ok = if is_post {
+                                        init_k < kb
+                                    } else {
+                                        init_k <= kb
+                                    };
+                                    if !ok {
+                                        return None;
+                                    }
+                                    let diff = u64::from(kb - init_k);
+                                    if diff % s != 0 {
+                                        return None;
+                                    }
+                                    worst = worst.max(diff / s);
+                                }
+                                Some(worst)
+                            }),
+                            _ => None,
+                        }
+                    } else {
+                        let d = (-i64::from(step)) as u64;
+                        let init_u_min = *inits.iter().min().unwrap();
+                        let init_u_max = *inits.iter().max().unwrap();
+                        let init_s_min = inits.iter().map(|&x| x as i32).min().unwrap();
+                        let init_s_max = inits.iter().map(|&x| x as i32).max().unwrap();
+                        match op {
+                            CmpOp::GtU | CmpOp::GeU => {
+                                const_u32(p, &def_inst, bound, 4).and_then(|kb| {
+                                    let no_wrap = if op == CmpOp::GeU {
+                                        u64::from(kb) >= d
+                                    } else {
+                                        u64::from(kb) + 1 >= d
+                                    } && (!is_post || u64::from(init_u_min) >= d);
+                                    if !no_wrap {
+                                        return None;
+                                    }
+                                    if init_u_max < kb {
+                                        Some(0)
+                                    } else {
+                                        Some(((u64::from(init_u_max) - u64::from(kb)) / d) + 1)
+                                    }
+                                })
+                            }
+                            CmpOp::GtS | CmpOp::GeS => {
+                                const_u32(p, &def_inst, bound, 4).and_then(|kb| {
+                                    let kb = kb as i32;
+                                    let no_wrap = i64::from(kb) - (d as i64) >= i64::from(i32::MIN)
+                                        && (!is_post
+                                            || i64::from(init_s_min) - (d as i64)
+                                                >= i64::from(i32::MIN));
+                                    if !no_wrap {
+                                        return None;
+                                    }
+                                    if init_s_max < kb {
+                                        Some(0)
+                                    } else {
+                                        let span = (i64::from(init_s_max) - i64::from(kb)) as u64;
+                                        Some((span / d) + 1)
+                                    }
+                                })
+                            }
+                            CmpOp::Ne => const_u32(p, &def_inst, bound, 4).and_then(|kb| {
+                                let mut worst = 0u64;
+                                for &init_k in &inits {
+                                    let ok = if is_post {
+                                        init_k > kb
+                                    } else {
+                                        init_k >= kb
+                                    };
+                                    if !ok {
+                                        return None;
+                                    }
+                                    let diff = u64::from(init_k - kb);
+                                    if diff % d != 0 {
+                                        return None;
+                                    }
+                                    worst = worst.max(diff / d);
+                                }
+                                Some(worst)
+                            }),
+                            _ => None,
+                        }
+                    };
+                    if let Some(t) = trips
+                        && t <= limit
+                    {
+                        proven = true;
+                        break 'exits;
+                    }
+                }
+            }
+        }
+        if proven {
+            bounded.insert(h);
+        }
+    }
+    bounded
+}
+
 fn unsupported(offset: usize, what: Why) -> Stop {
     Stop::Fail(ShaderError::Unsupported { offset, what })
 }
@@ -2400,16 +3261,28 @@ impl<'a> Lower<'a> {
                 self.s.m.new_block()
             });
         }
-        // Loop headers count iterations (`LOOP_LIMIT`).
+        // Loop headers count iterations (`LOOP_LIMIT`), unless proven bounded
+        // within the stage's limit under `VICTORY_SHADER_BOUNDED_LOOPS=1`.
+        let bounded = if super::shader_bounded_loops() {
+            find_bounded_loops(p, self.x.st, &order, &self.rpo, self.stage_loop_limit())
+        } else {
+            HashSet::new()
+        };
+        let mut entry_header = false;
         for &b in &order {
             let header = p.blocks[b]
                 .preds
                 .iter()
                 .any(|&q| self.block[q].is_some() && self.rpo[b] <= self.rpo[q]);
             if header {
-                let blk = self.block[b].expect("reachable");
-                let phi = self.s.m.phi(blk, self.s.t.i32);
-                self.counters.insert(b, (phi, Vec::new()));
+                if b == order[0] {
+                    entry_header = true;
+                }
+                if !bounded.contains(&b) {
+                    let blk = self.block[b].expect("reachable");
+                    let phi = self.s.m.phi(blk, self.s.t.i32);
+                    self.counters.insert(b, (phi, Vec::new()));
+                }
             }
         }
         self.cur = self.s.entry;
@@ -2442,7 +3315,7 @@ impl<'a> Lower<'a> {
         // block is a loop header (its counter sits in the entry block).
         if self.x.native.stage == HwStage::Cs
             && self.user_first() == 0
-            && !self.counters.contains_key(&order[0])
+            && !entry_header
             && self.x.io.inputs.iter().any(|&(_, i)| i == Input::GroupId(0))
         {
             self.cs_spread_prologue();
@@ -11275,6 +12148,16 @@ impl<'a> Lower<'a> {
         }
     }
 
+    fn stage_loop_limit(&self) -> u32 {
+        match super::loop_limit() {
+            LOOP_LIMIT if self.s.pixel => 1 << 7,
+            LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
+            LOOP_LIMIT if self.traces => TRACE_LOOP_LIMIT,
+            LOOP_LIMIT => 1 << 12,
+            named => named,
+        }
+    }
+
     /// A back edge to header `to` (a back edge keeps its block, no
     /// critical-edge block): the count goes up; the result compares it with
     /// [`LOOP_LIMIT`] by `p` (below: go on; at or above: stop).
@@ -11296,14 +12179,7 @@ impl<'a> Lower<'a> {
         // 14-25 frames in, in a minimap or shadow mesh draw; with every
         // loop cut at 64 it ran 90 frames. Raise them again once shaders
         // stop reading data that is not there yet.)
-        let limit = match super::loop_limit() {
-            LOOP_LIMIT if self.s.pixel => 1 << 7,
-            LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
-            LOOP_LIMIT if self.traces => TRACE_LOOP_LIMIT,
-            LOOP_LIMIT => 1 << 12,
-            named => named,
-        };
-        let limit = self.s.m.i32(limit);
+        let limit = self.s.m.i32(self.stage_loop_limit());
         self.counters
             .get_mut(&to)
             .expect("header")
@@ -12275,6 +13151,133 @@ mod tests {
             env!("VICTORY_SHADER_SWITCHES")
                 .split(',')
                 .any(|s| s == "VICTORY_SHADER_FAST_BITS")
+        );
+        assert!(
+            env!("VICTORY_SHADER_SWITCHES")
+                .split(',')
+                .any(|s| s == "VICTORY_SHADER_BOUNDED_LOOPS")
+        );
+    }
+
+    #[test]
+    fn bounded_loops_drop_counters_only_when_provably_bounded() {
+        // 1) Provably bounded counting loop: s0 = 0; do { v1 += 1; s0 += 1; } while (s0 < 16);
+        //    ds_write_b32 lds[0], v1
+        let counted = [
+            0xBE80_0380u32, // s_mov_b32 s0, 0
+            0x7E02_0280,    // v_mov_b32 v1, 0
+            // loop header (offset 8):
+            0x4A02_0281,    // v_add_nc_u32 v1, 1, v1
+            0x8000_8100,    // s_add_u32 s0, s0, 1
+            0xBF0A_9000,    // s_cmp_lt_u32 s0, 16 (inline 128+16 = 144 = 0x90)
+            0xBF85_FFFC,    // s_cbranch_scc1 -4 (back to v_add_nc_u32)
+            0x7E04_0280,    // v_mov_b32 v2, 0
+            0xD834_0000,
+            0x0000_0102,    // ds_write_b32 v2, v1
+            S_ENDPGM,
+        ];
+        let base_c = crate::emit::with_shader_bounded_loops(false, || lower_with_mode(&counted, false));
+        let opt_c = crate::emit::with_shader_bounded_loops(true, || lower_with_mode(&counted, false));
+        assert!(
+            opt_c.dxil.len() < base_c.dxil.len(),
+            "constant-bound loop should drop counter ({} -> {} bytes)",
+            base_c.dxil.len(),
+            opt_c.dxil.len()
+        );
+
+        // 2) Provably bounded bitmask-shrinking loop on dynamic s0 (group id x):
+        //    do { v1 += 1; s0 >>= 1; } while (s0 != 0);
+        let bitmask = [
+            0x7E02_0280u32, // v_mov_b32 v1, 0
+            // header:
+            0x4A02_0281,    // v_add_nc_u32 v1, 1, v1
+            0x9000_8100,    // s_lshr_b32 s0, s0, 1  (sets SCC = result != 0)
+            0xBF85_FFFD,    // s_cbranch_scc1 -3
+            0x7E04_0280,    // v_mov_b32 v2, 0
+            0xD834_0000,
+            0x0000_0102,    // ds_write_b32 v2, v1
+            S_ENDPGM,
+        ];
+        let lower_gid = |words: &[u32]| {
+            let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64: false,
+                vgprs: 256,
+                layout: vec![],
+                used: vec![],
+                io: StageIo::Cs(ComputeIo {
+                    rsrc2: (1 << 15) | (1 << 7),
+                    threads: [64, 1, 1],
+                }),
+                code,
+            };
+            let p = ir::build(&native.code, false, 256).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+            let io = io::raise(&p, &native).unwrap();
+            lower(&Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: vec![],
+                outputs: vec![],
+                prims: vec![],
+                mesh_stride: 0,
+                ieee_mode: false,
+            })
+            .unwrap()
+        };
+        let base_m = crate::emit::with_shader_bounded_loops(false, || lower_gid(&bitmask));
+        let opt_m = crate::emit::with_shader_bounded_loops(true, || lower_gid(&bitmask));
+        assert!(
+            opt_m.dxil.len() < base_m.dxil.len(),
+            "bitmask-shrinking loop should drop counter ({} -> {} bytes)",
+            base_m.dxil.len(),
+            opt_m.dxil.len()
+        );
+
+        // 3) Unbounded runtime limit (s1 = group id x): must KEEP counter!
+        let unbounded = [
+            0xBE81_0380u32, // s_mov_b32 s1, 0
+            0x7E02_0280,    // v_mov_b32 v1, 0
+            // header:
+            0x4A02_0281,    // v_add_nc_u32 v1, 1, v1
+            0x8001_8101,    // s_add_u32 s1, s1, 1
+            0xBF0A_0001,    // s_cmp_lt_u32 s1, s0 (s0 = dynamic group id x)
+            0xBF85_FFFC,    // s_cbranch_scc1 -4
+            0x7E04_0280,    // v_mov_b32 v2, 0
+            0xD834_0000,
+            0x0000_0102,    // ds_write_b32 v2, v1
+            S_ENDPGM,
+        ];
+        let base_u = crate::emit::with_shader_bounded_loops(false, || lower_gid(&unbounded));
+        let opt_u = crate::emit::with_shader_bounded_loops(true, || lower_gid(&unbounded));
+        assert_eq!(
+            opt_u.dxil, base_u.dxil,
+            "runtime-bounded loop without provable cap must keep its counter"
+        );
+
+        // 4) Non-divisible != step (s0 = 0; s0 += 2; while s0 != 7): must KEEP counter!
+        let bad_step = [
+            0xBE80_0380u32, // s_mov_b32 s0, 0
+            0x7E02_0280,    // v_mov_b32 v1, 0
+            0x4A02_0281,    // v_add_nc_u32 v1, 1, v1
+            0x8000_8200,    // s_add_u32 s0, s0, 2
+            0xBF07_8700,    // s_cmp_lg_u32 s0, 7
+            0xBF85_FFFC,    // s_cbranch_scc1 -4
+            0x7E04_0280,    // v_mov_b32 v2, 0
+            0xD834_0000,
+            0x0000_0102,    // ds_write_b32 v2, v1
+            S_ENDPGM,
+        ];
+        let base_b = crate::emit::with_shader_bounded_loops(false, || lower_with_mode(&bad_step, false));
+        let opt_b = crate::emit::with_shader_bounded_loops(true, || lower_with_mode(&bad_step, false));
+        assert_eq!(
+            opt_b.dxil, base_b.dxil,
+            "non-divisible != loop that could wrap must keep its counter"
         );
     }
 
