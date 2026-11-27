@@ -660,16 +660,6 @@ pub(crate) static HEAP_TEXTURES_QUEUE: [AtomicU64; 5] = [const { AtomicU64::new(
 pub(crate) static HEAP_TEXTURES_PARTLY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 
-/// Counts a draw not run on the host by its reason, and marks the last
-/// traced draw (diagnostics).
-fn dropped(pipeline: usize) {
-    crate::pipeline::note_drop(pipeline as This);
-    #[cfg(feature = "diagnostics")]
-    if let Some(last) = FRAME.lock().unwrap_or_else(|e| e.into_inner()).last_mut() {
-        last.push_str(" DROPPED");
-    }
-}
-
 /// Dispatches run on the host so far.
 static DISPATCHED: AtomicU64 = AtomicU64::new(0);
 
@@ -1072,6 +1062,69 @@ impl State {
             .find(|h| h.index(handle).is_some())
     }
 
+    /// Stack-allocated snapshot of currently bound render target descriptions
+    /// for cold-start bake classification (`pipeline_wait`).
+    fn collect_target_descs(&self) -> ([crate::pipeline_wait::TargetDesc; 8], usize) {
+        let mut out = [crate::pipeline_wait::TargetDesc {
+            dimension: 0,
+            width: 0,
+            height: 0,
+            depth_or_array: 0,
+            mip_levels: 0,
+            format: 0,
+            sample_count: 1,
+            presented: false,
+            rt_drawn: false,
+            has_srv: false,
+        }; 8];
+        let mut count = 0usize;
+        for &t in &self.targets {
+            if count >= out.len() {
+                break;
+            }
+            if let Some(desc) = crate::resource::target_desc(t as This) {
+                out[count] = desc;
+                count += 1;
+            }
+        }
+        (out, count)
+    }
+
+    /// Resolves the bound graphics/mesh pipeline using the fast path when
+    /// already built and used, otherwise classifying its cold-start wait rule
+    /// against the bound render targets and depth attachment.
+    fn draw_host_pipeline(&self) -> Option<&'static HostPipeline> {
+        let p = self.pipeline as This;
+        if let Some(hp) = crate::pipeline::host_pipeline_ready_fast(p) {
+            return Some(hp);
+        }
+        let (targets, count) = self.collect_target_descs();
+        crate::pipeline::host_pipeline_for_draw(p, &targets[..count], self.depth != 0)
+    }
+
+    /// Marks currently bound render targets and pipeline as having completed a
+    /// draw (only called after the draw succeeds, never on clears or drops).
+    fn mark_targets_drawn(&self) {
+        for &t in &self.targets {
+            crate::resource::mark_rt_drawn(t as This);
+        }
+        crate::pipeline::mark_drawn(self.pipeline as This);
+    }
+
+    /// Counts a dropped graphics/mesh draw attributed to its draw-time wait rule.
+    fn drop_draw(&self) {
+        let (targets, count) = self.collect_target_descs();
+        crate::pipeline::note_drop_for_draw(
+            self.pipeline as This,
+            &targets[..count],
+            self.depth != 0,
+        );
+        #[cfg(feature = "diagnostics")]
+        if let Some(last) = FRAME.lock().unwrap_or_else(|e| e.into_inner()).last_mut() {
+            last.push_str(" DROPPED");
+        }
+    }
+
     /// Brings the host list up to date for a draw; false if the draw cannot
     /// run on the host.
     fn prepare(&mut self, list: &HostList, indexed: bool) -> bool {
@@ -1080,7 +1133,7 @@ impl State {
 
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
     fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let Some(p) = self.draw_host_pipeline() else {
             return false;
         };
         if p.compute || p.mesh != mesh {
@@ -3270,6 +3323,7 @@ impl State {
                         );
                     }
                     Self::note_executed_write(list, hp, false);
+                    self.mark_targets_drawn();
                     DRAWN.fetch_add(1, Ordering::Relaxed);
                     true
                 }
@@ -3277,7 +3331,7 @@ impl State {
             };
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
-            dropped(self.pipeline);
+            self.drop_draw();
         }
     }
 
@@ -3709,7 +3763,7 @@ impl State {
         let ready = self.prepare(list, false);
         // A pipeline with the rectangle geometry stage draws the title's
         // vertices as they are; any other gets its rectangles expanded.
-        let rects = self.topology == RECTANGLES && !self.completes_rects();
+        let rects = ready && self.topology == RECTANGLES && !self.completes_rects_peek();
         let ran = ready && (!rects || self.rectangles(list, vertices, first));
         if ran {
             // Rectangles were expanded into their own vertex buffers.
@@ -3743,18 +3797,25 @@ impl State {
                 );
             }
             Self::note_executed_write(list, hp, false);
+            self.mark_targets_drawn();
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
-            dropped(self.pipeline);
+            self.drop_draw();
         }
     }
 
     /// Whether the bound pipeline completes rectangles itself, in the
     /// geometry stage rectangle pipelines get (`HostPipeline::rects`).
     fn completes_rects(&self) -> bool {
-        crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p| p.rects)
+        self.draw_host_pipeline().is_some_and(|p| p.rects)
+    }
+
+    /// Non-blocking variant of [`Self::completes_rects`] used after `prepare`
+    /// already resolved the pipeline.
+    fn completes_rects_peek(&self) -> bool {
+        crate::pipeline::host_pipeline_peek(self.pipeline as This).is_some_and(|p| p.rects)
     }
 
     /// Binds vertex buffers holding the rectangles of vertices `first..first
@@ -3872,11 +3933,12 @@ impl State {
                 );
             }
             Self::note_executed_write(list, hp, false);
+            self.mark_targets_drawn();
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
-            dropped(self.pipeline);
+            self.drop_draw();
         }
     }
 }
@@ -3937,8 +3999,16 @@ impl State {
         const DISPATCH: u32 = 2;
         const MESH: u32 = 10;
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
-            crate::pipeline::note_drop(self.pipeline as This);
+        let Some(p) = (if kind == DISPATCH {
+            crate::pipeline::host_pipeline(self.pipeline as This)
+        } else {
+            self.draw_host_pipeline()
+        }) else {
+            if kind == DISPATCH {
+                crate::pipeline::note_drop(self.pipeline as This);
+            } else {
+                self.drop_draw();
+            }
             return false;
         };
         // Indirect rectangles (the title's tiled lighting, 256
@@ -4403,6 +4473,7 @@ impl State {
             }
             Self::note_executed_write(list, Some(p), ambient_ran);
         } else {
+            self.mark_targets_drawn();
             DRAWN.fetch_add(1, Ordering::Relaxed);
             Self::note_executed_write(list, Some(p), false);
         }

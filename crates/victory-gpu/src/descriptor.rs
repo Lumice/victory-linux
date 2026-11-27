@@ -1377,6 +1377,8 @@ pub(crate) extern "system" fn create_srv(
     desc: *const [u32; 10],
     handle: u64,
 ) {
+    #[cfg(windows)]
+    crate::resource::mark_srv_created(resource);
     record(handle, View::Shader(resource as usize, words(desc)));
 }
 

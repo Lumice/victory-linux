@@ -49,7 +49,7 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -798,6 +798,9 @@ fn write_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()>
 /// Title pipeline keys requested by draws or dispatches (this run and the last).
 static USED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 static USED_CHANGED: AtomicBool = AtomicBool::new(false);
+/// Number of early pipeline keys originally loaded from disk at startup (before
+/// this run adds new keys via `note_used`), used to detect a cold cache.
+static INITIAL_EARLY_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 fn used() -> std::sync::MutexGuard<'static, Option<HashSet<String>>> {
     let mut used = USED.lock().unwrap_or_else(|e| e.into_inner());
@@ -807,10 +810,17 @@ fn used() -> std::sync::MutexGuard<'static, Option<HashSet<String>>> {
             .and_then(|d| std::fs::read_to_string(d.join(EARLY_FILE)).ok())
             .unwrap_or_default();
         let set: HashSet<String> = listed.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect();
+        INITIAL_EARLY_COUNT.store(set.len(), Ordering::Relaxed);
         tracing::info!(pipelines = set.len(), "title pipelines to start early");
         *used = Some(set);
     }
     used
+}
+
+/// Number of early pipeline keys loaded from `early-pipelines.txt` at startup.
+pub(crate) fn initial_early_count() -> usize {
+    drop(used());
+    INITIAL_EARLY_COUNT.load(Ordering::Relaxed)
 }
 
 /// Whether the title pipeline with `key` was requested in this or an earlier run.

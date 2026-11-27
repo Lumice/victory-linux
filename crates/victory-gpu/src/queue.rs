@@ -154,6 +154,7 @@ fn send_behind(this: This, planes: u32, plane_parameters: *const Plane) -> bool 
     }
     // SAFETY: the plane lists `count` resources.
     let resource = unsafe { *plane.resources };
+    crate::resource::mark_presented(resource);
     let Some(texture) = crate::resource::host_resource(resource) else {
         return false;
     };
@@ -1365,6 +1366,13 @@ fn present_now(this: This, planes: u32, plane_parameters: *const Plane) -> HRESU
         }
     }
     #[cfg(windows)]
+    {
+        static LAST_DRAWN: AtomicU64 = AtomicU64::new(0);
+        let now_drawn = crate::draw::drawn();
+        let prev_drawn = LAST_DRAWN.swap(now_drawn, Ordering::Relaxed);
+        crate::pipeline::note_frame_presented(now_drawn.saturating_sub(prev_drawn));
+    }
+    #[cfg(windows)]
     crate::drawdebug::present(frame, crate::draw::drawn());
     #[cfg(all(windows, feature = "diagnostics"))]
     {
@@ -1385,6 +1393,7 @@ fn present_now(this: This, planes: u32, plane_parameters: *const Plane) -> HRESU
         && let Some(texture) = crate::resource::host_resource(resource)
         && let Some(host) = crate::host::host()
     {
+        crate::resource::mark_presented(resource);
         const COPY_SOURCE: u32 = 0x800;
         let state = crate::resource::host_transition(resource, COPY_SOURCE)
             .map_or(COPY_SOURCE, |(_, before)| before);
@@ -1394,7 +1403,10 @@ fn present_now(this: This, planes: u32, plane_parameters: *const Plane) -> HRESU
         const READABLE: u32 = 0x80;
         // SAFETY: the title passes `planes` plane descriptions.
         let second = unsafe { second_plane(planes, plane_parameters, resource) }
-            .and_then(|r| Some((r, crate::resource::host_resource(r)?)));
+            .and_then(|r| {
+                crate::resource::mark_presented(r);
+                Some((r, crate::resource::host_resource(r)?))
+            });
         let over = second.map(|(r, t)| {
             let was = crate::resource::host_transition(r, READABLE).map_or(READABLE, |(_, before)| before);
             (r, t, was)
