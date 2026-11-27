@@ -94,7 +94,12 @@ impl Heap {
         self.host
             .get_or_init(|| {
                 let step = u64::from(increment(self.desc.kind)?);
-                let h = host::HostHeap::new(self.samplers(), self.desc.count)?;
+                let h = host::HostHeap::new_for_title(
+                    self.samplers(),
+                    self.desc.count,
+                    self.start,
+                    step,
+                )?;
                 for i in pending.drain(..) {
                     h.mirror(i, self.start + u64::from(i) * step, false);
                 }

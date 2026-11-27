@@ -72,11 +72,91 @@ pub(crate) fn parse_show_new_later(val: Option<&str>) -> bool {
     val.is_some_and(|v| v.trim() == "1")
 }
 
-/// Whether fence-ordered deferred descriptor publication and retirement is
-/// active (`VICTORY_SHOW_NEW_LATER=1`; default off).
+/// Configured `VICTORY_SHOW_NEW_LATER` state (`VICTORY_SHOW_NEW_LATER=1`; default off).
 pub(crate) fn show_new_later() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| parse_show_new_later(std::env::var("VICTORY_SHOW_NEW_LATER").ok().as_deref()))
+}
+
+/// Default `VICTORY_PLACE_RETRY_FRAMES`: `0`, throttling off (opt-in, like
+/// every blackfix switch). `60` is the value the blackfix2 profile uses.
+pub(crate) const DEFAULT_PLACE_RETRY_FRAMES: u64 = 0;
+
+/// Maximum configurable `VICTORY_PLACE_RETRY_FRAMES`.
+pub(crate) const MAX_PLACE_RETRY_FRAMES: u64 = 3600;
+
+/// Parses `VICTORY_PLACE_RETRY_FRAMES` (only read when `VICTORY_KEEP_SHOWN > 0`):
+/// - unset / empty / invalid -> [`DEFAULT_PLACE_RETRY_FRAMES`] (0: off)
+/// - `"0"` -> `0` (off; legacy per-use retry)
+/// - positive integer -> clamped to `1..=3600` frames
+pub(crate) fn parse_place_retry_frames(val: Option<&str>) -> u64 {
+    let Some(raw) = val.map(str::trim).filter(|s| !s.is_empty()) else {
+        return DEFAULT_PLACE_RETRY_FRAMES;
+    };
+    match raw.parse::<u64>() {
+        Ok(0) => 0,
+        Ok(n) => n.min(MAX_PLACE_RETRY_FRAMES),
+        Err(_) => DEFAULT_PLACE_RETRY_FRAMES,
+    }
+}
+
+/// Configured `VICTORY_PLACE_RETRY_FRAMES` interval (`0` = disabled).
+pub(crate) fn place_retry_frames() -> u64 {
+    static FRAMES: OnceLock<u64> = OnceLock::new();
+    *FRAMES.get_or_init(|| {
+        parse_place_retry_frames(std::env::var("VICTORY_PLACE_RETRY_FRAMES").ok().as_deref())
+    })
+}
+
+/// Monotonic counter bumped whenever VRAM headroom can improve (idle texture
+/// eviction in `resource::let_go_idle`, `HostTexture::drop`, or tile-pool heap
+/// release in `tiles::give_back`).
+static ROOM_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Signals that VRAM headroom may have improved so VRAM-starved placement
+/// failures retry on their next use without waiting for `VICTORY_PLACE_RETRY_FRAMES`.
+pub(crate) fn bump_room_epoch() {
+    ROOM_EPOCH.fetch_add(1, Ordering::Release);
+}
+
+/// Current VRAM headroom epoch.
+pub(crate) fn room_epoch() -> u64 {
+    ROOM_EPOCH.load(Ordering::Acquire)
+}
+
+/// Bookkeeping for a descriptor slot whose last placement failed under
+/// `VICTORY_KEEP_SHOWN > 0`, preventing per-frame neutral stand-in rewrites.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FailedPlacement {
+    pub(crate) key: u64,
+    pub(crate) retry_frame: u64,
+    pub(crate) room_epoch: u64,
+    /// True if `resource::room_lately()` was already true when placement failed
+    /// (failure was structural, e.g. address 0 or `!fits`, so freeing VRAM will
+    /// not resolve it immediately).
+    pub(crate) room_was_ok: bool,
+    /// True once a stand-in (or kept previous view) is already in the slot for
+    /// this key so repeated failures do not rewrite the descriptor again.
+    pub(crate) standin_written: bool,
+}
+
+/// Whether `mirror_inner` should retry placing a slot that previously failed
+/// with `failed`.
+pub(crate) fn should_retry_placement(
+    failed: FailedPlacement,
+    key: u64,
+    frame: u64,
+    current_room_epoch: u64,
+    room_ok_now: bool,
+    retry_frames: u64,
+) -> bool {
+    if retry_frames == 0 || failed.key != key {
+        return true;
+    }
+    if !failed.room_was_ok && current_room_epoch != failed.room_epoch && room_ok_now {
+        return true;
+    }
+    frame >= failed.retry_frame
 }
 
 /// Classifies the relationship between two placed non-buffer SRV texture views.
@@ -160,6 +240,8 @@ pub(crate) enum PublishSource {
     DrawList,
     /// Newly created title-filled host texture held back until prior work retires.
     NewTexture,
+    /// Residency-aware mip clamp update (`VICTORY_TEXTURE_PARTIAL_MINLOD=1`).
+    Residency,
 }
 
 /// Operation deferred on a single shader-visible descriptor slot until a GPU
@@ -241,6 +323,18 @@ impl<H> DeferredQueue<H> {
 
     pub(crate) fn min_fence(&self) -> u64 {
         self.min_fence
+    }
+
+    /// Whether [`Self::schedule_publish`] of `key` at `(heap_id, index)` would
+    /// only queue into an idle slot or coalesce with a pending publish of the
+    /// same key: never supersede a pending publish of another key nor cancel a
+    /// pending unmake (residency republishes, `VICTORY_TEXTURE_PARTIAL_MINLOD=1`).
+    pub(crate) fn publish_would_coalesce_or_queue(&self, heap_id: u64, index: u32, key: u64) -> bool {
+        match self.slots.get(&(heap_id, index)).map(|op| op.kind) {
+            None => true,
+            Some(PendingSlotKind::Publish { key: old_key, .. }) => old_key == key,
+            Some(PendingSlotKind::Unmake { .. }) => false,
+        }
     }
 
     /// Schedules a deferred `Publish` for `(heap_id, index)` once the GPU fence
@@ -505,6 +599,10 @@ pub(crate) static NEUTRAL_WRITTEN: AtomicU64 = AtomicU64::new(0);
 /// `[kept_old, used_neutral]`.
 pub(crate) static PLACEMENT_AVOIDED_NULL: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Placement-failure retry throttling counters (`VICTORY_PLACE_RETRY_FRAMES`):
+/// `[skipped_fast, retried, failed_again_reused_standin]`.
+pub(crate) static PLACEMENT_RETRY_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
 /// Fence-deferred descriptor visibility counters (`VICTORY_SHOW_NEW_LATER=1`):
 /// - `[0]`: heap_worker publishes deferred behind upload fence
 /// - `[1]`: draw-list publishes deferred behind list fence
@@ -514,7 +612,8 @@ pub(crate) static PLACEMENT_AVOIDED_NULL: [AtomicU64; 2] = [const { AtomicU64::n
 /// - `[5]`: unmakes deferred (`unmake_stale` + `texture_slot_gone`)
 /// - `[6]`: deferred unmakes applied after fence retired
 /// - `[7]`: deferred unmakes cancelled/skipped (replaced or remapped)
-pub(crate) static SHOW_LATER: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// - `[8]`: residency mip-clamp publishes deferred behind upload fence
+pub(crate) static SHOW_LATER: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 
 /// Records one `VICTORY_KEEP_SHOWN` rewrite decision.
 pub(crate) fn note_rewritten(kin: Kin, kept: bool) {
@@ -726,5 +825,67 @@ mod tests {
         assert_eq!(q.cancel_heap(1), 1);
         assert!(q.is_empty());
         assert_eq!(q.min_fence(), u64::MAX);
+    }
+
+    #[test]
+    fn residency_republish_never_supersedes_or_cancels() {
+        let mut q: DeferredQueue<()> = DeferredQueue::new();
+        // Idle slot: queues.
+        assert!(q.publish_would_coalesce_or_queue(1, 7, 0x10));
+        q.schedule_publish(1, (), 7, 0x1000, 0x20, 50, PublishSource::HeapWorker);
+        // Same key pending: coalesces (fence raised to max).
+        assert!(q.publish_would_coalesce_or_queue(1, 7, 0x20));
+        // Older key while a newer key's publish is pending: must not supersede it.
+        assert!(!q.publish_would_coalesce_or_queue(1, 7, 0x10));
+        // Pending unmake: must not cancel it.
+        q.schedule_unmake(1, (), 9, 0x30, false, 60);
+        assert!(!q.publish_would_coalesce_or_queue(1, 9, 0x30));
+        // Other heap, same index: independent.
+        assert!(q.publish_would_coalesce_or_queue(2, 7, 0x10));
+    }
+
+    #[test]
+    fn place_retry_frames_parsing_and_throttling_policy() {
+        assert_eq!(DEFAULT_PLACE_RETRY_FRAMES, 0, "opt-in: off unless set");
+        assert_eq!(parse_place_retry_frames(None), 0);
+        assert_eq!(parse_place_retry_frames(Some("")), 0);
+        assert_eq!(parse_place_retry_frames(Some("bad")), 0);
+        assert_eq!(parse_place_retry_frames(Some("60")), 60);
+        assert_eq!(parse_place_retry_frames(Some("0")), 0);
+        assert_eq!(parse_place_retry_frames(Some("120")), 120);
+        assert_eq!(parse_place_retry_frames(Some("99999")), MAX_PLACE_RETRY_FRAMES);
+
+        // Structural failure (room was already ok, e.g. start=0x0):
+        // does not retry on room epoch bumps; waits until retry_frame or key change.
+        let structural = FailedPlacement {
+            key: 42,
+            retry_frame: 160,
+            room_epoch: 5,
+            room_was_ok: true,
+            standin_written: true,
+        };
+        assert!(!should_retry_placement(structural, 42, 100, 5, true, 60));
+        assert!(!should_retry_placement(structural, 42, 159, 9, true, 60));
+        assert!(should_retry_placement(structural, 42, 160, 5, true, 60));
+        // Key change always retries immediately.
+        assert!(should_retry_placement(structural, 43, 101, 5, true, 60));
+        // retry_frames == 0 disables throttling.
+        assert!(should_retry_placement(structural, 42, 101, 5, true, 0));
+
+        // VRAM-pressure failure (`room_was_ok == false`):
+        // stays skipped while room_epoch unchanged or room still tight;
+        // retries immediately once room_epoch advances AND room_ok_now is true.
+        let oom = FailedPlacement {
+            key: 77,
+            retry_frame: 160,
+            room_epoch: 5,
+            room_was_ok: false,
+            standin_written: true,
+        };
+        assert!(!should_retry_placement(oom, 77, 105, 5, false, 60));
+        assert!(!should_retry_placement(oom, 77, 105, 6, false, 60));
+        assert!(!should_retry_placement(oom, 77, 105, 5, true, 60));
+        assert!(should_retry_placement(oom, 77, 105, 6, true, 60));
+        assert!(should_retry_placement(oom, 77, 160, 5, false, 60));
     }
 }

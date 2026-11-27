@@ -234,6 +234,7 @@ fn give_back(index: usize, runs: &[(u32, u32)]) {
         pool[index] = None;
         STATS[3].fetch_sub(u64::from(HEAP_TILES) * TILE, Ordering::Relaxed);
         STATS[8].fetch_add(1, Ordering::Relaxed);
+        crate::descriptor_fence::bump_room_epoch();
     }
 }
 

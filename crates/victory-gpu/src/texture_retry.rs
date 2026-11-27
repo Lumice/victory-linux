@@ -23,6 +23,15 @@ use std::sync::atomic::AtomicU64;
 pub(crate) const LEGACY_PARTIAL_RETRY_FRAMES: u64 = 30;
 /// Legacy retry interval (frames) for `!whole` texture objects in `heap_textures`.
 pub(crate) const LEGACY_OBJECT_PARTIAL_RETRY_FRAMES: u64 = 120;
+/// Maximum fast-capped `TextureQueue` looks when page 0 is already committed
+/// before relaxing back to the full `most` backoff cap.
+pub(crate) const QUEUE_FAST_LOOKS_PAGE0: u8 = 8;
+/// Maximum fast-capped `TextureQueue` looks when page 0 is still missing
+/// before relaxing back to the full `most` backoff cap.
+pub(crate) const QUEUE_FAST_LOOKS_NO_PAGE0: u8 = 12;
+/// Maximum same-mapped content-change reuploads per `TextureQueue` partial slot
+/// (resets if `mapped` grows or the slot is rewritten/remapped).
+pub(crate) const QUEUE_MAX_SAME_MAPPED_REUPLOADS: u8 = 4;
 
 /// Parses `VICTORY_TEXTURE_NO_WAIT_MAPPED`: `"1"` -> `true`, else `false`.
 pub(crate) fn parse_no_wait_mapped(val: Option<&str>) -> bool {
@@ -82,22 +91,83 @@ pub(crate) fn partial_refresh_due(
     frame >= at.saturating_add(wait)
 }
 
-/// Caps `heap_textures` backoff (`most`) for a partly-mapped placed texture
-/// whose mapped byte count has not grown since its last upload.
+/// Retry decision for a partly-mapped placed texture in `TextureQueue` whose
+/// mapped byte count has not grown since its last upload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct QueueRetryDecision {
+    /// Frames to wait before looking at this slot again (`due = frame + wait`).
+    pub(crate) wait: u64,
+    /// True when `wait` is strictly shorter than the legacy `most`-capped wait.
+    pub(crate) is_fast: bool,
+    /// True on the exact look where the slot exhausts its bounded fast window
+    /// and relaxes back to legacy backoff.
+    pub(crate) relaxed_now: bool,
+}
+
+/// Computes the bounded backoff wait for a partly-mapped `TextureQueue` slot.
 ///
-/// Leaves backoff unchanged when page 0 is already committed (distant textures
-/// intentionally keep high mips unmapped) and caps at `retry_frames` only when
-/// page 0 itself is missing.
-pub(crate) fn heap_partial_backoff_cap(
+/// - When `retry_frames == 0`: exact legacy exponential backoff `(1 << looks).min(most)`.
+/// - When `retry_frames > 0`: caps exponential backoff at `retry_frames` (or
+///   `retry_frames.min(4).max(1)` while page 0 is missing) for a bounded number
+///   of looks (`QUEUE_FAST_LOOKS_PAGE0` / `QUEUE_FAST_LOOKS_NO_PAGE0`) so
+///   streaming textures catch late-arriving pages quickly, then relaxes back to
+///   `most` so permanently sparse textures do not hammer `heap_worker`.
+pub(crate) fn queue_partial_retry_decision(
+    looks: u8,
     most: u64,
     page0_committed: bool,
     retry_frames: u64,
-) -> u64 {
-    if retry_frames == 0 || page0_committed {
-        most
-    } else {
-        most.min(retry_frames)
+) -> QueueRetryDecision {
+    let cap_most = most.max(1);
+    let exp = 1u64 << looks.min(16);
+    let legacy_wait = exp.min(cap_most);
+    if retry_frames == 0 {
+        return QueueRetryDecision {
+            wait: legacy_wait,
+            is_fast: false,
+            relaxed_now: false,
+        };
     }
+    let fast_limit = if page0_committed {
+        QUEUE_FAST_LOOKS_PAGE0
+    } else {
+        QUEUE_FAST_LOOKS_NO_PAGE0
+    };
+    let fast_cap = if page0_committed {
+        cap_most.min(retry_frames)
+    } else {
+        cap_most.min(retry_frames.min(4).max(1))
+    };
+    if looks < fast_limit {
+        let wait = exp.min(fast_cap);
+        QueueRetryDecision {
+            wait,
+            is_fast: wait < legacy_wait,
+            relaxed_now: false,
+        }
+    } else {
+        QueueRetryDecision {
+            wait: legacy_wait,
+            is_fast: false,
+            relaxed_now: looks == fast_limit && legacy_wait > fast_cap,
+        }
+    }
+}
+
+/// Whether `heap_textures` should sample a 48 KiB content fingerprint on a
+/// partly-mapped slot whose mapped byte count stayed unchanged, to detect
+/// in-place streaming writes into already-mapped pages.
+///
+/// Strictly bounded to at most 3 looks (`looks` 1, 3, 6) and at most
+/// [`QUEUE_MAX_SAME_MAPPED_REUPLOADS`] reuploads per partial slot.
+pub(crate) const fn should_recheck_partial_content(
+    looks: u8,
+    part_reuploads: u8,
+    retry_frames: u64,
+) -> bool {
+    retry_frames > 0
+        && part_reuploads < QUEUE_MAX_SAME_MAPPED_REUPLOADS
+        && matches!(looks, 1 | 3 | 6)
 }
 
 /// Retry delay (in frames) for `!whole` texture objects in `heap_textures`.
@@ -116,6 +186,18 @@ pub(crate) static NO_WAIT_FALLBACK: [AtomicU64; 2] = [const { AtomicU64::new(0) 
 /// Count of actively-sampled partial refreshes triggered earlier than the
 /// legacy 30-frame window (`VICTORY_TEXTURE_PARTIAL_RETRY`).
 pub(crate) static PARTIAL_FAST_RETRIES: AtomicU64 = AtomicU64::new(0);
+
+/// Count of `TextureQueue` partial-slot retries scheduled faster than the
+/// legacy `most`-capped backoff (`VICTORY_TEXTURE_PARTIAL_RETRY`).
+pub(crate) static QUEUE_PARTIAL_FAST_RETRIES: AtomicU64 = AtomicU64::new(0);
+
+/// Count of `TextureQueue` partial slots re-uploaded because mapped content
+/// changed in place while mapped byte count stayed unchanged.
+pub(crate) static QUEUE_PARTIAL_REUPLOAD_SAME_MAPPED: AtomicU64 = AtomicU64::new(0);
+
+/// Count of `TextureQueue` partial slots that exhausted their bounded fast
+/// retry window and relaxed back to legacy backoff.
+pub(crate) static QUEUE_PARTIAL_RELAXED: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(test)]
 mod tests {
@@ -159,13 +241,69 @@ mod tests {
     }
 
     #[test]
-    fn heap_backoff_caps_only_when_page0_is_missing() {
-        assert_eq!(heap_partial_backoff_cap(64, false, 0), 64);
-        assert_eq!(heap_partial_backoff_cap(64, true, 8), 64);
-        assert_eq!(heap_partial_backoff_cap(64, false, 8), 8);
-        assert_eq!(heap_partial_backoff_cap(4, false, 8), 4);
+    fn queue_partial_retry_is_fast_and_bounded_for_both_page0_states() {
+        // Off (retry_frames = 0): exact legacy exponential backoff up to `most`.
+        for (looks, expected) in [(0, 1), (1, 2), (2, 4), (3, 8), (4, 16), (6, 64), (10, 64)] {
+            let d = queue_partial_retry_decision(looks, 64, true, 0);
+            assert_eq!(d.wait, expected);
+            assert!(!d.is_fast);
+            assert!(!d.relaxed_now);
+        }
+
+        // retry_frames = 8, page0 = true: fast-capped at 8f for looks 4..8,
+        // relaxes to 64f at look 8, stays 64f thereafter.
+        assert_eq!(
+            queue_partial_retry_decision(3, 64, true, 8),
+            QueueRetryDecision { wait: 8, is_fast: false, relaxed_now: false }
+        );
+        for looks in 4..QUEUE_FAST_LOOKS_PAGE0 {
+            assert_eq!(
+                queue_partial_retry_decision(looks, 64, true, 8),
+                QueueRetryDecision { wait: 8, is_fast: true, relaxed_now: false },
+                "looks={looks}"
+            );
+        }
+        assert_eq!(
+            queue_partial_retry_decision(QUEUE_FAST_LOOKS_PAGE0, 64, true, 8),
+            QueueRetryDecision { wait: 64, is_fast: false, relaxed_now: true }
+        );
+        assert_eq!(
+            queue_partial_retry_decision(QUEUE_FAST_LOOKS_PAGE0 + 1, 64, true, 8),
+            QueueRetryDecision { wait: 64, is_fast: false, relaxed_now: false }
+        );
+
+        // retry_frames = 8, page0 = false: tighter 4f cap for looks 3..12, then relaxes.
+        for looks in 3..QUEUE_FAST_LOOKS_NO_PAGE0 {
+            assert_eq!(
+                queue_partial_retry_decision(looks, 64, false, 8),
+                QueueRetryDecision { wait: 4, is_fast: true, relaxed_now: false },
+                "looks={looks}"
+            );
+        }
+        assert_eq!(
+            queue_partial_retry_decision(QUEUE_FAST_LOOKS_NO_PAGE0, 64, false, 8),
+            QueueRetryDecision { wait: 64, is_fast: false, relaxed_now: true }
+        );
+
+        // When `most` is already smaller than `retry_frames`, never exceeds `most`.
+        assert_eq!(
+            queue_partial_retry_decision(5, 4, true, 8),
+            QueueRetryDecision { wait: 4, is_fast: false, relaxed_now: false }
+        );
 
         assert_eq!(object_partial_retry_delay(0), 120);
         assert_eq!(object_partial_retry_delay(8), 8);
+    }
+
+    #[test]
+    fn partial_content_recheck_is_strictly_bounded() {
+        assert!(!should_recheck_partial_content(1, 0, 0));
+        assert!(!should_recheck_partial_content(0, 0, 8));
+        assert!(should_recheck_partial_content(1, 0, 8));
+        assert!(!should_recheck_partial_content(2, 0, 8));
+        assert!(should_recheck_partial_content(3, 1, 8));
+        assert!(should_recheck_partial_content(6, 3, 8));
+        assert!(!should_recheck_partial_content(7, 0, 8));
+        assert!(!should_recheck_partial_content(1, QUEUE_MAX_SAME_MAPPED_REUPLOADS, 8));
     }
 }
