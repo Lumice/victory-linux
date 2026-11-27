@@ -31,6 +31,8 @@
 //! `VICTORY_AMBIENT_SHADE=<strength>,<radius in metres>` sets the creases.
 //! `VICTORY_AMBIENT_ONCE=1`: one bounce of the title's own light, without the
 //! stand-in's light coming back to it ([`once`]).
+//! `VICTORY_AMBIENT_SCRUB_VIOLET=1`: drop magenta/violet leftover probe memory
+//! before `raise` (`victory-nvidia 826ba150`).
 //!
 //! The air of a room is lit by the same probes: without rays they hold the
 //! sky's light indoors too, a brown veil at sunset. `VICTORY_AMBIENT_AIR`
@@ -149,6 +151,22 @@ fn once() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_ONCE").is_some_and(|v| v == "1"))
 }
 
+/// `VICTORY_AMBIENT_SCRUB_VIOLET=1`: drop magenta/violet stale probe garbage
+/// before `raise` (`victory-nvidia 826ba150`, PR #29).
+fn scrub_violet() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_SCRUB_VIOLET").is_some_and(|v| v == "1"))
+}
+
+/// Pure model of the violet/magenta stale-probe garbage filter in `raise`
+/// (`victory-nvidia 826ba150`). Sky light keeps green > 0.4 * blue and sunsets
+/// keep blue low, so neither is dropped.
+fn is_violet_probe_garbage([r, g, b]: [f32; 3]) -> bool {
+    let magenta = g < 0.5 * r.min(b) && r.max(b) > 0.02;
+    let blue_violet = b > 2.5 * g && b > r && b > 0.02;
+    magenta || blue_violet
+}
+
 /// The most the air scatters, as a multiple of the light around
 /// (`VICTORY_AMBIENT_AIR=<multiple>`; unset or 0: what the title has).
 fn air() -> f32 {
@@ -172,7 +190,7 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=12, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=13, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -182,6 +200,7 @@ cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
     float follow; float most; float air; float once;
+    float scrub_violet;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
@@ -373,6 +392,14 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
     float3 was = unpack(light[p]);
+    if (scrub_violet > 0.0) {
+        // Magenta/violet garbage the probes' memory held (green far under red and
+        // blue): dropped (`victory-nvidia 826ba150`, from VIctory-Belobug-AMD).
+        if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
+        // And the bluer kind (blue over 2.5x green and over red): sky light keeps
+        // green above 0.4x blue and sunsets keep blue low, so neither is touched.
+        if (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
+    }
     // What the program left counts as far as it can be true: the sky's light
     // outdoors, not the blocks of other memory.
     float top = max(dot(found, LUMA) * most, 1e-6);
@@ -401,6 +428,8 @@ void raise(uint3 at : SV_DispatchThreadID) {
 const CELLS: u64 = 64 * 36;
 #[cfg(windows)]
 const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS) * 16;
+#[cfg(windows)]
+const WORDS: usize = 13;
 #[cfg(windows)]
 const POINT_BYTES: u64 = 160 * 90 * 48;
 
@@ -529,7 +558,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     list.keep(&pass.points);
     let [strength, radius] = shade();
     let floats = [level, constant, strength, radius, 0.1, 0.45];
-    let mut words = [0u32; 12];
+    let mut words = [0u32; WORDS];
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
     }
@@ -539,6 +568,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[9] = most().to_bits();
     words[10] = air().to_bits();
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
+    words[12] = if scrub_violet() { 1.0f32 } else { 0.0 }.to_bits();
     let l = &list.list;
     // End any open per-pipeline card-meter span before replacing the PSO so
     // ambient passes are timed only under `Kind::Ambient`, not charged to the
@@ -551,7 +581,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     unsafe {
         uav_barrier(l);
         l.SetComputeRootSignature(&pass.root);
-        l.SetComputeRoot32BitConstants(0, 12, words.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, WORDS as u32, words.as_ptr().cast(), 0);
         if let Some(depth) = views.depth {
             l.SetComputeRootDescriptorTable(1, depth);
         }
@@ -647,6 +677,22 @@ mod tests {
             assert!(fed > 1.3 * once);
         }
         assert_eq!(settle(0.8, 0.6, &[1.0, 1.0], true), vec![1.0, 1.0]);
+    }
+
+    #[test]
+    fn violet_probe_filter_drops_garbage_and_keeps_sky_and_sunset() {
+        // Magenta probe garbage (green far below red and blue)
+        assert!(is_violet_probe_garbage([0.8, 0.1, 0.9]));
+        // Bluer violet leftover (blue > 2.5 * green and blue > red)
+        assert!(is_violet_probe_garbage([0.2, 0.1, 0.5]));
+        // Daytime sky light keeps green > 0.4 * blue
+        assert!(!is_violet_probe_garbage([0.35, 0.55, 0.95]));
+        // Warm sunset keeps blue low
+        assert!(!is_violet_probe_garbage([0.9, 0.45, 0.15]));
+        // Neutral white/gray
+        assert!(!is_violet_probe_garbage([0.5, 0.5, 0.5]));
+        // Tiny sub-threshold noise is left alone
+        assert!(!is_violet_probe_garbage([0.015, 0.001, 0.019]));
     }
 
     /// The passes compile with the system's compiler and the host takes them.
