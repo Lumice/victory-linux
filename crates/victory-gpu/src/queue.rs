@@ -1032,6 +1032,9 @@ fn execute_now(this: This, count: u32, lists: *const This) {
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+        if crate::drawdebug::recording() {
+            crate::drawdebug::note_submit(lists);
+        }
         if cuts() && !this.is_null() {
             submit_cut(this, lists);
             return;
@@ -1361,6 +1364,8 @@ fn present_now(this: This, planes: u32, plane_parameters: *const Plane) -> HRESU
             tracing::info!(hits, misses, "shaders from the cache and translated so far");
         }
     }
+    #[cfg(windows)]
+    crate::drawdebug::present(frame, crate::draw::drawn());
     #[cfg(all(windows, feature = "diagnostics"))]
     {
         crate::capture::frame_drew(frame, crate::draw::drawn());

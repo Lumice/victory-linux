@@ -1047,10 +1047,6 @@ impl State {
 
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
     fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
-        #[cfg(feature = "diagnostics")]
-        if crate::pipeline::is_skipped(self.pipeline as This) {
-            return false;
-        }
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             return false;
         };
@@ -2676,10 +2672,11 @@ impl State {
         if !crate::indirect::segments_across() {
             list.gather_close_reason(crate::segment_hazard::CloseReason::DispatchPlain);
         }
-        #[cfg(feature = "diagnostics")]
-        if crate::pipeline::is_skipped(self.pipeline as This) {
+        if let Some(reason) =
+            crate::pipeline::check_skip(self.pipeline as This, crate::queue::presented() + 1)
+        {
             DROPPED.fetch_add(1, Ordering::Relaxed);
-            crate::pipeline::note_drop(self.pipeline as This);
+            crate::pipeline::note_why(reason);
             return;
         }
         // A program that walks ray-tracing structures nothing has built.
@@ -2739,6 +2736,15 @@ impl State {
         list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(gx, gy, gz) };
+        if crate::drawdebug::recording() {
+            self.capture_draw(
+                list,
+                p,
+                "dispatch",
+                Some(crate::drawdebug::DirectArgs::Dispatch { groups: [x, y, z] }),
+                None,
+            );
+        }
         let ambient_ran = p
             .stages
             .first()
@@ -3081,12 +3087,125 @@ impl State {
         }
     }
 
+    /// Collects bound vertex/index/UAV ranges and hands the draw/dispatch to
+    /// [`crate::drawdebug::record_draw`] during an active shot frame.
+    fn capture_draw(
+        &self,
+        list: &HostList,
+        p: &HostPipeline,
+        op: &'static str,
+        direct: Option<crate::drawdebug::DirectArgs>,
+        indirect: Option<crate::drawdebug::IndirectCapture<'_>>,
+    ) {
+        let compute = p.compute;
+        let vertex_buffers = if compute {
+            Vec::new()
+        } else {
+            self.vertex
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| v.address != 0 && v.size != 0)
+                .map(|(slot, v)| crate::drawdebug::VbRange {
+                    slot: slot as u32,
+                    va: v.address,
+                    size: v.size,
+                    stride: v.stride,
+                })
+                .collect()
+        };
+        let index_buffer = (!compute && self.index.address != 0 && self.index.size != 0).then_some(
+            crate::drawdebug::IbRange {
+                va: self.index.address,
+                size: self.index.size,
+                format: self.index.format,
+            },
+        );
+        let mut uav_ranges = Vec::new();
+        let uav_limit = Self::root_uav_limit();
+        let roots = self.roots_ref(compute);
+        for stage in &p.stages {
+            let t = stage.translated();
+            for &(slot, _) in &stage.root_uavs {
+                if slot == victory_shader::emit::SLOT_FAULTS {
+                    continue;
+                }
+                if let Some(&Root::View(va)) = roots.get(usize::from(slot)) {
+                    let size = crate::shadow::find(va, 1)
+                        .map_or(0, |s| s.left(va).min(uav_limit));
+                    uav_ranges.push(crate::drawdebug::UavRange {
+                        kind: "root",
+                        stage: stage.shader.stage,
+                        slot,
+                        offset_dwords: 0,
+                        va,
+                        size,
+                        resource: 0,
+                    });
+                }
+            }
+            for u in t
+                .used
+                .iter()
+                .filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Table)
+            {
+                if let Some(&Root::Table(table)) = roots.get(usize::from(u.slot))
+                    && let Some(view) =
+                        crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4)
+                {
+                    let (va, size) =
+                        crate::descriptor::host::buffer_range(&view).unwrap_or((0, 0));
+                    let resource = match view {
+                        View::Unordered(r, ..) => r,
+                        _ => 0,
+                    };
+                    uav_ranges.push(crate::drawdebug::UavRange {
+                        kind: "table",
+                        stage: stage.shader.stage,
+                        slot: u.slot,
+                        offset_dwords: u.table_offset_dwords,
+                        va,
+                        size,
+                        resource,
+                    });
+                }
+            }
+        }
+        let depth_state = if self.depth_state == DEPTH_READ {
+            "read"
+        } else {
+            "write"
+        };
+        crate::drawdebug::record_draw(crate::drawdebug::CaptureInput {
+            list,
+            op,
+            meta: &p.meta,
+            ia_topology: self.topology,
+            direct,
+            indirect,
+            targets: &self.targets,
+            depth: self.depth,
+            depth_state,
+            viewports: &self.viewports,
+            scissors: &self.scissors,
+            vertex_buffers,
+            index_buffer,
+            uav_ranges,
+        });
+    }
+
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
         self.draw_ends_window();
         if self.may_store() {
             list.gather_close_reason(crate::segment_hazard::CloseReason::StoreDraw);
+        }
+        if let Some(reason) =
+            crate::pipeline::check_skip(self.pipeline as This, crate::queue::presented() + 1)
+        {
+            DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::pipeline::note_why(reason);
+            return;
         }
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
@@ -3101,11 +3220,19 @@ impl State {
                     // SAFETY: an open list with everything set.
                     unsafe { l6.DispatchMesh(x, 1, 1) };
                     self.mesh_scissor(list, false);
-                    Self::note_executed_write(
-                        list,
-                        crate::pipeline::host_pipeline(self.pipeline as This),
-                        false,
-                    );
+                    let hp = crate::pipeline::host_pipeline(self.pipeline as This);
+                    if crate::drawdebug::recording()
+                        && let Some(p) = hp
+                    {
+                        self.capture_draw(
+                            list,
+                            p,
+                            "dispatch_mesh",
+                            Some(crate::drawdebug::DirectArgs::DispatchMesh { groups_x: x }),
+                            None,
+                        );
+                    }
+                    Self::note_executed_write(list, hp, false);
                     DRAWN.fetch_add(1, Ordering::Relaxed);
                     true
                 }
@@ -3504,6 +3631,13 @@ impl State {
         if self.may_store() {
             list.gather_close_reason(crate::segment_hazard::CloseReason::StoreDraw);
         }
+        if let Some(reason) =
+            crate::pipeline::check_skip(self.pipeline as This, crate::queue::presented() + 1)
+        {
+            DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::pipeline::note_why(reason);
+            return;
+        }
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
         let ready = self.prepare(list, false);
@@ -3525,11 +3659,24 @@ impl State {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
-            Self::note_executed_write(
-                list,
-                crate::pipeline::host_pipeline(self.pipeline as This),
-                false,
-            );
+            let hp = crate::pipeline::host_pipeline(self.pipeline as This);
+            if crate::drawdebug::recording()
+                && let Some(p) = hp
+            {
+                self.capture_draw(
+                    list,
+                    p,
+                    "draw",
+                    Some(crate::drawdebug::DirectArgs::Draw {
+                        vertices: count,
+                        instances,
+                        first: from,
+                        first_instance,
+                    }),
+                    None,
+                );
+            }
+            Self::note_executed_write(list, hp, false);
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
@@ -3616,6 +3763,13 @@ impl State {
         if self.may_store() {
             list.gather_close_reason(crate::segment_hazard::CloseReason::StoreDraw);
         }
+        if let Some(reason) =
+            crate::pipeline::check_skip(self.pipeline as This, crate::queue::presented() + 1)
+        {
+            DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::pipeline::note_why(reason);
+            return;
+        }
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
         // Indexed rectangles are drawn by the rectangle geometry stage
@@ -3633,11 +3787,25 @@ impl State {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
-            Self::note_executed_write(
-                list,
-                crate::pipeline::host_pipeline(self.pipeline as This),
-                false,
-            );
+            let hp = crate::pipeline::host_pipeline(self.pipeline as This);
+            if crate::drawdebug::recording()
+                && let Some(p) = hp
+            {
+                self.capture_draw(
+                    list,
+                    p,
+                    "draw_indexed",
+                    Some(crate::drawdebug::DirectArgs::DrawIndexed {
+                        indices,
+                        instances,
+                        first,
+                        base,
+                        first_instance,
+                    }),
+                    None,
+                );
+            }
+            Self::note_executed_write(list, hp, false);
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
@@ -3682,9 +3850,10 @@ impl State {
         count: Option<u64>,
     ) -> bool {
         // Skip before the argument clamp can mutate the indirect buffer.
-        #[cfg(feature = "diagnostics")]
-        if crate::pipeline::is_skipped(self.pipeline as This) {
-            crate::pipeline::note_drop(self.pipeline as This);
+        if let Some(reason) =
+            crate::pipeline::check_skip(self.pipeline as This, crate::queue::presented() + 1)
+        {
+            crate::pipeline::note_why(reason);
             return false;
         }
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
@@ -4119,6 +4288,31 @@ impl State {
         };
         if kind == MESH {
             self.mesh_scissor(list, false);
+        }
+        if crate::drawdebug::recording() {
+            let op = match kind {
+                DRAW => "indirect_draw",
+                INDEXED => "indirect_indexed",
+                DISPATCH => "indirect_dispatch",
+                MESH => "indirect_mesh",
+                _ => "indirect_other",
+            };
+            self.capture_draw(
+                list,
+                p,
+                op,
+                None,
+                Some(crate::drawdebug::IndirectCapture {
+                    kind,
+                    stride,
+                    max,
+                    args_va: arguments,
+                    count_va: count,
+                    bounded: &bounded,
+                    offset: at,
+                    is_spread,
+                }),
+            );
         }
         // The scratch buffer stays readable as arguments: the next draw of
         // the window reads it with no barrier, and the next clamp moves it
