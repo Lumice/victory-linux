@@ -562,6 +562,8 @@ pub(crate) struct HostPipeline {
     pub(crate) legacy_writes: crate::segment_hazard::WriteFlags,
     /// Precise memory-writer flags (`VICTORY_SEGMENT_SYNC=writes|writes+state`).
     pub(crate) writes: crate::segment_hazard::WriteFlags,
+    /// Release-enabled drawdebug metadata (pipeline key, stages/names, raster, formats).
+    pub(crate) meta: crate::drawdebug::PipelineMeta,
 }
 
 impl HostPipeline {
@@ -674,6 +676,25 @@ impl HostPipeline {
         for (s, _) in &stages {
             s.translated()?;
         }
+        let pipeline_key = {
+            let mut h = blake3::Hasher::new();
+            for s in shaders {
+                h.update(s.stage.as_bytes());
+                h.update(s.hash.as_bytes());
+            }
+            h.update(g.map(GraphicsState::describe).unwrap_or_default().as_bytes());
+            h.finalize().to_hex()[..32].to_owned()
+        };
+        let stage_hashes: Vec<&str> = shaders.iter().map(|s| s.hash.as_str()).collect();
+        let stage_metas: Vec<crate::drawdebug::StageMeta> = stages
+            .iter()
+            .map(|&(s, _)| crate::drawdebug::StageMeta {
+                stage: s.stage,
+                hash: s.hash.clone(),
+                name: s.program_name().map(str::to_owned),
+                overridden: s.translated().is_some_and(|t| t.overridden),
+            })
+            .collect();
         let host = host()?;
 
         // The root signature the translated shaders' bindings define.
@@ -840,21 +861,33 @@ impl HostPipeline {
                     return None;
                 }
             };
+            let pso_label = crate::drawdebug::format_pso_name(
+                shaders.iter().map(|s| (s.stage, s.hash.as_str())),
+            );
             tracing::info!(?shaders, "host pipeline");
-            crate::host::name(&pso, || format!("{shaders:?}"));
+            crate::drawdebug::name_pso(&pso, || pso_label.clone());
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
                 pso,
                 root,
                 stages: bound,
-                name: format!("{shaders:?}"),
+                name: pso_label,
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
                 state: String::new(),
                 legacy_writes,
                 writes,
+                meta: crate::drawdebug::PipelineMeta {
+                    pipeline_hash: pipeline_key,
+                    stages: stage_metas,
+                    compute: true,
+                    pso_topology: 0,
+                    rt_formats: Vec::new(),
+                    dsv_format: 0,
+                    raster: None,
+                },
             });
         }
         let Some(g) = g else {
@@ -875,15 +908,33 @@ impl HostPipeline {
         } else {
             false
         };
+        let disable_cull =
+            crate::drawdebug::cull_none_applies(cull_none(), &pipeline_key, &stage_hashes);
         let mut state = g.describe();
-        if cull_none() {
+        if disable_cull {
             state.push_str("+cull0");
         }
+        let rt_formats: Vec<i32> = g.targets.RTFormats
+            [..g.targets.NumRenderTargets.min(8) as usize]
+            .iter()
+            .map(|f| f.0)
+            .collect();
+        let effective_rasterizer = rasterizer_for(g.rasterizer, disable_cull);
+        let raster_meta = crate::drawdebug::RasterMeta {
+            cull_mode: g.rasterizer.CullMode.0,
+            effective_cull_mode: effective_rasterizer.CullMode.0,
+            front_ccw: g.rasterizer.FrontCounterClockwise.as_bool(),
+            cull_none_applied: disable_cull,
+        };
         if let Some(ms) = mesh {
             // A mesh program whose outputs pass D3D12's 32 KiB is linked with this pixel
             // program ([`linked`]): the pipeline gets the two made for each other, which bind
-            // as the shared translations do.
-            let pair = stages.get(1).and_then(|(ps, _)| linked(ms, ps));
+            // as the shared translations do. Skip linking if either stage uses a DXIL override
+            // from `VICTORY_SHADER_OVERRIDE_DIR` so the overridden bytecode is preserved.
+            let any_overridden = stage_metas.iter().any(|s| s.overridden);
+            let pair = (!any_overridden)
+                .then(|| stages.get(1).and_then(|(ps, _)| linked(ms, ps)))
+                .flatten();
             let bytecode = |dxil: &[u8]| D3D12_SHADER_BYTECODE {
                 pShaderBytecode: dxil.as_ptr().cast(),
                 BytecodeLength: dxil.len(),
@@ -902,7 +953,16 @@ impl HostPipeline {
                 &[&code_bytes(&ms_code), &code_bytes(&ps_code)],
                 &state,
             );
-            let pso = match mesh_pipeline(&host.device, &root, ms_code, ps_code, g, depth_bounds, &name) {
+            let pso = match mesh_pipeline(
+                &host.device,
+                &root,
+                ms_code,
+                ps_code,
+                g,
+                depth_bounds,
+                disable_cull,
+                &name,
+            ) {
                 Ok(pso) => pso,
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host mesh pipeline refused");
@@ -910,21 +970,33 @@ impl HostPipeline {
                     return None;
                 }
             };
+            let pso_label = crate::drawdebug::format_pso_name(
+                shaders.iter().map(|s| (s.stage, s.hash.as_str())),
+            );
             tracing::info!(?shaders, "host mesh pipeline");
-            crate::host::name(&pso, || format!("{shaders:?}"));
+            crate::drawdebug::name_pso(&pso, || pso_label.clone());
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
                 pso,
                 root,
                 stages: bound,
-                name: format!("{shaders:?}"),
+                name: pso_label,
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
                 state: String::new(),
                 legacy_writes,
                 writes,
+                meta: crate::drawdebug::PipelineMeta {
+                    pipeline_hash: pipeline_key,
+                    stages: stage_metas,
+                    compute: false,
+                    pso_topology: g.topology.0,
+                    rt_formats,
+                    dsv_format: g.depth_format.0,
+                    raster: Some(raster_meta),
+                },
             });
         }
 
@@ -941,9 +1013,10 @@ impl HostPipeline {
                 Err(e) => tracing::warn!(error = %e, ?shaders, "no rectangle geometry stage"),
             }
         }
-        // Diagnostic: make every pipeline draw both faces (`VICTORY_CULL_NONE=1`),
-        // to tell a winding/cull loss (a whole mesh gone) from a shading one.
-        let rasterizer = rasterizer_for(g.rasterizer, cull_none());
+        // Diagnostic: make every pipeline (or those in `VICTORY_CULL_NONE_ONLY`)
+        // draw both faces (`VICTORY_CULL_NONE=1`), to tell a winding/cull loss
+        // (a whole mesh gone) from a shading one.
+        let rasterizer = effective_rasterizer;
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             // SAFETY: a borrowed pointer the description never releases.
             pRootSignature: unsafe { std::mem::transmute_copy(&root) },
@@ -1021,8 +1094,11 @@ impl HostPipeline {
                 return None;
             }
         };
+        let pso_label = crate::drawdebug::format_pso_name(
+            shaders.iter().map(|s| (s.stage, s.hash.as_str())),
+        );
         tracing::info!(?shaders, "host pipeline");
-        crate::host::name(&pso, || format!("{shaders:?}"));
+        crate::drawdebug::name_pso(&pso, || pso_label.clone());
         tracing::debug!(
             ?shaders,
             depth = ?g.depth,
@@ -1039,7 +1115,7 @@ impl HostPipeline {
             pso,
             root,
             stages: bound,
-            name: format!("{shaders:?}"),
+            name: pso_label,
             slots: g.slots(),
             inputs: g.elements(),
             rects: rect_gs.is_some(),
@@ -1073,6 +1149,15 @@ impl HostPipeline {
             },
             legacy_writes,
             writes,
+            meta: crate::drawdebug::PipelineMeta {
+                pipeline_hash: pipeline_key,
+                stages: stage_metas,
+                compute: false,
+                pso_topology: g.topology.0,
+                rt_formats,
+                dsv_format: g.depth_format.0,
+                raster: Some(raster_meta),
+            },
         })
     }
 }
@@ -1261,6 +1346,7 @@ fn mesh_pipeline(
     ps: D3D12_SHADER_BYTECODE,
     g: &GraphicsState,
     depth_bounds: bool,
+    disable_cull: bool,
     name: &str,
 ) -> windows::core::Result<ID3D12PipelineState> {
     use windows::core::Interface;
@@ -1278,7 +1364,7 @@ fn mesh_pipeline(
         samples: Sub<DXGI_SAMPLE_DESC>,
         topology: Sub<D3D12_PRIMITIVE_TOPOLOGY_TYPE>,
     }
-    let rasterizer = rasterizer_for(g.rasterizer, cull_none());
+    let rasterizer = rasterizer_for(g.rasterizer, disable_cull);
     let build = |depth: Sub<_>| {
         let mut stream = Stream {
             root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
@@ -1454,9 +1540,9 @@ mod tests {
         g.targets.NumRenderTargets = 1;
         g.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
         let name = super::super::library::name("mesh test", &root_blob, &[&ms, &ps], &g.describe());
-        mesh_pipeline(&host.device, &root, code(&ms), code(&ps), &g, false, &name).expect("made");
+        mesh_pipeline(&host.device, &root, code(&ms), code(&ps), &g, false, false, &name).expect("made");
         let loaded = super::super::library::LOADED.load(Ordering::Relaxed);
-        mesh_pipeline(&host.device, &root, code(&ms), code(&ps), &g, false, &name).expect("made again");
+        mesh_pipeline(&host.device, &root, code(&ms), code(&ps), &g, false, false, &name).expect("made again");
         assert!(
             super::super::library::LOADED.load(Ordering::Relaxed) > loaded,
             "the mesh pipeline was compiled again instead of loaded from the library"

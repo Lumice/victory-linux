@@ -72,9 +72,21 @@ pub(crate) struct Shader {
     walks: OnceLock<bool>,
 }
 
+impl Shader {
+    /// Program name as spelled in the shader container (`CS_...`, `MS_...`, `PS_...`),
+    /// skipping `SV_*` system-value semantics (Flamingo 03479ddf).
+    pub(crate) fn program_name(&self) -> Option<&str> {
+        crate::drawdebug::program_name(&self.container)
+    }
+}
+
 impl std::fmt::Debug for Shader {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} {}", self.stage, self.hash)
+        write!(f, "{} {}", self.stage, self.hash)?;
+        match self.program_name() {
+            Some(name) => write!(f, " {name}"),
+            None => Ok(()),
+        }
     }
 }
 
@@ -150,6 +162,8 @@ pub(crate) struct Translated {
     /// (image/texture) `ResourceType::Uav` in `UsedResource`.
     pub(crate) has_table_buffer_uav: bool,
     pub(crate) has_table_image_uav: bool,
+    /// True when `host.dxil` came from `VICTORY_SHADER_OVERRIDE_DIR`.
+    pub(crate) overridden: bool,
 }
 
 #[cfg(windows)]
@@ -159,7 +173,7 @@ impl Shader {
     pub(crate) fn translated(&self) -> Option<&Translated> {
         self.translated
             .get_or_init(|| {
-                let done = translate(&self.container);
+                let done = translate(&self.hash, self.stage, &self.container);
                 // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
                 if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE") {
@@ -175,10 +189,13 @@ impl Shader {
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
                 }
+                let name = self.program_name().unwrap_or("?");
                 match &done {
                     Ok(t) => tracing::info!(
                         stage = self.stage,
                         hash = %self.hash,
+                        name,
+                        overridden = t.overridden,
                         user_data = t.host.user_data.len(),
                         samplers = t.host.samplers.len(),
                         "shader translated"
@@ -186,6 +203,7 @@ impl Shader {
                     Err(e) => tracing::warn!(
                         stage = self.stage,
                         hash = %self.hash,
+                        name,
                         error = %e,
                         "shader does not translate; its pipelines' draws are dropped"
                     ),
@@ -197,7 +215,7 @@ impl Shader {
 }
 
 #[cfg(windows)]
-fn translate(container: &[u8]) -> Result<Translated, String> {
+fn translate(hash: &str, stage: &'static str, container: &[u8]) -> Result<Translated, String> {
     use victory_shader::{Container, FourCC, HwStage};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
@@ -206,7 +224,25 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let host = crate::shader_cache::host_shader(container)?;
+    let mut host = crate::shader_cache::host_shader(container)?;
+    let overridden =
+        if let Some((path, bytes)) = crate::drawdebug::load_shader_override(hash, stage) {
+            let override_hash = blake3::hash(&bytes).to_hex()[..16].to_owned();
+            tracing::info!(
+                stage,
+                hash,
+                name = crate::drawdebug::program_name(container).unwrap_or("?"),
+                path = %path.display(),
+                orig_bytes = host.dxil.len(),
+                override_bytes = bytes.len(),
+                override_hash = %override_hash,
+                "VICTORY_SHADER_OVERRIDE_DIR: replacing translated DXIL"
+            );
+            host.dxil = bytes;
+            true
+        } else {
+            false
+        };
     let stores = programs.is_empty() || programs.iter().any(stores);
     let code_writes = if programs.is_empty() {
         crate::segment_hazard::WriteFlags::UNKNOWN
@@ -260,6 +296,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         has_other_resource,
         has_table_buffer_uav,
         has_table_image_uav,
+        overridden,
     })
 }
 
@@ -526,7 +563,15 @@ pub(crate) fn bound(this: This) {
     }
     let frame = crate::frame::current();
     for shader in &p.shaders {
-        tracing::info!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash, "first bind");
+        tracing::info!(
+            pipeline = ?this,
+            frame,
+            stage = shader.stage,
+            size = shader.container.len(),
+            hash = %shader.hash,
+            name = shader.program_name().unwrap_or("?"),
+            "first bind"
+        );
     }
 }
 
@@ -554,46 +599,17 @@ pub(crate) fn making() -> u64 {
 #[cfg(windows)]
 static DROPS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 
-/// Shader hashes as printed in the pipeline diagnostics.
-#[cfg(all(windows, feature = "diagnostics"))]
-fn parse_skip_hashes(value: &str) -> Vec<String> {
-    value
-        .split(',')
-        .map(str::trim)
-        .filter(|hash| !hash.is_empty())
-        .filter_map(|hash| {
-            if hash.len() == 16 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-                Some(hash.to_ascii_lowercase())
-            } else {
-                tracing::warn!(
-                    hash,
-                    "VICTORY_SKIP_PIPELINES expects 16-digit shader hashes"
-                );
-                None
-            }
-        })
-        .collect()
-}
-
-#[cfg(all(windows, feature = "diagnostics"))]
-fn skipped_shader(p: &Pipeline) -> Option<&str> {
-    static HASHES: OnceLock<Vec<String>> = OnceLock::new();
-    let hashes = HASHES.get_or_init(|| {
-        let value = std::env::var("VICTORY_SKIP_PIPELINES").unwrap_or_default();
-        parse_skip_hashes(&value)
-    });
-    if hashes.is_empty() {
+/// Checks `VICTORY_SKIP_PIPELINES` (and `_FILE`) for a draw/dispatch of `this`
+/// in `frame`, returning `Some(reason)` when skipped. Advances any per-frame
+/// `@n` counter once per call.
+#[cfg(windows)]
+pub(crate) fn check_skip(this: This, frame: u64) -> Option<String> {
+    if this.is_null() {
         return None;
     }
-    p.shaders
-        .iter()
-        .find(|shader| hashes.contains(&shader.hash))
-        .map(|shader| shader.hash.as_str())
-}
-
-#[cfg(all(windows, feature = "diagnostics"))]
-pub(crate) fn is_skipped(this: This) -> bool {
-    !this.is_null() && skipped_shader(pipeline(this)).is_some()
+    let p = pipeline(this);
+    let stage_hashes: Vec<&str> = p.shaders.iter().map(|s| s.hash.as_str()).collect();
+    crate::drawdebug::check_skip(p.host.key(), &stage_hashes, frame)
 }
 
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped
@@ -603,12 +619,7 @@ pub(crate) fn note_drop(this: This) {
     let why = if this.is_null() {
         Some("no pipeline set".to_owned())
     } else {
-        let p = pipeline(this);
-        #[cfg(feature = "diagnostics")]
-        let skipped = skipped_shader(p).map(|hash| format!("skipped shader {hash}"));
-        #[cfg(not(feature = "diagnostics"))]
-        let skipped = None;
-        skipped.or_else(|| make::missing(&p.host))
+        make::missing(&pipeline(this).host)
     };
     if let Some(why) = why {
         note_why(why);
@@ -894,16 +905,6 @@ pub fn warm_boot() {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(all(windows, feature = "diagnostics"))]
-    #[test]
-    fn skip_hashes_accepts_full_hashes_only() {
-        assert!(super::parse_skip_hashes(" , ").is_empty());
-        assert_eq!(
-            super::parse_skip_hashes(" 0123456789ABCDEF, 0123456789abcde, xyz, 0011223344556677,"),
-            ["0123456789abcdef", "0011223344556677"]
-        );
-    }
-
     use super::*;
     use crate::object::{S_OK, slot};
 

@@ -34,6 +34,7 @@ mod fpsbox;
 mod spread;
 #[cfg(windows)]
 mod draw;
+mod drawdebug;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
