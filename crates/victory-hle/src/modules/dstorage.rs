@@ -1194,15 +1194,20 @@ fn into_destination(
     }
     let offset = (request.page_offset & 0xffff) as usize;
     let page_count = (offset + len).div_ceil(PAGE);
-    let pages = if page_count > 0 {
+    let read_pages = || -> Vec<usize> {
+        if page_count == 0 {
+            return Vec::new();
+        }
         let _reading = victory_gpu::title_memory_reading();
+        let ptr = request.destination.cast::<usize>();
         // SAFETY: the title passes a page number per 64 KiB of destination,
-        // which holds at least `len` bytes from `offset`.
-        unsafe { std::slice::from_raw_parts(request.destination.cast::<usize>(), page_count) }
-            .to_vec()
-    } else {
-        Vec::new()
+        // which holds at least `len` bytes from `offset`. Read volatile so
+        // retries observe page numbers the title writes after enqueueing.
+        (0..page_count)
+            .map(|i| unsafe { ptr.add(i).read_volatile() })
+            .collect()
     };
+    let mut pages = read_pages();
     // Consecutive pages of one allocation (the usual case): written in
     // place through one view.
     if let Some(mut window) = super::xmem::page_window(&pages, offset, len) {
@@ -1232,10 +1237,35 @@ fn into_destination(
     // given up.
     static RETRIED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
     let mut written = super::xmem::write_physical(&pages, offset, &data[..n]);
+    // Page number 0 is no page (numbers start at 0x10_0000): a list naming
+    // it is one the title has not filled yet. The title writes a request's
+    // page list after enqueueing it, and a queue half full (or full) can
+    // submit on its own, so a read can start first. Read the list again for
+    // a few milliseconds before falling through to slower retries or failing:
+    // the title never looks at a request's result, so a failed one is a
+    // model or texture left unwritten (marvisak 8479c18b, PR #1726).
+    if !written && pages.contains(&0) {
+        for _ in 0..LATE_LIST_TRIES {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            let again = read_pages();
+            if !again.contains(&0) && super::xmem::write_physical(&again, offset, &data[..n]) {
+                let late = LATE_LISTS.fetch_add(1, Ordering::Relaxed) + 1;
+                if late.is_power_of_two() {
+                    tracing::info!(
+                        late,
+                        "dstorage: a page list filled after its request started: written late"
+                    );
+                }
+                super::xmem::pages_written(&again, offset, n);
+                return Ok(());
+            }
+        }
+    }
     let mut tries = 0u32;
     while !written && tries < retries {
         std::thread::sleep(std::time::Duration::from_millis((2u64 << tries.min(6)).min(128)));
         tries += 1;
+        pages = read_pages();
         written = super::xmem::write_physical(&pages, offset, &data[..n]);
     }
     if written {
@@ -1278,6 +1308,10 @@ fn into_destination(
 
 /// Queues that submitted themselves, half full (diagnostics).
 static AUTO_SUBMITS: AtomicU32 = AtomicU32::new(0);
+/// Milliseconds a page list naming page 0 is read again for.
+const LATE_LIST_TRIES: u32 = 8;
+/// Page lists filled after their request started (written late).
+static LATE_LISTS: AtomicU32 = AtomicU32::new(0);
 
 /// Slots by the 2020 order, which the argument shapes at
 /// the title's call sites match (0x18, 0x20, 0x30 and 0x40 are called).
@@ -1888,6 +1922,53 @@ mod tests {
         };
         assert_eq!(second, plain);
         assert!(first.iter().all(|&b| b == 0), "the old page was written");
+    }
+
+    #[test]
+    fn a_page_list_filled_after_its_request_starts() {
+        use crate::modules::xmem;
+        let (mut given, mut page) = (1usize, [0usize; 1]);
+        assert_eq!(
+            xmem::XMemAllocatePhysicalPages(0, &mut given, page.as_mut_ptr()),
+            1
+        );
+        let mapped = xmem::XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            PAGE,
+            0x2000 | 0x2040_0000, // reserve, 64 KiB pages
+            0,
+            0x04,
+        );
+        assert!(!mapped.is_null());
+        assert_eq!(xmem::XMemMapPhysicalPages(mapped, 1, page.as_ptr()), mapped);
+
+        // The title's list, still empty when the request is submitted.
+        let list = Box::leak(Box::new([0usize; 1]));
+        let at = std::ptr::from_mut(list) as usize;
+        let plain = pattern(4096);
+        let (queue, array) = (new_queue(1), status_array(1));
+        let r = request(
+            PAGE_DESTINATION | MEMORY_SOURCE,
+            list.as_mut_ptr().cast(),
+            plain.len(),
+            plain.as_ptr().cast(),
+            0,
+            plain.len(),
+        );
+        let number = page[0];
+        let filler = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            // SAFETY: the leaked list, alive for the whole test.
+            unsafe { std::ptr::write_volatile(at as *mut usize, number) };
+        });
+        enqueue(queue, &r);
+        enqueue_status(queue, array, 0);
+        void(queue, 0x30);
+        assert_eq!(wait(array, 0), S_OK);
+        filler.join().unwrap();
+        // SAFETY: the page is mapped read-write.
+        let seen = unsafe { std::slice::from_raw_parts(mapped.cast::<u8>(), plain.len()) };
+        assert_eq!(seen, plain);
     }
 
     #[test]
