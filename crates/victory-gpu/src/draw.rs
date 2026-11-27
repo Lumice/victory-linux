@@ -1368,6 +1368,8 @@ impl State {
         // Depth textures it writes through unordered access: their colour
         // twins hold what they lack from here on.
         list.twins_written();
+        // Flush any batched GPU copy / GPU-chained CBV barriers before the draw or dispatch executes.
+        list.flush_copy_barriers();
         true
     }
 
@@ -3776,6 +3778,10 @@ impl State {
             },
             None => None,
         };
+        // Ensure any prior GPU buffer copies targeting indirect argument or
+        // count buffers are visible before the clamp compute pass or
+        // ExecuteIndirect reads them.
+        list.flush_copy_barriers();
         // A dispatch of a program that takes the spread words: the clamp
         // writes [row, asked x, x, y, z] records, run through a signature
         // that sets the two words, then dispatches.

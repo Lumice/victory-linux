@@ -768,6 +768,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         // Any title barrier synchronizes earlier GPU writes: end open segment
         // passes unconditionally so no later command joins a pre-barrier pass.
         if count > 0 {
+            list.flush_copy_barriers();
             list.segments_close_reason(crate::segment_hazard::CloseReason::TitleSync);
         }
         // SAFETY: the title passes `count` barriers.
@@ -838,6 +839,7 @@ pub fn upscale_stretch(
         };
         ensure_state(list, colour, SHADER_READ);
         ensure_state(list, output, UNORDERED);
+        list.flush_copy_barriers();
         done = crate::over::record_stretch(&host.device, &list.list, to, from, render);
         if done {
             crate::texture::host_written(output);
@@ -1004,6 +1006,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             }
             ensure_state(list, dst, COPY_DEST);
             ensure_state(list, src, COPY_SOURCE);
+            list.flush_copy_barriers();
             #[cfg(feature = "diagnostics")]
             list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
             if levelwise {
@@ -1661,6 +1664,7 @@ fn sync_barrier_enabled_from(value: Option<&std::ffi::OsStr>) -> bool {
 extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size: u64) {
     #[cfg(windows)]
     if let Some(list) = host_list(this) {
+        list.flush_copy_barriers();
         // A console pipeline sync waits for earlier shader writes even if
         // `VICTORY_SYNC_BARRIER=0`: end open segment passes unconditionally.
         list.segments_close_reason(crate::segment_hazard::CloseReason::TitleSync);
@@ -2237,6 +2241,7 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
     if count > 0
         && let Some(list) = host_list(this)
     {
+        list.flush_copy_barriers();
         list.segments_close_reason(crate::segment_hazard::CloseReason::TitleSync);
     }
     // Diagnostics: counted, and left out under `VICTORY_BARRIER_TEST=groups`.

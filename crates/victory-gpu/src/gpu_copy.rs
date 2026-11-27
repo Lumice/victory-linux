@@ -810,6 +810,185 @@ pub(crate) fn classify_check(
 /// - 9: submission waits triggered by unmirrored GPU-copy reader/alias hazards
 pub(crate) static STATS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 
+/// Pure barrier-batching state machine for GPU buffer copies (`HostList`).
+///
+/// Tracks which host buffers have already been synchronized from prior
+/// shading/vertex/index/indirect stages in the currently open copy batch,
+/// which exact `(buffer_key, offset, end)` byte ranges have been read or
+/// written by copies in this batch, and which destination buffers need a
+/// batched post-copy barrier before the next draw/dispatch/indirect/close.
+///
+/// Consecutive non-overlapping copies share a single pre-copy barrier per
+/// buffer and a single batched post-copy barrier group when the batch closes,
+/// instead of emitting two global `SYNC_ALL / COMMON` barriers per copy.
+#[derive(Default, Debug)]
+pub(crate) struct CopyBarrierBatch {
+    /// Buffers already synced from `ALL_SHADING | COPY -> COPY` for reading.
+    pre_synced_read: Vec<usize>,
+    /// Buffers already synced from `ALL_SHADING | INDEX_INPUT | EXECUTE_INDIRECT | COPY -> COPY`
+    /// for writing (implies also synced for reading).
+    pre_synced_rw: Vec<usize>,
+    /// Exact `(buffer_key, offset, end)` byte ranges written by copies in this batch.
+    written_ranges: Vec<(usize, u64, u64)>,
+    /// Exact `(buffer_key, offset, end)` byte ranges read by copies in this batch.
+    read_ranges: Vec<(usize, u64, u64)>,
+    /// Distinct destination buffers needing `COPY -> general readers` on flush.
+    post_general: Vec<usize>,
+    /// Distinct CBV scratch buffers needing `COPY -> ALL_SHADING(CONSTANT_BUFFER)` on flush.
+    post_cbv: Vec<usize>,
+}
+
+/// Kind of scoped buffer barrier to emit before a copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PreBarrierKind {
+    /// Prior shader/copy writes to `src` must complete before `COPY_SOURCE` reads.
+    /// (`SyncBefore = ALL_SHADING | COPY`, `SyncAfter = COPY`,
+    /// `AccessBefore = UAV | COPY_DEST`, `AccessAfter = COPY_SOURCE`)
+    FromShadingRead,
+    /// Prior shader/vertex/index/indirect/copy reads & writes to `dst` must
+    /// complete before `COPY_DEST` overwrites it.
+    /// (`SyncBefore = ALL_SHADING | INDEX_INPUT | EXECUTE_INDIRECT | COPY`,
+    /// `SyncAfter = COPY`, `AccessBefore = UAV | COPY_DEST`, `AccessAfter = COPY_DEST`)
+    FromReadersWrite,
+    /// An earlier copy in the same batch overlapped this buffer (RAW/WAR/WAW
+    /// within the copy stage): cheap `COPY -> COPY` barrier only.
+    CopyToCopy,
+}
+
+/// Pre-copy barriers required before recording one `CopyBufferRegion`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PreCopyPlan {
+    pub(crate) src_barrier: Option<PreBarrierKind>,
+    pub(crate) dst_barrier: Option<PreBarrierKind>,
+}
+
+impl PreCopyPlan {
+    pub(crate) fn is_empty(self) -> bool {
+        self.src_barrier.is_none() && self.dst_barrier.is_none()
+    }
+}
+
+/// Post-copy buffers that need a batched barrier when the copy batch closes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PostCopyPlan {
+    pub(crate) general: Vec<usize>,
+    pub(crate) cbv_only: Vec<usize>,
+}
+
+impl PostCopyPlan {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.general.is_empty() && self.cbv_only.is_empty()
+    }
+}
+
+impl CopyBarrierBatch {
+    pub(crate) fn is_open(&self) -> bool {
+        !self.pre_synced_read.is_empty()
+            || !self.pre_synced_rw.is_empty()
+            || !self.post_general.is_empty()
+            || !self.post_cbv.is_empty()
+            || !self.written_ranges.is_empty()
+            || !self.read_ranges.is_empty()
+    }
+
+    fn overlaps(ranges: &[(usize, u64, u64)], key: usize, off: u64, end: u64) -> bool {
+        off < end && ranges.iter().any(|&(k, a, b)| k == key && a < end && off < b)
+    }
+
+    fn clear_ranges(&mut self, key: usize) {
+        self.written_ranges.retain(|&(k, _, _)| k != key);
+        self.read_ranges.retain(|&(k, _, _)| k != key);
+    }
+
+    /// Plans and updates batch state for one `CopyBufferRegion` from `src`
+    /// (`None` when reading from CPU-filled upload scratch or a freshly-bounced
+    /// `between` buffer) into `dst` (`None` when writing into a fresh `between`
+    /// buffer or bump-allocated `cbv_scratch` that has no prior readers/writers
+    /// in this recording).
+    ///
+    /// Note: callers MUST NOT pass `src` and `dst` with the same `buffer_key`
+    /// simultaneously (same-buffer copies use a two-step `between` bounce).
+    pub(crate) fn prepare_copy(
+        &mut self,
+        src: Option<(usize, u64, u64)>,
+        dst: Option<(usize, u64, u64)>,
+        post_general_dst: Option<usize>,
+        post_cbv_dst: Option<usize>,
+    ) -> PreCopyPlan {
+        let mut plan = PreCopyPlan::default();
+        if let Some((src_key, src_off, src_end)) = src {
+            let synced =
+                self.pre_synced_rw.contains(&src_key) || self.pre_synced_read.contains(&src_key);
+            if !synced {
+                plan.src_barrier = Some(PreBarrierKind::FromShadingRead);
+                self.pre_synced_read.push(src_key);
+                self.clear_ranges(src_key);
+            } else if Self::overlaps(&self.written_ranges, src_key, src_off, src_end) {
+                plan.src_barrier = Some(PreBarrierKind::CopyToCopy);
+                self.clear_ranges(src_key);
+            }
+        }
+        if let Some((dst_key, dst_off, dst_end)) = dst {
+            let synced_rw = self.pre_synced_rw.contains(&dst_key);
+            if !synced_rw {
+                plan.dst_barrier = Some(PreBarrierKind::FromReadersWrite);
+                self.pre_synced_rw.push(dst_key);
+                self.clear_ranges(dst_key);
+            } else if Self::overlaps(&self.written_ranges, dst_key, dst_off, dst_end)
+                || Self::overlaps(&self.read_ranges, dst_key, dst_off, dst_end)
+            {
+                plan.dst_barrier = Some(PreBarrierKind::CopyToCopy);
+                self.clear_ranges(dst_key);
+            }
+        }
+        if let Some((src_key, src_off, src_end)) = src
+            && src_off < src_end
+        {
+            self.read_ranges.push((src_key, src_off, src_end));
+        }
+        if let Some((dst_key, dst_off, dst_end)) = dst
+            && dst_off < dst_end
+        {
+            self.written_ranges.push((dst_key, dst_off, dst_end));
+        }
+        if let Some(k) = post_general_dst
+            && !self.post_general.contains(&k)
+        {
+            self.post_general.push(k);
+        }
+        if let Some(k) = post_cbv_dst
+            && !self.post_general.contains(&k)
+            && !self.post_cbv.contains(&k)
+        {
+            self.post_cbv.push(k);
+        }
+        plan
+    }
+
+    /// Closes the current copy batch (before a draw, dispatch, indirect clamp,
+    /// title barrier, texture copy, or list close) and returns the buffers that
+    /// require a post-copy barrier.
+    pub(crate) fn flush(&mut self) -> PostCopyPlan {
+        self.pre_synced_read.clear();
+        self.pre_synced_rw.clear();
+        self.written_ranges.clear();
+        self.read_ranges.clear();
+        let general = std::mem::take(&mut self.post_general);
+        let mut cbv_only = std::mem::take(&mut self.post_cbv);
+        cbv_only.retain(|k| !general.contains(k));
+        PostCopyPlan { general, cbv_only }
+    }
+}
+
+/// Per-frame GPU copy barrier telemetry (swapped on each frame-rate line):
+/// - 0: pre-copy `Barrier` calls emitted
+/// - 1: pre-copy individual buffer barriers (shading->copy)
+/// - 2: intra-batch `COPY->COPY` buffer barriers
+/// - 3: copies batched with zero pre-copy barriers
+/// - 4: post-copy `Barrier` calls emitted
+/// - 5: post-copy individual buffer barriers (general + cbv)
+pub(crate) static BARRIER_STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
 /// Per-frame GPU-chained unaligned CBV copy stats (swapped on each frame-rate line):
 /// - 0: GPU-chained CBV copies total
 /// - 1: GPU-chained CBV bytes
@@ -853,13 +1032,15 @@ pub(crate) fn log_frame_line(frames: f64) {
     }
     let s: [f64; 10] = std::array::from_fn(|i| STATS[i].swap(0, Relaxed) as f64 / frames);
     let cbv: [f64; 4] = std::array::from_fn(|i| CBV_GPU_STATS[i].swap(0, Relaxed) as f64 / frames);
+    let b: [f64; 6] = std::array::from_fn(|i| BARRIER_STATS[i].swap(0, Relaxed) as f64 / frames);
     let f: [f64; FallbackReason::COUNT] =
         std::array::from_fn(|i| FALLBACKS[i].swap(0, Relaxed) as f64 / frames);
     let fb_total: f64 = f.iter().sum();
     tracing::info!(
         "GPU buffer copies per frame (VICTORY_GPU_COPIES=1): {:.1} ({:.1} KB; {:.1} gpu->gpu, {:.1} upload->gpu, \
          {:.1} same-buf, {:.1} mirrored, {:.1} deferred-to-relay, {:.1} tex-src, {:.1} auto-dst, {:.1} reader-waits; \
-         cbv-gpu {:.1} [{:.1} KB: root {:.1}, table {:.1}]); \
+         cbv-gpu {:.1} [{:.1} KB: root {:.1}, table {:.1}]; \
+         barriers pre {:.1} ({:.1} buf, {:.1} c2c, {:.1} batched-free) post {:.1} ({:.1} buf)); \
          CPU fallbacks {:.1} (no-dst-shadow {:.1}, in-place {:.1}, too-large {:.1}, oob {:.1}, alloc {:.1})",
         s[0],
         s[1] / 1024.0,
@@ -875,6 +1056,12 @@ pub(crate) fn log_frame_line(frames: f64) {
         cbv[1] / 1024.0,
         cbv[2],
         cbv[3],
+        b[0],
+        b[1],
+        b[2],
+        b[3],
+        b[4],
+        b[5],
         fb_total,
         f[FallbackReason::NoDstShadow as usize],
         f[FallbackReason::InPlace as usize],
@@ -1795,5 +1982,48 @@ mod tests {
         assert_eq!(fb.distinct_len(), 1);
         let fb_top = fb.format_top(2);
         assert!(fb_top.contains("table-cbv[0x14ededee0+0x800 mod256=0xe0] vs inflight[0x14ededee0..0x14edee6e0] 2x"), "{fb_top}");
+    }
+
+    #[test]
+    fn copy_barrier_batch_coalesces_disjoint_and_orders_hazards() {
+        let mut batch = CopyBarrierBatch::default();
+        assert!(!batch.is_open());
+
+        // 1. First copy A[0..2048] -> B[0..2048]: needs FromShadingRead(A) + FromReadersWrite(B).
+        let p1 = batch.prepare_copy(Some((1, 0, 2048)), Some((2, 0, 2048)), Some(2), None);
+        assert_eq!(p1.src_barrier, Some(PreBarrierKind::FromShadingRead));
+        assert_eq!(p1.dst_barrier, Some(PreBarrierKind::FromReadersWrite));
+        assert!(batch.is_open());
+
+        // 2. Second disjoint copy A[2048..4096] -> B[2048..4096]: ZERO barriers!
+        let p2 = batch.prepare_copy(Some((1, 2048, 4096)), Some((2, 2048, 4096)), Some(2), None);
+        assert!(p2.is_empty());
+
+        // 3. Chained CBV copy reading B[0..2048] -> cbv_scratch (3):
+        //    B was written at [0..2048] -> needs cheap CopyToCopy on B, no barrier on cbv_scratch!
+        let p3 = batch.prepare_copy(Some((2, 0, 2048)), None, None, Some(3));
+        assert_eq!(p3.src_barrier, Some(PreBarrierKind::CopyToCopy));
+        assert_eq!(p3.dst_barrier, None);
+
+        // 4. Subsequent copy writing B[0..2048] after step 3 read it -> CopyToCopy WAR on B!
+        let p4 = batch.prepare_copy(Some((1, 0, 2048)), Some((2, 0, 2048)), Some(2), None);
+        assert_eq!(p4.src_barrier, None);
+        assert_eq!(p4.dst_barrier, Some(PreBarrierKind::CopyToCopy));
+
+        // 5. UploadToGpu into fresh buffer C (4): only FromReadersWrite on C.
+        let p5 = batch.prepare_copy(None, Some((4, 0, 512)), Some(4), None);
+        assert_eq!(p5.src_barrier, None);
+        assert_eq!(p5.dst_barrier, Some(PreBarrierKind::FromReadersWrite));
+
+        // 6. Flush emits one batched post-copy plan: general=[2, 4], cbv_only=[3], and resets batch.
+        let post = batch.flush();
+        assert_eq!(post.general, vec![2, 4]);
+        assert_eq!(post.cbv_only, vec![3]);
+        assert!(!batch.is_open());
+
+        // 7. After flush (a draw/dispatch intervened), copying A -> B requires fresh shading barriers.
+        let p6 = batch.prepare_copy(Some((1, 0, 2048)), Some((2, 0, 2048)), Some(2), None);
+        assert_eq!(p6.src_barrier, Some(PreBarrierKind::FromShadingRead));
+        assert_eq!(p6.dst_barrier, Some(PreBarrierKind::FromReadersWrite));
     }
 }
