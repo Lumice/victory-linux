@@ -1018,6 +1018,23 @@ fn parse_dynamic_slots(val: Option<&str>) -> Option<u32> {
         .filter(|&n| n > 0)
 }
 
+/// Release-visible dynamic descriptor slot headroom across non-sampler view
+/// heaps: `[used_now, peak_used, cap, refused]`.
+static DYN_SLOT_HEADROOM: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Returns `(used, peak_used, cap, refused)` dynamic descriptor slot headroom
+/// for release diagnostics.
+pub(crate) fn dynamic_slot_headroom() -> (u64, u64, u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (
+        DYN_SLOT_HEADROOM[0].load(Relaxed),
+        DYN_SLOT_HEADROOM[1].load(Relaxed),
+        DYN_SLOT_HEADROOM[2].load(Relaxed),
+        DYN_SLOT_HEADROOM[3].load(Relaxed),
+    )
+}
+
 /// Requested dynamic descriptor slot count from `VICTORY_DYNAMIC_SLOTS`
 /// (opt-in; `None` when unset).
 fn dynamic_slots_asked() -> Option<u32> {
@@ -1167,6 +1184,9 @@ impl HostHeap {
                 Some((buffer, gpu, data as usize))
             })
             .flatten();
+        if !sampler {
+            DYN_SLOT_HEADROOM[2].fetch_max(u64::from(extra), std::sync::atomic::Ordering::Relaxed);
+        }
         let h = HostHeap {
             heap,
             cpu,
@@ -1297,6 +1317,7 @@ impl HostHeap {
             }
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(n, "no free dynamic descriptor slots: a table is not made"));
+            DYN_SLOT_HEADROOM[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             {
                 use crate::copystat::{C, add};
@@ -1309,6 +1330,8 @@ impl HostHeap {
         crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
         taken[first..first + n].fill(true);
         self.free.fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed);
+        let used = DYN_SLOT_HEADROOM[0].fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed) + n as u64;
+        DYN_SLOT_HEADROOM[1].fetch_max(used, std::sync::atomic::Ordering::Relaxed);
         *next = ((first + n) % self.dynamic as usize) as u32;
         Some(self.count + first as u32)
     }
@@ -1864,6 +1887,7 @@ impl HostHeap {
         if let Some(slots) = guard.1.get_mut(at as usize..end) {
             let given = slots.iter().filter(|taken| **taken).count() as u32;
             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
+            DYN_SLOT_HEADROOM[0].fetch_sub(u64::from(given), std::sync::atomic::Ordering::Relaxed);
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
             slots.fill(false);
         }

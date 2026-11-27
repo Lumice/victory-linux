@@ -157,6 +157,166 @@ pub(crate) fn cbv_cache_mode() -> CbvCacheMode {
     })
 }
 
+/// Parses `VICTORY_CARD_RESULTS_RING` (`"1"` enables a 4 MiB FIFO ring
+/// allocator for `CardWork::differs` so sustained flight overlap does not
+/// trigger `card_results_low()` drains; opt-in, default off).
+pub(crate) fn parse_card_results_ring(val: Option<&str>) -> bool {
+    matches!(val.map(str::trim), Some("1"))
+}
+
+/// Whether `CardWork::differs` uses the 4 MiB FIFO ring allocator
+/// (`VICTORY_CARD_RESULTS_RING=1`, default off).
+pub(crate) fn card_results_ring() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_card_results_ring(
+            std::env::var("VICTORY_CARD_RESULTS_RING").ok().as_deref(),
+        );
+        if on {
+            tracing::info!(
+                "card compare results FIFO ring enabled (VICTORY_CARD_RESULTS_RING=1, 4 MiB / 1M dwords)"
+            );
+        }
+        on
+    })
+}
+
+/// Size in bytes of `CardWork::differs` when `VICTORY_CARD_RESULTS_RING=1`
+/// (`4 MiB = 1,048,576 u32` dwords; `+3 MiB` sysmem over the 1 MiB default).
+pub(crate) const CARD_RESULTS_RING_BYTES: u64 = 4 << 20;
+
+/// Computes the idle `HostList` pool cap given `late_most` (`VICTORY_LATE_WAIT_LISTS`)
+/// and an optional explicit `VICTORY_LIST_POOL_MAX`.
+/// Keeps exact `512` when `late_most <= 256` and scales to `late_most + 256`
+/// when `late_most > 256` so in-flight lists + next-frame recordings do not churn.
+pub(crate) fn idle_list_cap(late_most: usize, explicit: Option<usize>) -> usize {
+    if let Some(n) = explicit {
+        return n.max(1);
+    }
+    512usize.max(late_most.saturating_add(256))
+}
+
+/// Computes the spare upload scratch cap given `late_most` (`VICTORY_LATE_WAIT_LISTS`).
+/// Keeps exact `128 MiB` when `late_most <= 256` and scales up to `256 MiB`
+/// proportionally when `late_most > 256`.
+pub(crate) fn scratch_spare_cap(late_most: usize) -> u64 {
+    const BASE: u64 = 128 << 20;
+    const MAX: u64 = 256 << 20;
+    if late_most <= 256 {
+        return BASE;
+    }
+    BASE.saturating_mul(late_most as u64)
+        .saturating_div(256)
+        .min(MAX)
+}
+
+/// Pure FIFO ring allocator for `CardWork::differs` (`VICTORY_CARD_RESULTS_RING=1`).
+///
+/// Each in-flight `CardPlan` takes one contiguous slice `[start, start + len)`
+/// of u32 dwords (never wrapping mid-plan, so `CARD_COMPARE` and `CARD_FETCH`
+/// shaders stay unchanged) and releases it on `card_done`, advancing the tail
+/// and allowing wrap-around to offset `0` without draining the flight queue.
+#[derive(Debug)]
+pub(crate) struct ResultsRing {
+    cap: u32,
+    head: u32,
+    next_token: u64,
+    in_flight: std::collections::VecDeque<(u64, u32, u32)>,
+    in_use: u32,
+    peak_in_use: u32,
+    wraps: u64,
+}
+
+impl ResultsRing {
+    pub(crate) fn new(cap: u32) -> Self {
+        Self {
+            cap,
+            head: 0,
+            next_token: 1,
+            in_flight: std::collections::VecDeque::new(),
+            in_use: 0,
+            peak_in_use: 0,
+            wraps: 0,
+        }
+    }
+
+    /// Largest contiguous run of free dwords currently available without waiting.
+    pub(crate) fn free_contiguous(&self) -> u32 {
+        let Some(&(_, tail, _)) = self.in_flight.front() else {
+            return self.cap;
+        };
+        if self.head >= tail {
+            (self.cap - self.head).max(tail)
+        } else {
+            tail - self.head
+        }
+    }
+
+    /// Returns `true` when less than 25% of the ring is available contiguously.
+    pub(crate) fn is_low(&self) -> bool {
+        self.free_contiguous() < self.cap / 4
+    }
+
+    /// Allocates `need` contiguous dwords for one `CardPlan`. Returns `(token, base_dword)`.
+    pub(crate) fn allocate(&mut self, need: u32) -> Option<(u64, u32)> {
+        if need == 0 || need > self.cap {
+            return None;
+        }
+        let start = if let Some(&(_, tail, _)) = self.in_flight.front() {
+            if self.head >= tail {
+                if self.head + need <= self.cap {
+                    let s = self.head;
+                    self.head += need;
+                    s
+                } else if need <= tail {
+                    self.head = need;
+                    self.wraps += 1;
+                    0
+                } else {
+                    return None;
+                }
+            } else if self.head + need <= tail {
+                let s = self.head;
+                self.head += need;
+                s
+            } else {
+                return None;
+            }
+        } else {
+            self.head = need;
+            0
+        };
+        let token = self.next_token;
+        self.next_token = self.next_token.wrapping_add(1).max(1);
+        self.in_flight.push_back((token, start, need));
+        self.in_use = self.in_use.saturating_add(need);
+        self.peak_in_use = self.peak_in_use.max(self.in_use);
+        Some((token, start))
+    }
+
+    /// Releases a previously allocated plan slice on `card_done`.
+    pub(crate) fn release(&mut self, token: u64) {
+        let pos = if self.in_flight.front().is_some_and(|e| e.0 == token) {
+            Some(0)
+        } else {
+            self.in_flight.iter().position(|e| e.0 == token)
+        };
+        if let Some(idx) = pos
+            && let Some((_, _, len)) = self.in_flight.remove(idx)
+        {
+            self.in_use = self.in_use.saturating_sub(len);
+            if self.in_flight.is_empty() {
+                self.head = 0;
+            }
+        }
+    }
+
+    /// `(in_use_dwords, peak_in_use_dwords, cap_dwords, wraps)`
+    pub(crate) fn stats(&self) -> (u32, u32, u32, u64) {
+        (self.in_use, self.peak_in_use, self.cap, self.wraps)
+    }
+}
+
 /// Origin of a `Step::Fill` upload copy recorded on a command list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -2678,5 +2838,55 @@ mod tests {
         assert_eq!(t.distinct_len(), 2);
         let top = t.format_top(2);
         assert!(top.starts_with("table-cbv[0x167407640+0x800 mod256=0x40] 2x"), "{top}");
+    }
+
+    #[test]
+    fn results_ring_wraps_cleanly_without_draining_and_guards_full() {
+        assert!(!parse_card_results_ring(None));
+        assert!(!parse_card_results_ring(Some("0")));
+        assert!(parse_card_results_ring(Some("1")));
+        assert_eq!(idle_list_cap(256, None), 512);
+        assert_eq!(idle_list_cap(512, None), 768);
+        assert_eq!(idle_list_cap(512, Some(1024)), 1024);
+        assert_eq!(scratch_spare_cap(256), 128 << 20);
+        assert_eq!(scratch_spare_cap(512), 256 << 20);
+
+        let mut ring = ResultsRing::new(100);
+        assert_eq!(ring.free_contiguous(), 100);
+        assert!(!ring.is_low());
+
+        let (t1, s1) = ring.allocate(40).unwrap();
+        assert_eq!(s1, 0);
+        let (t2, s2) = ring.allocate(40).unwrap();
+        assert_eq!(s2, 40);
+        assert_eq!(ring.free_contiguous(), 20);
+        assert!(ring.is_low()); // 20 < 25
+
+        // Release oldest -> tail moves to 40 -> 40 contiguous dwords free at front!
+        ring.release(t1);
+        assert_eq!(ring.free_contiguous(), 40);
+        assert!(!ring.is_low());
+
+        // Allocate 35: doesn't fit at [80..100), wraps cleanly to [0..35) while t2 [40..80) stays live!
+        let (t3, s3) = ring.allocate(35).unwrap();
+        assert_eq!(s3, 0);
+        assert_eq!(ring.stats().3, 1); // 1 wrap
+        // Cannot overlap t2 at [40..80): 10 dwords fails because only [35..40) = 5 free.
+        assert_eq!(ring.allocate(10), None);
+        assert_eq!(ring.free_contiguous(), 5);
+        assert!(ring.is_low());
+
+        // Releasing t2 frees [40..100) while t3 stays at [0..35).
+        ring.release(t2);
+        let (t4, s4) = ring.allocate(50).unwrap();
+        assert_eq!(s4, 35);
+        assert_eq!(ring.stats().0, 85); // in_use = 35 + 50
+        assert_eq!(ring.stats().1, 85); // peak = 85
+
+        // Draining all plans resets head to 0.
+        ring.release(t3);
+        ring.release(t4);
+        assert_eq!(ring.free_contiguous(), 100);
+        assert_eq!(ring.allocate(100).unwrap().1, 0);
     }
 }

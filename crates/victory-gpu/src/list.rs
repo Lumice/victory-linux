@@ -236,6 +236,27 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 // 8 ms to make and more to free, on the thread that submits.)
 const IDLE_MOST: (usize, u64) = (512, 256 << 20);
 
+/// Effective idle `HostList` pool cap: keeps `512` when `VICTORY_LATE_WAIT_LISTS`
+/// is at its default (`256`), scales to `late_most + 256` when raised (so
+/// in-flight lists plus next-frame recordings do not churn), or honors explicit
+/// `VICTORY_LIST_POOL_MAX`.
+#[cfg(windows)]
+fn idle_most_lists() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        let explicit = std::env::var("VICTORY_LIST_POOL_MAX")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok());
+        crate::gpu_copy::idle_list_cap(crate::host::late_most(), explicit)
+    })
+}
+
+/// Number of `HostList`s currently resting in the idle pool (for headroom logs).
+#[cfg(windows)]
+pub(crate) fn idle_count() -> usize {
+    IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len()
+}
+
 /// Whether host lists that have run are used again (on by default;
 /// `VICTORY_LIST_POOL=0`: each is made new and thrown away, as before).
 #[cfg(windows)]
@@ -275,7 +296,8 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
         drop(_uploads);
-        if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        let max_lists = idle_most_lists();
+        if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= max_lists {
             continue;
         }
         // As the title's reset does: what the list kept for its commands
@@ -283,7 +305,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         host.reset();
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+        if idle.0.len() < max_lists && idle.1 + bytes <= IDLE_MOST.1 {
             idle.0.push(Idle(host, bytes));
             idle.1 += bytes;
         }

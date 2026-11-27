@@ -1526,7 +1526,10 @@ const SCRATCH_CHUNK: u64 = 4 << 20;
 /// lists put a few constants or a rectangle's corners there, and every
 /// list that did took 4 MiB of the PC's memory for it.
 const SCRATCH_FIRST: u64 = 256 << 10;
-/// The most bytes of chunks kept while no list holds them.
+/// The most bytes of chunks kept while no list holds them (default 128 MiB,
+/// scaled up to 256 MiB by `gpu_copy::scratch_spare_cap` when
+/// `VICTORY_LATE_WAIT_LISTS > 256`).
+#[allow(dead_code)]
 const SPARE_MOST: u64 = 128 << 20;
 
 /// Whether lists share their scratch chunks: a list takes a chunk when it
@@ -1872,9 +1875,10 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     let mut freed = Vec::new();
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        let spare_most = crate::gpu_copy::scratch_spare_cap(late_most());
         for (chunk, size) in chunks {
             let back = if scratch_pool() {
-                spare.give(chunk, size, SPARE_MOST)
+                spare.give(chunk, size, spare_most)
             } else {
                 Some(chunk)
             };
@@ -1916,8 +1920,12 @@ struct CardWork {
     /// Where the pieces that differ are fetched to: PC memory, mapped.
     fetched: Option<(ID3D12Resource, usize, u64)>,
     /// The dwords of `differs` taken by plans whose results were not read
-    /// yet.
+    /// yet (monotonic mode, `VICTORY_CARD_RESULTS_RING=0`).
     taken: u32,
+    /// Peak `taken` dwords observed (monotonic mode headroom).
+    peak_taken: u32,
+    /// Optional 4 MiB FIFO ring allocator (`VICTORY_CARD_RESULTS_RING=1`).
+    ring: Option<crate::gpu_copy::ResultsRing>,
     /// Plans made and not done with (`Host::card_done`).
     out: u32,
     /// The fetch inside flights ([`inflight_fetch`]), if it is on and was
@@ -2295,6 +2303,8 @@ struct CardPlan {
     /// The `CardInflight::landed` its [`CARD_FETCH`] was told: which of its
     /// tickets got a slot ([`inflight_gets_slot`]).
     inflight_landed: u32,
+    /// Ring allocation token released on `Host::card_done` (`VICTORY_CARD_RESULTS_RING=1`).
+    result_token: Option<u64>,
 }
 
 /// CPU reference snapshot captured at submission for `VICTORY_GPU_COPIES_CHECK=N`.
@@ -3143,12 +3153,19 @@ mod relay_tests {
 /// descriptor slots, upload
 /// memory and scratch chunks are held until then, and a frame's lists held
 /// all at once ran the slots out before (run 45).
-fn late_most() -> usize {
+pub(crate) fn late_most() -> usize {
     static MOST: OnceLock<usize> = OnceLock::new();
     *MOST.get_or_init(|| {
         std::env::var("VICTORY_LATE_WAIT_LISTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(256).max(1)
     })
 }
+
+/// Peak host lists simultaneously in the air since the last frame-rate line.
+static PEAK_LISTS_IN_AIR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Subset of `WHY_MOST` settles triggered specifically by `card_results_low()`:
+/// `[count, microseconds]` since the last frame-rate line.
+static CARD_RESULTS_SETTLES: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// Whether a submission with bottom-of-pipe writes may fly
 /// (`VICTORY_LATE_WAIT_WRITES=0`: it is settled as soon as it is sent, so
@@ -4636,6 +4653,36 @@ fn late_line(frames: f64) {
             );
         }
     }
+    let cr_count = CARD_RESULTS_SETTLES[0].swap(0, Ordering::Relaxed) as f64 / frames;
+    let cr_ms = CARD_RESULTS_SETTLES[1].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames;
+    let peak_lists = PEAK_LISTS_IN_AIR.swap(0, Ordering::Relaxed);
+    if late_most() > 256 || crate::gpu_copy::card_results_ring() || crate::gpu_copy::diag_log() || cr_count > 0.0 {
+        let (dyn_used, dyn_peak, dyn_cap, dyn_refused) = crate::descriptor::host::dynamic_slot_headroom();
+        let (cr_in_use, cr_peak, cr_cap, cr_out, cr_wraps) = {
+            let guard = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
+            match guard.as_ref() {
+                Some(work) => {
+                    if let Some(ring) = &work.ring {
+                        let (u, p, c, w) = ring.stats();
+                        (u, p, c, work.out, w)
+                    } else {
+                        (work.taken, work.peak_taken, (work.differs.2 / 4) as u32, work.out, 0)
+                    }
+                }
+                None => (0, 0, 0, 0, 0),
+            }
+        };
+        tracing::info!(
+            "flight headroom: lists peak {peak_lists}/{} (alive {}, idle {}, scratch {:.1} MB); \
+             dynamic slots {dyn_used}/{dyn_peak}/{dyn_cap} (refused {dyn_refused}); \
+             card results {cr_in_use}/{cr_peak}/{cr_cap} dwords (out {cr_out}, wraps {cr_wraps}, \
+             card-results-low settles {cr_count:.2}/f {cr_ms:.1} ms)",
+            late_most(),
+            ALIVE[0].load(Ordering::Relaxed),
+            crate::list::idle_count(),
+            ALIVE[2].load(Ordering::Relaxed) as f64 / (1 << 20) as f64,
+        );
+    }
     if late_exact() {
         let [pages, runs, bytes] = crate::shadow::merged_stats().map(|n| n as f64 / frames);
         let why = crate::shadow::merge_why_stats().map(|n| n as f64 / frames);
@@ -5371,10 +5418,15 @@ impl Host {
             )
         };
         let list = || self.make_prelude().ok_or_else(windows::core::Error::empty);
-        // A megabyte of results: 262,144 pieces, 16 GB of declared ranges
-        // in one submission.
-        const RESULTS: u64 = 1 << 20;
-        let (differs, data) = self.shared_buffer(RESULTS).ok_or_else(windows::core::Error::empty)?;
+        // A megabyte of results by default (262,144 pieces), or 4 MiB (1,048,576
+        // pieces) in FIFO ring mode (`VICTORY_CARD_RESULTS_RING=1`).
+        let use_ring = crate::gpu_copy::card_results_ring();
+        let results: u64 = if use_ring {
+            crate::gpu_copy::CARD_RESULTS_RING_BYTES
+        } else {
+            1 << 20
+        };
+        let (differs, data) = self.shared_buffer(results).ok_or_else(windows::core::Error::empty)?;
         name(&differs, || "card compare results".into());
         // Wine's d3dcompiler_47 can fail here as it does on the clamp; DXC
         // beside the exe is the same fallback (§ patch 1).
@@ -5424,11 +5476,13 @@ impl Host {
             fetch: list()?,
             root,
             pso,
-            differs: (differs, data as usize, RESULTS),
+            differs: (differs, data as usize, results),
             fetched: None,
             taken: 0,
+            peak_taken: 0,
+            ring: use_ring.then(|| crate::gpu_copy::ResultsRing::new((results / 4) as u32)),
             out: 0,
-            inflight: if inflight_fetch() { self.make_card_inflight(RESULTS) } else { None },
+            inflight: if inflight_fetch() { self.make_card_inflight(results) } else { None },
         })
     }
 
@@ -5768,10 +5822,12 @@ impl Host {
             sent_as,
             inflight: false,
             inflight_landed: 0,
+            result_token: None,
         };
-        // Each byte once, as the copy-back joins the declared ranges. The
-        // results go behind those of plans still in the air.
-        let mut at = work.taken;
+        // Collect joined spans first so FIFO ring mode allocates one contiguous
+        // slice for the whole plan.
+        let mut pending_ranges: Vec<(Arc<crate::shadow::Shadow>, (usize, usize), crate::shadow::CardSpan, bool)> =
+            Vec::new();
         for (shadow, ranges) in &declared {
             let mut sorted = ranges.clone();
             sorted.sort_unstable();
@@ -5787,10 +5843,48 @@ impl Host {
                 let Some(span) = shadow.card_span(from, to) else {
                     continue;
                 };
+                pending_ranges.push((shadow.clone(), (from, to), span, twin));
+            }
+        }
+        if let Some(ring) = work.ring.as_mut() {
+            let total_pieces: u32 = pending_ranges
+                .iter()
+                .filter(|(_, _, _, twin)| *twin)
+                .fold(0u32, |acc, (_, _, span, _)| acc.saturating_add(span.pieces));
+            let alloc = ring.allocate(total_pieces);
+            if let Some((token, mut at)) = alloc {
+                plan.result_token = Some(token);
+                for (shadow, declared_span, span, twin) in pending_ranges {
+                    plan.ranges.push(CardRange {
+                        shadow,
+                        declared: declared_span,
+                        span,
+                        at,
+                        compared: twin,
+                    });
+                    if twin {
+                        at += span.pieces;
+                    }
+                }
+            } else {
+                for (shadow, declared_span, span, _) in pending_ranges {
+                    plan.ranges.push(CardRange {
+                        shadow,
+                        declared: declared_span,
+                        span,
+                        at: 0,
+                        compared: false,
+                    });
+                }
+            }
+        } else {
+            // Monotonic mode (default): results go behind those of plans still in the air.
+            let mut at = work.taken;
+            for (shadow, declared_span, span, twin) in pending_ranges {
                 let compared = twin && u64::from(at + span.pieces) * 4 <= work.differs.2;
                 plan.ranges.push(CardRange {
-                    shadow: shadow.clone(),
-                    declared: (from, to),
+                    shadow,
+                    declared: declared_span,
                     span,
                     at,
                     compared,
@@ -5799,8 +5893,9 @@ impl Host {
                     at += span.pieces;
                 }
             }
+            work.taken = at;
+            work.peak_taken = work.peak_taken.max(at);
         }
-        work.taken = at;
         if plan.ranges.iter().any(|r| r.compared) {
             let Some(check) = work.check.pop().or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list for the compare of host copies in the card's memory"));
@@ -5901,7 +5996,10 @@ impl Host {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .is_some_and(|work| u64::from(work.taken) * 8 > work.differs.2)
+            .is_some_and(|work| match &work.ring {
+                Some(ring) => ring.is_low(),
+                None => u64::from(work.taken) * 8 > work.differs.2,
+            })
     }
 
     /// The plan's submission has run and its results were read
@@ -5917,9 +6015,13 @@ impl Host {
             if check { work.check.push(list) } else { work.sync.push(list) }
         }
         work.out = work.out.saturating_sub(1);
-        // With the relay other plans may be on the card, their results
-        // not read yet: the area starts again only when none is out.
-        if !relay() || work.out == 0 {
+        if let Some(ring) = work.ring.as_mut() {
+            if let Some(token) = plan.result_token {
+                ring.release(token);
+            }
+        } else if !relay() || work.out == 0 {
+            // With the relay other plans may be on the card, their results
+            // not read yet: the area starts again only when none is out.
             work.taken = 0;
         }
     }
@@ -6769,6 +6871,7 @@ impl Host {
                     .map(|(s, a, b)| (std::sync::Arc::as_ptr(s) as usize, *a, *b)),
             );
             *flying += order.len();
+            PEAK_LISTS_IN_AIR.fetch_max(*flying as u64, Ordering::Relaxed);
             *target = *submitted;
             items.push(Late::Run(Flight {
                 number: sent.number,
@@ -6827,6 +6930,7 @@ impl Host {
                     .map(|(s, a, b)| (std::sync::Arc::as_ptr(s) as usize, *a, *b)),
             );
             *flying += 1;
+            PEAK_LISTS_IN_AIR.fetch_max(*flying as u64, Ordering::Relaxed);
             *target = *submitted;
             items.push(Late::Run(Flight {
                 number,
@@ -7139,7 +7243,10 @@ impl Host {
         if flown && self.card_results_low() {
             let settling = std::time::Instant::now();
             self.settle(&mut submitted, WHY_MOST);
-            settled += settling.elapsed();
+            let elapsed = settling.elapsed();
+            settled += elapsed;
+            CARD_RESULTS_SETTLES[0].fetch_add(1, Ordering::Relaxed);
+            CARD_RESULTS_SETTLES[1].fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
         }
         let card = self.card_before(runs, flown, *submitted);
         let mirror_sync = self.flush_mirror_syncs();
