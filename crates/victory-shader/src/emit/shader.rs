@@ -188,6 +188,19 @@ pub fn view_heap_limit() -> u32 {
     VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct TestInspect {
+    pub quad_reads: u32,
+    pub quad_op_calls: u32,
+    pub quad_read_lane_at_calls: u32,
+    pub wave_read_lane_at_calls: u32,
+    pub wave_read_lane_first_calls: u32,
+    pub wave_get_lane_index_calls: u32,
+    pub wave_active_ballot_calls: u32,
+    pub is_helper_lane_calls: u32,
+}
+
 pub(crate) struct Shader {
     pub m: Module,
     pub t: Types,
@@ -218,6 +231,9 @@ pub(crate) struct Shader {
     pub ordered: bool,
     /// Heap handles made with a non-uniform index.
     pub nonuniform_handles: u32,
+    /// Quad-local reads lowered via `quad_read` (tests only).
+    #[cfg(test)]
+    pub quad_reads: u32,
     /// A compute shader with this thread-group size.
     pub threads: Option<[u32; 3]>,
     /// The wave size a compute shader requires (`WaveSize`).
@@ -275,6 +291,8 @@ impl Shader {
             flags: 0,
             ordered: false,
             nonuniform_handles: 0,
+            #[cfg(test)]
+            quad_reads: 0,
             threads: None,
             wave_size: None,
             lds_dwords: 0,
@@ -518,11 +536,23 @@ impl Shader {
     }
 
     #[cfg(test)]
-    pub(crate) fn finish_with_census(self) -> (Vec<u8>, super::bitcode::census::Census, bool) {
+    pub(crate) fn finish_with_census(
+        self,
+    ) -> (Vec<u8>, super::bitcode::census::Census, bool, TestInspect) {
         let (dxil, this) = self.finish_inner();
         let census = this.m.census();
         let all_priv_unnamed = this.m.all_priv_unnamed();
-        (dxil, census, all_priv_unnamed)
+        let inspect = TestInspect {
+            quad_reads: this.quad_reads,
+            quad_op_calls: this.m.count_calls("dx.op.quadOp.i32"),
+            quad_read_lane_at_calls: this.m.count_calls("dx.op.quadReadLaneAt.i32"),
+            wave_read_lane_at_calls: this.m.count_calls("dx.op.waveReadLaneAt.i32"),
+            wave_read_lane_first_calls: this.m.count_calls("dx.op.waveReadLaneFirst.i32"),
+            wave_get_lane_index_calls: this.m.count_calls("dx.op.waveGetLaneIndex"),
+            wave_active_ballot_calls: this.m.count_calls("dx.op.waveActiveBallot"),
+            is_helper_lane_calls: this.m.count_calls("dx.op.isHelperLane.i1"),
+        };
+        (dxil, census, all_priv_unnamed, inspect)
     }
 
     fn finish_inner(mut self) -> (Vec<u8>, Self) {

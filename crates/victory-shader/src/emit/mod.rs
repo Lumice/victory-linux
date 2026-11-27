@@ -704,6 +704,146 @@ pub(crate) fn with_shader_wave64<R>(mode: u8, f: impl FnOnce() -> R) -> R {
     r
 }
 
+/// RDNA 2 half-wave `ds_bpermute_b32` semantics (`VICTORY_SHADER_BPERMUTE_HALF=1`,
+/// off by default so legacy output is unchanged; ported from `fxceless` b1d777a8 /
+/// Belobug #363 and `marvisak` 0665a0e8):
+/// - RDNA 2 ISA §10.4.4 ("LDS Lane-permute Ops", pp. 96-97): in wave64 mode,
+///   `ds_bpermute_b32` permutes each 32-lane half independently (lanes 0..31 and
+///   32..63 never exchange across halves) and returns 0 for source lanes outside
+///   EXEC (both guarded and branch-divergent).
+/// - Removes `ds_bpermute_b32` from the half-crossing check (`crosses`), allows
+///   it inside two-wave-32 `exchange` shaders, masks source lanes to their own
+///   32-lane half, checks active source lanes via `waveActiveBallot`, and runs
+///   each half independently in `paired` wave64 mode.
+///
+/// Part of the translation: `build.rs` hashes `VICTORY_SHADER_BPERMUTE_HALF`
+/// into [`translation_fingerprint`].
+pub fn shader_bpermute_half() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_BPERMUTE_HALF.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_SHADER_BPERMUTE_HALF").is_some_and(|v| v == "1")
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_BPERMUTE_HALF: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_shader_bpermute_half<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let prev = TEST_BPERMUTE_HALF.replace(Some(on));
+    let r = f();
+    TEST_BPERMUTE_HALF.set(prev);
+    r
+}
+
+/// Direct DXIL SM 6.6 quad operations (`dx.op.quadOp` / single `dx.op.quadReadLaneAt` /
+/// identity elision) for quad-local pixel and mesh `ds_swizzle_b32` and DPP
+/// `quad_perm` reads (`VICTORY_SHADER_QUAD_READ=1`, off by default so legacy output
+/// is unchanged; ported from `fxceless` b1d777a8 / Belobug 03629f3f).
+///
+/// Matches RDNA 2 ISA §6.9 / §13.3.9 (`DPP_QUAD_PERM`), §12.13.1 (`DS_SWIZZLE_B32`
+/// quad mode `0x8000..0xC000` and quad-local bitmask mode), and §12.4 (`S_WQM_*`
+/// whole-quad mode): quad operations include pixel helper lanes without relying on
+/// `waveGetLaneIndex` for identity, broadcast, or X/Y/diagonal swaps.
+///
+/// Part of the translation: `build.rs` hashes `VICTORY_SHADER_QUAD_READ` into
+/// [`translation_fingerprint`].
+pub fn shader_quad_read() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_QUAD_READ.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_SHADER_QUAD_READ").is_some_and(|v| v == "1")
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_QUAD_READ: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_shader_quad_read<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let prev = TEST_QUAD_READ.replace(Some(on));
+    let r = f();
+    TEST_QUAD_READ.set(prev);
+    r
+}
+
+/// Whether a pixel shader's helper lane reads its own value on `v_readfirstlane_b32`
+/// (`VICTORY_HELPER_OWN`, default ON matching base `meeyao 710b7e46` / upstream
+/// `06019553`; set `VICTORY_HELPER_OWN=0` to disable, matching Flamingo `9212c451`).
+///
+/// RDNA 2 ISA §12.8 (`V_READFIRSTLANE_B32`, p. 137) returns one SGPR from
+/// `FindFirst1fromLSB(EXEC)` to every lane including WQM helpers (§12.4); DXIL
+/// SM 6.6 `WaveReadLaneFirst` omits helper lanes, which can hang helper-only
+/// waterfall loops until `LOOP_LIMIT`, whereas `helper_reads_own` breaks SGPR
+/// uniformity when live and helper lanes coexist. Keeping the base's existing
+/// default avoids regressing `meeyao-next4` while allowing clean A/B disable.
+///
+/// Part of the translation: `build.rs` hashes `VICTORY_HELPER_OWN` into
+/// [`translation_fingerprint`].
+pub fn shader_helper_own() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HELPER_OWN.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HELPER_OWN").is_none_or(|v| v != "0"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_HELPER_OWN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_shader_helper_own<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let prev = TEST_HELPER_OWN.replace(Some(on));
+    let r = f();
+    TEST_HELPER_OWN.set(prev);
+    r
+}
+
+/// Allow a wave64 compute lane-branch region that both reads and writes LDS to
+/// run as two 32-lane host waves when the region only raises a single constant
+/// LDS flag with no other side effects or live-out registers
+/// (`VICTORY_LDS_FLAGS=1`, off by default so legacy output is unchanged; ported
+/// from `fxceless` c005a245 / DrTardis1963 1b5c3a1e for `CS_Tiling_Generate_Opaque`
+/// `2cc4c197ee29e291`).
+///
+/// Part of the translation: `build.rs` hashes `VICTORY_LDS_FLAGS` into
+/// [`translation_fingerprint`].
+pub fn shader_lds_flags() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LDS_FLAGS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LDS_FLAGS").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_LDS_FLAGS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_shader_lds_flags<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let prev = TEST_LDS_FLAGS.replace(Some(on));
+    let r = f();
+    TEST_LDS_FLAGS.set(prev);
+    r
+}
+
 /// Everything a translation depends on besides the container: the
 /// translator's own source (hashed at build time), the value of every
 /// `VICTORY_*` switch it reads, the host facts the device hands it (widest
