@@ -2519,9 +2519,12 @@ const fn newer_slot(slot: usize) -> usize {
 /// Methods only newer titles' lists have. 0x490: the enhanced barrier
 /// `(group count, groups)`, with 16-byte groups `(type, count, barriers)`
 /// and 40-byte buffer barriers (title+0x95e0 builds them). 0x470 `(u64)`,
-/// called from the title's state flush with its result unused.
-/// shortcut: 0x470's purpose is unknown; ignored until a title shows it
-/// matters.
+/// called from the title's state flush (`title+0x329e3`, dirty bit `0x15`,
+/// reset to `-1` after `SetPipelineState`), passes a 64-bit LOD screen-door
+/// stipple / sample-coverage mask computed from the `4x32` table at
+/// `title+0x6500dc0` (`0x0`..`0xffffffffffffffff`, inverted via `~mask` for
+/// cross-fading; not face culling or front-face state). Still ignored here
+/// until screen-door LOD fades are emulated.
 const NEWER_METHODS: [(usize, *const ()); 3] = [
     (142, ignored_state as *const ()),
     (146, barrier_groups as *const ()),
