@@ -124,6 +124,15 @@ impl KeptSlots {
 }
 
 pub(crate) struct HostHeap {
+    /// Unique monotonic identifier for this host heap (avoids raw-pointer ABA
+    /// in deferred descriptor queues).
+    id: u64,
+    /// Cleared in `Heap::drop` before title heap memory is freed so deferred
+    /// descriptor workers skip slots of a dying heap.
+    alive: std::sync::atomic::AtomicBool,
+    /// Weak self-handle for scheduling fence-deferred slot operations without
+    /// extending heap lifetime.
+    self_weak: std::sync::Weak<HostHeap>,
     pub(crate) heap: ID3D12DescriptorHeap,
     cpu: usize,
     step: u32,
@@ -1083,8 +1092,164 @@ fn find_dynamic_run(taken: &[bool], cursor: usize, n: usize) -> Option<usize> {
     None
 }
 
+static NEXT_HEAP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Weak handle to a [`HostHeap`] paired with an optional [`HeldHeap`] pin so
+/// `heap_worker` batches keep their title heap alive until their upload fence
+/// completes while mirror/unmake ops never leak dead heaps.
+struct DeferredHeapRef {
+    weak: std::sync::Weak<HostHeap>,
+    _held: Option<std::sync::Arc<crate::heap_worker::HeldHeap>>,
+}
+
+/// Global fence-ordered queue for deferred descriptor publishes and unmakes
+/// (`VICTORY_SHOW_NEW_LATER=1`).
+static DEFERRED_SLOTS: std::sync::LazyLock<
+    Mutex<crate::descriptor_fence::DeferredQueue<DeferredHeapRef>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Title-slot publication recorded onto a command list (`draw.rs`) and
+/// scheduled behind that list's direct-queue GPU fence upon submission.
+pub(crate) struct ListPublish {
+    heap_id: u64,
+    heap: std::sync::Weak<HostHeap>,
+    index: u32,
+    handle: u64,
+    key: u64,
+}
+
+/// Schedules deferred title-slot publications recorded into a submitted
+/// command list behind `ready_fence`.
+pub(crate) fn schedule_list_publishes(publishes: Vec<ListPublish>, ready_fence: u64) {
+    use crate::descriptor_fence::{PublishSource, SHOW_LATER, ScheduleOutcome};
+    use std::sync::atomic::Ordering::Relaxed;
+    if publishes.is_empty() {
+        return;
+    }
+    let mut q = DEFERRED_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut queued = 0u64;
+    let mut superseded = 0u64;
+    let mut cancelled_unmake = 0u64;
+    for p in publishes {
+        let outcome = q.schedule_publish(
+            p.heap_id,
+            DeferredHeapRef {
+                weak: p.heap,
+                _held: None,
+            },
+            p.index,
+            p.handle,
+            p.key,
+            ready_fence,
+            PublishSource::DrawList,
+        );
+        match outcome {
+            ScheduleOutcome::Queued => queued += 1,
+            ScheduleOutcome::SupersededPublish => {
+                queued += 1;
+                superseded += 1;
+            }
+            ScheduleOutcome::CancelledUnmake => {
+                queued += 1;
+                cancelled_unmake += 1;
+            }
+            _ => {}
+        }
+    }
+    SHOW_LATER[1].fetch_add(queued, Relaxed);
+    if superseded > 0 {
+        SHOW_LATER[4].fetch_add(superseded, Relaxed);
+    }
+    if cancelled_unmake > 0 {
+        SHOW_LATER[7].fetch_add(cancelled_unmake, Relaxed);
+    }
+}
+
+/// Drains and applies all deferred descriptor publishes and unmakes whose
+/// GPU direct-queue fence has reached `completed_fence`.
+pub(crate) fn drain_deferred_slots(completed_fence: u64) {
+    use crate::descriptor_fence::{PendingSlotKind, PublishSource, SHOW_LATER};
+    use std::sync::atomic::Ordering::Relaxed;
+    if !crate::descriptor_fence::show_new_later() {
+        return;
+    }
+    let ready = {
+        let mut q = DEFERRED_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        if completed_fence < q.min_fence() {
+            return;
+        }
+        q.drain_ready(completed_fence)
+    };
+    if ready.is_empty() {
+        return;
+    }
+    let mut published = 0u64;
+    let mut pub_skipped = 0u64;
+    let mut unmade = 0u64;
+    let mut unmake_skipped = 0u64;
+    for op in ready {
+        let Some(host) = op.heap.weak.upgrade().filter(|h| h.is_alive()) else {
+            match op.kind {
+                PendingSlotKind::Publish { source, .. } => {
+                    pub_skipped += 1;
+                    if source == PublishSource::HeapWorker {
+                        crate::heap_worker::STATS[4].fetch_add(1, Relaxed);
+                    }
+                }
+                PendingSlotKind::Unmake { .. } => unmake_skipped += 1,
+            }
+            continue;
+        };
+        match op.kind {
+            PendingSlotKind::Publish {
+                handle,
+                key,
+                source,
+            } => {
+                let shown = host.publish_deferred(op.index, handle, key);
+                if shown {
+                    published += 1;
+                } else {
+                    pub_skipped += 1;
+                }
+                if source == PublishSource::HeapWorker {
+                    crate::heap_worker::STATS[if shown { 3 } else { 4 }].fetch_add(1, Relaxed);
+                }
+            }
+            PendingSlotKind::Unmake {
+                expected_key,
+                check_unmapped,
+            } => {
+                if host.unmake_deferred(op.index, expected_key, check_unmapped) {
+                    unmade += 1;
+                } else {
+                    unmake_skipped += 1;
+                }
+            }
+        }
+    }
+    if published > 0 {
+        SHOW_LATER[3].fetch_add(published, Relaxed);
+    }
+    if pub_skipped > 0 {
+        SHOW_LATER[4].fetch_add(pub_skipped, Relaxed);
+    }
+    if unmade > 0 {
+        SHOW_LATER[6].fetch_add(unmade, Relaxed);
+    }
+    if unmake_skipped > 0 {
+        SHOW_LATER[7].fetch_add(unmake_skipped, Relaxed);
+    }
+}
+
+/// Cancels all pending deferred descriptor operations for `heap_id`.
+fn cancel_heap(heap_id: u64) {
+    let mut q = DEFERRED_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = q.cancel_heap(heap_id);
+}
+
 impl HostHeap {
-    pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
+    pub(crate) fn new(sampler: bool, count: u32) -> Option<std::sync::Arc<Self>> {
         let host = host()?;
         let kind = if sampler {
             D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER
@@ -1187,7 +1352,11 @@ impl HostHeap {
         if !sampler {
             DYN_SLOT_HEADROOM[2].fetch_max(u64::from(extra), std::sync::atomic::Ordering::Relaxed);
         }
-        let h = HostHeap {
+        let id = NEXT_HEAP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let h = std::sync::Arc::new_cyclic(|self_weak| HostHeap {
+            id,
+            alive: std::sync::atomic::AtomicBool::new(true),
+            self_weak: self_weak.clone(),
             heap,
             cpu,
             step,
@@ -1218,7 +1387,7 @@ impl HostHeap {
                 }
                 spans
             },
-        };
+        });
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
         // used-resource entry names) read a wild address. Every slot starts
@@ -1229,6 +1398,187 @@ impl HostHeap {
         }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap made null");
         Some(h)
+    }
+
+    /// Marks this heap dead during `Heap::drop` and removes any pending
+    /// deferred slot operations targeting it.
+    pub(crate) fn mark_dead(&self) {
+        self.alive.store(false, std::sync::atomic::Ordering::Release);
+        cancel_heap(self.id);
+    }
+
+    fn is_alive(&self) -> bool {
+        self.alive.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Schedules a `heap_worker` slot publication behind `upload_fence`.
+    pub(crate) fn schedule_heap_worker_publish(
+        &self,
+        index: u32,
+        handle: u64,
+        key: u64,
+        upload_fence: u64,
+        held: std::sync::Arc<crate::heap_worker::HeldHeap>,
+    ) {
+        use crate::descriptor_fence::{PublishSource, SHOW_LATER, ScheduleOutcome};
+        use std::sync::atomic::Ordering::Relaxed;
+        if index >= self.count {
+            return;
+        }
+        let outcome = {
+            let mut q = DEFERRED_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+            q.schedule_publish(
+                self.id,
+                DeferredHeapRef {
+                    weak: self.self_weak.clone(),
+                    _held: Some(held),
+                },
+                index,
+                handle,
+                key,
+                upload_fence,
+                PublishSource::HeapWorker,
+            )
+        };
+        match outcome {
+            ScheduleOutcome::Queued => {
+                SHOW_LATER[0].fetch_add(1, Relaxed);
+            }
+            ScheduleOutcome::SupersededPublish => {
+                SHOW_LATER[0].fetch_add(1, Relaxed);
+                SHOW_LATER[4].fetch_add(1, Relaxed);
+            }
+            ScheduleOutcome::CancelledUnmake => {
+                SHOW_LATER[0].fetch_add(1, Relaxed);
+                SHOW_LATER[7].fetch_add(1, Relaxed);
+            }
+            _ => {}
+        }
+    }
+
+    /// Records a title-slot publication onto `list` (`VICTORY_SHOW_NEW_LATER=1`)
+    /// so it becomes visible in the live shader-visible heap only after `list`'s
+    /// submission fence has completed on the GPU.
+    pub(crate) fn schedule_list_publish(
+        &self,
+        list: &crate::host::HostList,
+        index: u32,
+        handle: u64,
+    ) {
+        if index >= self.count || self.texture_slot_made_from(index, handle) {
+            return;
+        }
+        // SAFETY: the handle is a descriptor slot in title memory.
+        let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        let key = u64::from(generation) << 32 | u64::from(i);
+        if tag != VIEW_TAG || key == 0 {
+            return;
+        }
+        if crate::descriptor_fence::keep_shown() > 0
+            && !self.sampler
+            && self.made.get(index) == Some(0)
+            && let Some(view) = view_at(i, generation)
+            && is_texture_view(&view)
+        {
+            let _held = self.made.lock(index);
+            if self.made.get(index) == Some(0) && !self.kept.has(index) {
+                let kept = neutral_for(&view, self.cpu(index));
+                self.keep(index, kept);
+            }
+        }
+        list.defer_publish(ListPublish {
+            heap_id: self.id,
+            heap: self.self_weak.clone(),
+            index,
+            handle,
+            key,
+        });
+    }
+
+    fn schedule_deferred_unmake(
+        &self,
+        index: u32,
+        expected_key: u64,
+        check_unmapped: bool,
+        ready_fence: u64,
+    ) {
+        use crate::descriptor_fence::{SHOW_LATER, ScheduleOutcome};
+        use std::sync::atomic::Ordering::Relaxed;
+        let outcome = {
+            let mut q = DEFERRED_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+            q.schedule_unmake(
+                self.id,
+                DeferredHeapRef {
+                    weak: self.self_weak.clone(),
+                    _held: None,
+                },
+                index,
+                expected_key,
+                check_unmapped,
+                ready_fence,
+            )
+        };
+        match outcome {
+            ScheduleOutcome::Queued => {
+                SHOW_LATER[5].fetch_add(1, Relaxed);
+            }
+            ScheduleOutcome::CancelledPublish => {
+                SHOW_LATER[5].fetch_add(1, Relaxed);
+                SHOW_LATER[4].fetch_add(1, Relaxed);
+            }
+            ScheduleOutcome::IgnoredStaleUnmake => {
+                SHOW_LATER[7].fetch_add(1, Relaxed);
+            }
+            _ => {}
+        }
+    }
+
+    /// Applies a fence-deferred publication after verifying the title slot
+    /// still holds `key` (reading through the kernel so concurrent heap drop
+    /// cannot fault).
+    fn publish_deferred(&self, index: u32, handle: u64, key: u64) -> bool {
+        let mut raw = [0u8; 12];
+        if !crate::host::read_into(handle as *const u8, &mut raw) {
+            return false;
+        }
+        let tag = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+        let i = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+        let generation = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
+        if tag != VIEW_TAG || u64::from(generation) << 32 | u64::from(i) != key {
+            return false;
+        }
+        PUBLISHING.set(true);
+        let shown = self
+            .mirror_inner(index, handle, true, false, Some([tag, i, generation]))
+            .is_some();
+        PUBLISHING.set(false);
+        shown
+    }
+
+    /// Applies a fence-deferred unmake if slot `index` still holds
+    /// `expected_key` (and, for `texture_slot_gone`, its placed memory is
+    /// still unmapped).
+    fn unmake_deferred(&self, index: u32, expected_key: u64, check_unmapped: bool) -> bool {
+        let _made = self.made.lock(index);
+        if self.made.get(index) != Some(expected_key) {
+            return false;
+        }
+        if check_unmapped
+            && let Some(View::Placed(false, resource, desc)) =
+                view_at(expected_key as u32, (expected_key >> 32) as u32)
+            && resource[0] != 1
+        {
+            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            let len = crate::resource::placed_bytes(&resource).unwrap_or(1);
+            if crate::texture::mapped_bytes(address as *const u8, len as usize) > 0 {
+                return false;
+            }
+        }
+        self.unmake(index);
+        if check_unmapped {
+            STALE[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        true
     }
 
     /// Makes the first `total` slots null: one null slot in a CPU-side heap,
@@ -1645,8 +1995,22 @@ impl HostHeap {
     /// the host copy can be let go (`crate::resource::let_go_idle`; a slot
     /// keeps what it views). True if the slot was made.
     pub(crate) fn texture_slot_gone(&self, index: u32) -> bool {
+        let key = {
+            let _made = self.made.lock(index);
+            self.made.get(index).unwrap_or(0)
+        };
+        if key == 0 {
+            return false;
+        }
+        if crate::descriptor_fence::show_new_later() {
+            let sig = crate::host::fence_signalled();
+            if sig > crate::host::fence_completed() {
+                self.schedule_deferred_unmake(index, key, true, sig);
+                return true;
+            }
+        }
         let _made = self.made.lock(index);
-        if self.made.get(index).is_none_or(|key| key == 0) {
+        if self.made.get(index) != Some(key) {
             return false;
         }
         self.unmake(index);
@@ -1671,8 +2035,20 @@ impl HostHeap {
     /// Makes stale slots reported by [`Self::note_buffer`] null after releasing
     /// `index`'s striped lock, locking one slot at a time to avoid deadlock.
     fn unmake_stale(&self, index: u32, stale: Vec<(u32, u64)>) {
+        let defer_fence = if crate::descriptor_fence::show_new_later() {
+            let sig = crate::host::fence_signalled();
+            (sig > crate::host::fence_completed()).then_some(sig)
+        } else {
+            None
+        };
         for (slot, key) in stale {
             if slot == index || key == 0 {
+                continue;
+            }
+            if let Some(fence) = defer_fence {
+                if self.made.get(slot) == Some(key) {
+                    self.schedule_deferred_unmake(slot, key, false, fence);
+                }
                 continue;
             }
             let _made = self.made.lock(slot);
@@ -2210,7 +2586,9 @@ impl HostHeap {
             return false;
         }
         PUBLISHING.set(true);
-        let shown = self.mirror(index, handle, true).is_some();
+        let shown = self
+            .mirror_inner(index, handle, true, false, Some([tag, i, generation]))
+            .is_some();
         PUBLISHING.set(false);
         shown
     }
@@ -2220,6 +2598,28 @@ impl HostHeap {
     /// views are made only for draws (`for_draw`), which also copy their
     /// data: a host copy of a buffer is made on first use.
     pub(crate) fn mirror(&self, index: u32, handle: u64, for_draw: bool) -> Option<View> {
+        self.mirror_inner(index, handle, for_draw, false, None)
+    }
+
+    /// Like [`Self::mirror`] with `for_draw = true`, bypassing
+    /// `VICTORY_SHOW_NEW_LATER` deferral (for synchronous decoration bake
+    /// draws whose sources must be visible immediately in the bake's list).
+    pub(crate) fn mirror_now(&self, index: u32, handle: u64) -> Option<View> {
+        if crate::descriptor_fence::show_new_later() {
+            let mut q = DEFERRED_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = q.cancel_slot(self.id, index);
+        }
+        self.mirror_inner(index, handle, true, true, None)
+    }
+
+    fn mirror_inner(
+        &self,
+        index: u32,
+        handle: u64,
+        for_draw: bool,
+        force_now: bool,
+        known_record: Option<[u32; 3]>,
+    ) -> Option<View> {
         if index >= self.count {
             // Diagnostic (NVIDIA heap cap): the highest title slot past the
             // host heap seen so far.
@@ -2234,8 +2634,11 @@ impl HostHeap {
             }
             return None;
         }
-        // SAFETY: the handle is a descriptor slot in title memory.
-        let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        let [tag, i, generation] = match known_record {
+            Some(rec) => rec,
+            // SAFETY: the handle is a descriptor slot in title memory.
+            None => unsafe { (handle as *const [u32; 3]).read_unaligned() },
+        };
         // Generations start at 1, so a made slot's key is never 0.
         let key = u64::from(generation) << 32 | u64::from(i);
         if tag == VIEW_TAG
@@ -2252,9 +2655,17 @@ impl HostHeap {
             // Not a view of ours (never written, or of a resource the
             // title released): nothing to read.
             if shown != 0 {
+                let _ = self.note_buffer(index, None, false);
+                if crate::descriptor_fence::show_new_later() {
+                    let sig = crate::host::fence_signalled();
+                    if sig > crate::host::fence_completed() {
+                        drop(held);
+                        self.schedule_deferred_unmake(index, shown, false, sig);
+                        return None;
+                    }
+                }
                 self.made.set(index, 0);
                 self.make_null(index);
-                let _ = self.note_buffer(index, None, false);
             } else if for_draw {
                 // Left for later and stale since: out of the sets and the stride table.
                 let _ = self.note_buffer(index, None, false);
@@ -2282,13 +2693,93 @@ impl HostHeap {
             // one and uploads what it shows. Made null here, the texture
             // read as nothing for as long as it waited in the queue, every
             // time it got sharper.
+            let keep_level = crate::descriptor_fence::keep_shown();
+            let old_view = (shown != 0)
+                .then(|| view_at(shown as u32, (shown >> 32) as u32))
+                .flatten();
             if later
                 && keep_views()
-                && view_at(shown as u32, (shown >> 32) as u32)
-                    .is_some_and(|old| same_placed_texture(&old, &view))
+                && let Some(old) = &old_view
             {
-                KEPT_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let relation = kin(old, &view);
+                if relation == crate::descriptor_fence::Kin::Same {
+                    KEPT_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    drop(held);
+                    self.unmake_stale(index, stale);
+                    return Some(view);
+                }
+                if keep_level > 0 && is_texture_view(old) && is_texture_view(&view) {
+                    let kept = relation.kept(keep_level);
+                    crate::descriptor_fence::note_rewritten(relation, kept);
+                    if kept {
+                        drop(held);
+                        self.unmake_stale(index, stale);
+                        return Some(view);
+                    }
+                }
+            }
+            // When `VICTORY_KEEP_SHOWN` is on and a deferred texture slot
+            // had no compatible previous texture, install a 1x1 neutral gray
+            // stand-in instead of null (all-zero black) until uploaded.
+            if later && keep_level > 0 && !self.sampler && is_texture_view(&view) {
+                self.made.set(index, 0);
+                let kept = neutral_for(&view, self.cpu(index));
+                self.keep(index, kept);
                 drop(held);
+                self.unmake_stale(index, stale);
+                return Some(view);
+            }
+            // Newly created title-filled host texture while earlier GPU
+            // submissions are still in flight (`VICTORY_SHOW_NEW_LATER=1`):
+            // hold back mutating the live descriptor slot until those earlier
+            // submissions retire.
+            if !later
+                && !force_now
+                && !self.sampler
+                && crate::descriptor_fence::show_new_later()
+                && is_texture_view(&view)
+                && let Some(after) = new_texture_created_fence(&view)
+                && after > crate::host::fence_completed()
+            {
+                if shown == 0 && keep_level > 0 && !self.kept.has(index) {
+                    let kept = neutral_for(&view, self.cpu(index));
+                    self.keep(index, kept);
+                }
+                drop(held);
+                let outcome = {
+                    let mut q = DEFERRED_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+                    q.schedule_publish(
+                        self.id,
+                        DeferredHeapRef {
+                            weak: self.self_weak.clone(),
+                            _held: None,
+                        },
+                        index,
+                        handle,
+                        key,
+                        after,
+                        crate::descriptor_fence::PublishSource::NewTexture,
+                    )
+                };
+                match outcome {
+                    crate::descriptor_fence::ScheduleOutcome::Queued => {
+                        crate::descriptor_fence::SHOW_LATER[2]
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    crate::descriptor_fence::ScheduleOutcome::SupersededPublish => {
+                        crate::descriptor_fence::SHOW_LATER[2]
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        crate::descriptor_fence::SHOW_LATER[4]
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    crate::descriptor_fence::ScheduleOutcome::CancelledUnmake => {
+                        crate::descriptor_fence::SHOW_LATER[2]
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        crate::descriptor_fence::SHOW_LATER[7]
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    _ => {}
+                }
                 self.unmake_stale(index, stale);
                 return Some(view);
             }
@@ -2301,6 +2792,27 @@ impl HostHeap {
             } else {
                 make(&view, self.cpu(index))
             };
+            if kept.is_none() && !later && keep_level > 0 && !self.sampler && is_texture_view(&view) {
+                // Placement/creation failed: never replace a compatible live
+                // texture with null, and leave `made` at `0` (not `key`) so
+                // future attempts retry once VRAM headroom recovers.
+                let keep_old = old_view
+                    .as_ref()
+                    .is_some_and(|old| kin(old, &view).kept(keep_level));
+                if keep_old {
+                    self.made.set(index, shown);
+                    crate::descriptor_fence::PLACEMENT_AVOIDED_NULL[0]
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    let standin = neutral_for(&view, self.cpu(index));
+                    self.keep(index, standin);
+                    crate::descriptor_fence::PLACEMENT_AVOIDED_NULL[1]
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                drop(held);
+                self.unmake_stale(index, stale);
+                return Some(view);
+            }
             if kept.is_none() && !self.sampler {
                 null_for(&view, self.cpu(index));
             }
@@ -3328,6 +3840,191 @@ fn same_placed_texture(a: &View, b: &View) -> bool {
         }
         _ => false,
     }
+}
+
+/// Classifies the relationship between the view `old` currently shown in a
+/// slot and `new` (`VICTORY_KEEP_SHOWN`).
+fn kin(old: &View, new: &View) -> crate::descriptor_fence::Kin {
+    if same_placed_texture(old, new) {
+        return crate::descriptor_fence::Kin::Same;
+    }
+    if let (View::Placed(false, a, from), View::Placed(false, b, to)) = (old, new) {
+        return crate::descriptor_fence::classify_placed_kin(a, from, b, to);
+    }
+    let dimension = |view: &View| match view {
+        View::Placed(false, resource, desc) if resource[0] != 1 => desc[1],
+        View::Shader(r, Some(desc))
+            if crate::resource::buffer_bytes(*r as crate::object::This).is_none() =>
+        {
+            desc[1]
+        }
+        _ => 0,
+    };
+    crate::descriptor_fence::classify_dimension_kin(dimension(old), dimension(new))
+}
+
+/// Returns the direct-queue fence value signalled when `view`'s title-filled
+/// host texture was created, if it is a title-filled texture (`VICTORY_SHOW_NEW_LATER=1`).
+fn new_texture_created_fence(view: &View) -> Option<u64> {
+    let shader = match view {
+        View::Placed(false, resource, _) if resource[0] != 1 => placed_texture(view)?,
+        View::Shader(..) => view.clone(),
+        _ => return None,
+    };
+    let View::Shader(resource, _) = shader else {
+        return None;
+    };
+    crate::resource::filled_created_fence(resource as crate::object::This)
+}
+
+/// A lazily uploaded 1x1 mid-gray (`0x80`) `R8G8B8A8_UNORM` stand-in texture
+/// used in place of null (`0x00` black) when a texture slot has no compatible
+/// previous view yet (`VICTORY_KEEP_SHOWN`).
+fn neutral() -> Option<&'static ID3D12Resource> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+    static TEXTURE: std::sync::OnceLock<Option<ID3D12Resource>> = std::sync::OnceLock::new();
+    TEXTURE
+        .get_or_init(|| {
+            let host = host()?;
+            let device = &host.device;
+            let (from, data) = host.upload_buffer(256)?;
+            // SAFETY: upload buffer mapping, dedicated one-shot copy queue,
+            // and explicit fence event wait before returning the resource.
+            unsafe {
+                std::ptr::write_bytes(data, 0x80, 256);
+                let mut made: Option<ID3D12Resource> = None;
+                device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES {
+                            Type: D3D12_HEAP_TYPE_DEFAULT,
+                            ..Default::default()
+                        },
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                            Width: 1,
+                            Height: 1,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                            SampleDesc: DXGI_SAMPLE_DESC {
+                                Count: 1,
+                                Quality: 0,
+                            },
+                            ..Default::default()
+                        },
+                        D3D12_RESOURCE_STATE_COMMON,
+                        None,
+                        &mut made,
+                    )
+                    .ok()?;
+                let made = made?;
+                let queue: ID3D12CommandQueue = device
+                    .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                        Type: D3D12_COMMAND_LIST_TYPE_COPY,
+                        ..Default::default()
+                    })
+                    .ok()?;
+                let allocator: ID3D12CommandAllocator =
+                    device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY).ok()?;
+                let list: ID3D12GraphicsCommandList = device
+                    .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)
+                    .ok()?;
+                let to = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&made),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                        Width: 1,
+                        Height: 1,
+                        Depth: 1,
+                        RowPitch: 256,
+                    },
+                };
+                let source = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&from),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: footprint,
+                    },
+                };
+                list.CopyTextureRegion(&to, 0, 0, 0, &source, None);
+                list.Close().ok()?;
+                let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
+                let event = CreateEventW(None, false, false, None).ok()?;
+                queue.ExecuteCommandLists(&[Some(
+                    windows::core::Interface::cast::<ID3D12CommandList>(&list).ok()?,
+                )]);
+                let waited = queue
+                    .Signal(&fence, 1)
+                    .and_then(|()| fence.SetEventOnCompletion(1, event));
+                if waited.is_ok() {
+                    WaitForSingleObject(event, INFINITE);
+                }
+                let _ = CloseHandle(event);
+                waited.ok()?;
+                Some(made)
+            }
+        })
+        .as_ref()
+}
+
+/// Writes a neutral 1x1 gray SRV at `at` for non-integer 2D / 2DArray texture
+/// views, falling back to [`null_for`] for other dimensions or integer formats.
+fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
+    const TEXTURE2D: u32 = 4;
+    const TEXTURE2D_ARRAY: u32 = 5;
+    let (format, dimension) = match view {
+        View::Shader(_, Some(desc)) => (desc[0], desc[1]),
+        View::Placed(false, resource, desc) if resource[0] != 1 => (desc[0], desc[1]),
+        _ => (0, 0),
+    };
+    if crate::descriptor_fence::is_integer_dxgi_format(format) {
+        null_for(view, at);
+        return None;
+    }
+    let desc = match dimension {
+        TEXTURE2D => D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV {
+                    MipLevels: 1,
+                    ..Default::default()
+                },
+            },
+        },
+        TEXTURE2D_ARRAY => D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    ..Default::default()
+                },
+            },
+        },
+        _ => {
+            null_for(view, at);
+            return None;
+        }
+    };
+    let (Some(texture), Some(host)) = (neutral(), host()) else {
+        null_for(view, at);
+        return None;
+    };
+    // SAFETY: a slot of our heap, a live stand-in texture.
+    unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
+    crate::descriptor_fence::NEUTRAL_WRITTEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Some(texture.clone())
 }
 
 /// A shader view of a texture the title placed in memory itself, as a view

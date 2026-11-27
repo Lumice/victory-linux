@@ -1133,6 +1133,10 @@ pub(crate) struct HostTexture {
     /// Whether its contents come from title memory ([`fills`]): counted in
     /// [`KINDS`] while it lives.
     filled: bool,
+    /// Highest direct-queue fence value signalled when this filled host
+    /// texture was created (`VICTORY_SHOW_NEW_LATER=1`); `0` for host-written
+    /// targets/depth/UAV textures.
+    pub(crate) created_fence: u64,
     /// Made without memory of its own (`crate::tiles`): the tiles its
     /// levels have been given. Its `bytes` are 0: what it holds of the card
     /// is counted there.
@@ -1503,6 +1507,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         };
         host.filled = fills(&r.desc);
         if host.filled {
+            host.created_fence = crate::host::fence_signalled();
             KINDS[0].fetch_add(1, Relaxed);
             KINDS[1].fetch_add(host.bytes, Relaxed);
         }
@@ -1906,6 +1911,7 @@ pub(crate) fn let_go_idle() {
         return;
     }
     let idle_ms = crate::host::vram_idle_ms(crate::host::host().and_then(|h| h.video_memory()));
+    let completed_fence = crate::host::fence_completed();
     // What the title unmapped since the last sweep ([`note_unmapped`]): a
     // placed texture filled from there has lost its source and goes now
     // rather than after the idle time.
@@ -1939,6 +1945,7 @@ pub(crate) fn let_go_idle() {
             let idle = made.as_ref().is_some_and(|(host, _)| {
                 (source_gone
                     || crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES))
+                    && host.created_fence <= completed_fence
                     && std::sync::Arc::strong_count(host) == 1
                     && crate::host::references(&host.texture) == 1
             });
@@ -2228,6 +2235,7 @@ impl HostTexture {
             state: std::sync::atomic::AtomicU32::new(state),
             bytes,
             filled: false,
+            created_fence: 0,
             tiled: None,
         }
     }
@@ -2245,6 +2253,7 @@ impl HostTexture {
             state: std::sync::atomic::AtomicU32::new(state),
             bytes: 0,
             filled: false,
+            created_fence: 0,
             tiled: Some(tiled),
         }
     }
@@ -2308,6 +2317,16 @@ pub(crate) fn host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
         return None;
     }
     hosted(this, true).map(|made| made.0)
+}
+
+/// If `this` is a title-filled texture, ensures its host copy exists and
+/// returns the direct-queue fence value signalled when that host copy was
+/// created (`VICTORY_SHOW_NEW_LATER=1`). Returns `None` for buffers and
+/// host-written targets/depth/UAV textures.
+#[cfg(windows)]
+pub(crate) fn filled_created_fence(this: This) -> Option<u64> {
+    let copy = host_copy(this)?;
+    copy.filled.then_some(copy.created_fence)
 }
 
 /// A host texture like the title's: same description, in GPU memory,

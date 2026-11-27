@@ -586,6 +586,10 @@ pub(crate) static HEAP_BUFFER_MICROS: AtomicU64 = AtomicU64::new(0);
 /// a list of the title's, or into lists of the thread that runs it ahead.
 pub(crate) enum Into<'a> {
     List(&'a HostList),
+    /// Decoration bake pass on the recording list: slots must be visible for
+    /// the bake draw in this same list even if `VICTORY_SHOW_NEW_LATER=1` is
+    /// tested without `VICTORY_BAKE_SOURCES=1`.
+    BakeList(&'a HostList),
     Ahead(&'a mut crate::heap_worker::Batch),
 }
 
@@ -2099,7 +2103,7 @@ impl State {
         }
         let began = std::time::Instant::now();
         PASS_BUDGET.set(Some(budget));
-        Self::heap_textures(Into::List(list), heap, host);
+        Self::heap_textures(if bake { Into::BakeList(list) } else { Into::List(list) }, heap, host);
         PASS_BUDGET.set(None);
         if bake {
             BAKED_MS.fetch_add(began.elapsed().as_millis() as u64, Ordering::Relaxed);
@@ -2469,11 +2473,18 @@ impl State {
                     );
                 }
             }
-            // On the worker the slot shows the view when the upload is in
-            // the queue ([`crate::heap_worker::Batch::publish`]).
+            // On the worker (or on a regular list with `VICTORY_SHOW_NEW_LATER=1`),
+            // the slot shows the view only after its upload submission completes.
+            let defer_list_publish =
+                matches!(&into, Into::List(_)) && crate::descriptor_fence::show_new_later();
             let view = match &into {
-                Into::List(_) => heap.handle(index).and_then(|handle| host.mirror(index, handle, true)),
-                Into::Ahead(_) => record.as_ref().map(|(view, _)| view.clone()),
+                Into::List(_) if !defer_list_publish => {
+                    heap.handle(index).and_then(|handle| host.mirror(index, handle, true))
+                }
+                Into::BakeList(_) => {
+                    heap.handle(index).and_then(|handle| host.mirror_now(index, handle))
+                }
+                Into::List(_) | Into::Ahead(_) => record.as_ref().map(|(view, _)| view.clone()),
             };
             let placed = view.as_ref().and_then(crate::descriptor::host::placed_texture);
             let resource = match placed.as_ref().or(view.as_ref()) {
@@ -2495,7 +2506,13 @@ impl State {
             let tabled = crate::texture::is_staged(resource);
             if let Some(view) = &view {
                 match &mut into {
-                    Into::List(list) => readable(list, sampled.kind, view),
+                    Into::List(list) => {
+                        readable(list, sampled.kind, view);
+                        if defer_list_publish && let Some(handle) = heap.handle(index) {
+                            host.schedule_list_publish(list, index, handle);
+                        }
+                    }
+                    Into::BakeList(list) => readable(list, sampled.kind, view),
                     Into::Ahead(batch) => {
                         let Some(list) = batch.list() else {
                             return;
@@ -3712,7 +3729,11 @@ impl State {
                         {
                             host.texture_slot_tabled(title + k, kind.is_some());
                             if kind.is_some() {
-                                host.mirror(title + k, table + u64::from(k) * 32, true);
+                                if crate::descriptor_fence::show_new_later() {
+                                    host.schedule_list_publish(list, title + k, table + u64::from(k) * 32);
+                                } else {
+                                    host.mirror(title + k, table + u64::from(k) * 32, true);
+                                }
                             }
                         }
                     }

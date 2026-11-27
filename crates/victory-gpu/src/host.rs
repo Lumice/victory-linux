@@ -75,6 +75,39 @@ static RETIRED: Mutex<Vec<(u64, Retired)>> = Mutex::new(Vec::new());
 /// Submissions started and finished (waited for).
 static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Highest direct-queue D3D12 fence value signalled and highest known completed.
+static FENCE_SIGNALLED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FENCE_COMPLETED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[inline]
+fn record_fence_signalled(value: u64) {
+    FENCE_SIGNALLED.fetch_max(value, Ordering::Release);
+}
+
+#[inline]
+fn record_fence_completed(value: u64) {
+    FENCE_COMPLETED.fetch_max(value, Ordering::Release);
+}
+
+/// Highest direct-queue fence value signalled so far.
+pub(crate) fn fence_signalled() -> u64 {
+    FENCE_SIGNALLED.load(Ordering::Acquire)
+}
+
+/// Highest direct-queue fence value known to have completed on the GPU.
+/// Polls `ID3D12Fence::GetCompletedValue` (ignoring the `u64::MAX`
+/// device-removed sentinel) so callers observe newly retired GPU work promptly.
+pub(crate) fn fence_completed() -> u64 {
+    if let Some(host) = host() {
+        // SAFETY: plain lock-free query on a live fence.
+        let val = unsafe { host.fence.GetCompletedValue() };
+        if val != u64::MAX {
+            let clamped = val.min(FENCE_SIGNALLED.load(Ordering::Acquire));
+            FENCE_COMPLETED.fetch_max(clamped, Ordering::Release);
+        }
+    }
+    FENCE_COMPLETED.load(Ordering::Acquire)
+}
 
 /// A retired object, dropped on whatever thread finishes the submission.
 struct Retired(#[allow(dead_code)] Box<dyn std::any::Any>);
@@ -2707,6 +2740,9 @@ struct Deferred {
     /// Sampled readback verification records for `HostList::gpu_cbv_copy`
     /// (`VICTORY_GPU_COPIES_CHECK=N`; always empty when `CHECK=0`).
     cbv_checks: Vec<CbvCopyCheck>,
+    /// Title descriptor slot publications deferred until this list's
+    /// direct-queue GPU fence completes (`VICTORY_SHOW_NEW_LATER=1`).
+    publishes: Vec<crate::descriptor::host::ListPublish>,
     /// Whether the indirect-work budget is zeroed for this recording (a
     /// step on the CPU, or in the list for the card's copy).
     budget_zeroed: bool,
@@ -6717,11 +6753,13 @@ impl Host {
         }
         // In the order given: what tells the title the card is done.
         let mut last = 0;
+        let mut last_fence = 0;
         let mut landed = Vec::new();
         for item in items {
             match item {
                 Late::Run(flight) => {
                     last = flight.number;
+                    last_fence = last_fence.max(flight.fence);
                     for &i in &flight.order {
                         read_backs(flight.lists[i].host());
                     }
@@ -6737,6 +6775,10 @@ impl Host {
         }
         if last > 0 {
             FINISHED.store(last, Ordering::Release);
+            if last_fence > 0 {
+                record_fence_completed(last_fence);
+                crate::descriptor::host::drain_deferred_slots(last_fence);
+            }
             bury(last);
         }
         self.log_messages();
@@ -6878,9 +6920,11 @@ impl Host {
                     self.card_sent();
                     *submitted += 1;
                     self.queue.Signal(&self.fence, *submitted)?;
+                    record_fence_signalled(*submitted);
                     self.fence.SetEventOnCompletion(*submitted, self.event)?;
                     let was_working = working(false);
                     WaitForSingleObject(self.event, INFINITE);
+                    record_fence_completed(*submitted);
                     stood(waiting);
                     working(was_working);
                     Ok(())
@@ -6974,8 +7018,9 @@ impl Host {
             return;
         }
         // Textures uploaded ahead (`crate::heap_worker`): their lists run
-        // before the title's.
-        let ahead = crate::heap_worker::take_ready();
+        // before the title's. With `VICTORY_SHOW_NEW_LATER=1`, their slot
+        // publications are held until this submission's GPU fence completes.
+        let (ahead, deferred_heap_batches) = crate::heap_worker::take_ready();
         if !ahead.is_empty() {
             let first = lists.len();
             order.splice(0..0, first..first + ahead.len());
@@ -6991,6 +7036,9 @@ impl Host {
             crate::list::recycle(lists, &order);
             return;
         };
+        if !deferred_heap_batches.is_empty() {
+            crate::heap_worker::schedule_deferred(deferred_heap_batches, *submitted);
+        }
         let told = !sent.writes.is_empty();
         let most = {
             let mut line = line();
@@ -7229,6 +7277,8 @@ impl Host {
             }
             if last > 0 {
                 FINISHED.store(last, Ordering::Release);
+                record_fence_completed(*submitted);
+                crate::descriptor::host::drain_deferred_slots(*submitted);
                 bury(last);
             }
             {
@@ -7351,6 +7401,10 @@ impl Host {
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
         crate::descriptor::make_waiting();
+        if crate::descriptor_fence::show_new_later() {
+            let done = fence_completed();
+            crate::descriptor::host::drain_deferred_slots(done);
+        }
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
@@ -7458,6 +7512,13 @@ impl Host {
             lists.push(Some(check));
         }
         let prepared = std::time::Instant::now();
+        let mut deferred_publishes = Vec::new();
+        for list in runs {
+            let mut d = list.deferred();
+            if !d.publishes.is_empty() {
+                deferred_publishes.append(&mut d.publishes);
+            }
+        }
         if late {
             *submitted += 1;
             // SAFETY: closed lists; the fence is ours.
@@ -7468,6 +7529,10 @@ impl Host {
             self.card_sent();
             if let Err(e) = signalled {
                 fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
+            }
+            record_fence_signalled(*submitted);
+            if !deferred_publishes.is_empty() {
+                crate::descriptor::host::schedule_list_publishes(deferred_publishes, *submitted);
             }
             let back = declared_writes(runs);
             let mut texture_back_ranges = Vec::new();
@@ -7537,7 +7602,10 @@ impl Host {
                 let waited = self
                     .queue
                     .Signal(&self.fence, *submitted)
-                    .and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
+                    .and_then(|()| {
+                        record_fence_signalled(*submitted);
+                        self.fence.SetEventOnCompletion(*submitted, self.event)
+                    });
                 match waited {
                     Ok(()) => {
                         working(false);
@@ -7575,7 +7643,12 @@ impl Host {
             let _ = (i, started);
         }
         let _ = &firsts;
+        if !deferred_publishes.is_empty() {
+            crate::descriptor::host::schedule_list_publishes(deferred_publishes, *submitted);
+        }
         FINISHED.store(this_submission, Ordering::Release);
+        record_fence_completed(*submitted);
+        crate::descriptor::host::drain_deferred_slots(*submitted);
         bury(this_submission);
         let gpu = prepared.elapsed();
         submission_us(0, (prepared - started).as_micros() as u64);
@@ -10286,6 +10359,12 @@ impl HostList {
         self.deferred().copies.push(Step::Texture(staging));
     }
 
+    /// Defers publishing a title descriptor slot until this list's GPU
+    /// submission fence has completed (`VICTORY_SHOW_NEW_LATER=1`).
+    pub(crate) fn defer_publish(&self, publish: crate::descriptor::host::ListPublish) {
+        self.deferred().publishes.push(publish);
+    }
+
     /// A copy source owned exclusively by this list until reset or dropped after
     /// its last execution. Concurrent frames prepare their movie planes separately.
     pub(crate) fn plane_upload(
@@ -11540,6 +11619,44 @@ impl Meter {
                 "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
                 crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)
             );
+            if crate::descriptor_fence::keep_shown() > 0 {
+                let r = crate::descriptor_fence::REWRITTEN
+                    .each_ref()
+                    .map(|c| c.load(Ordering::Relaxed));
+                let neutral = crate::descriptor_fence::NEUTRAL_WRITTEN.load(Ordering::Relaxed);
+                let pf = crate::descriptor_fence::PLACEMENT_AVOIDED_NULL
+                    .each_ref()
+                    .map(|c| c.load(Ordering::Relaxed));
+                tracing::info!(
+                    "slot keep-shown (VICTORY_KEEP_SHOWN={}), since the start: {} moved, {} sized, {} other, {} incompatible -> {} kept old; {} neutral stand-ins; placement-failure null avoided: {} kept old, {} neutral",
+                    crate::descriptor_fence::keep_shown(),
+                    r[0],
+                    r[1],
+                    r[2],
+                    r[3],
+                    r[4],
+                    neutral,
+                    pf[0],
+                    pf[1],
+                );
+            }
+            if crate::descriptor_fence::show_new_later() {
+                let s = crate::descriptor_fence::SHOW_LATER
+                    .each_ref()
+                    .map(|c| c.load(Ordering::Relaxed));
+                tracing::info!(
+                    "deferred descriptor visibility (VICTORY_SHOW_NEW_LATER=1), since the start: publishes deferred {} (heap_worker {}, draw_list {}, new_texture {}), applied after retire {}, skipped {}; unmakes deferred {}, applied after retire {}, skipped {}",
+                    s[0] + s[1] + s[2],
+                    s[0],
+                    s[1],
+                    s[2],
+                    s[3],
+                    s[4],
+                    s[5],
+                    s[6],
+                    s[7],
+                );
+            }
             tracing::info!(
                 "copies left out since the start because both sides were one host texture: {}",
                 crate::list::SELF_COPIES.load(Ordering::Relaxed)

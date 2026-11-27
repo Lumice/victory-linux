@@ -25,6 +25,8 @@ pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
 pub mod descriptor;
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) mod descriptor_fence;
 pub mod device;
 #[cfg(windows)]
 mod drvwatch;

@@ -65,10 +65,12 @@ pub(crate) struct Publish {
 }
 
 /// Holds a reference to a title heap.
-struct HeldHeap(This);
+pub(crate) struct HeldHeap(This);
 // SAFETY: a reference counted title object, of which only the count and the
 // parts behind locks are touched.
 unsafe impl Send for HeldHeap {}
+// SAFETY: only the COM refcount and internally-locked heap fields are accessed.
+unsafe impl Sync for HeldHeap {}
 
 impl HeldHeap {
     fn new(heap: &Heap) -> Self {
@@ -92,11 +94,19 @@ impl Drop for HeldHeap {
 struct Ready {
     list: HostList,
     publish: Vec<Publish>,
-    _heap: HeldHeap,
+    heap: HeldHeap,
 }
 // SAFETY: D3D12 objects are free-threaded; the list is closed and touched
 // by nobody until it is taken out.
 unsafe impl Send for Ready {}
+
+/// Publications taken out of [`READY`] whose upload list is being submitted
+/// under `VICTORY_SHOW_NEW_LATER=1`: scheduled once the upload submission's
+/// GPU fence value is known, holding `heap` alive until the fence retires.
+pub(crate) struct DeferredHeapBatch {
+    publish: Vec<Publish>,
+    heap: std::sync::Arc<HeldHeap>,
+}
 
 static READY: Mutex<Vec<Ready>> = Mutex::new(Vec::new());
 
@@ -163,7 +173,7 @@ impl Batch {
         STATS[5].fetch_add(left, Relaxed);
         list.close();
         let heap = HeldHeap::new(crate::descriptor::heap(self.heap));
-        lock(&READY).push(Ready { list, publish, _heap: heap });
+        lock(&READY).push(Ready { list, publish, heap });
     }
 }
 
@@ -174,16 +184,37 @@ impl Drop for Batch {
 }
 
 /// The upload lists ready now, for the submission about to be made, which
-/// runs them ahead of its own lists; their host slots are given their views.
-/// Called by the thread that submits.
-pub(crate) fn take_ready() -> Vec<HostList> {
+/// runs them ahead of its own lists.
+///
+/// With `VICTORY_SHOW_NEW_LATER=0` (default), host slots are published at once
+/// before submission and the returned deferred batch list is empty.
+/// With `VICTORY_SHOW_NEW_LATER=1`, slot publications are returned without
+/// touching the live heap yet; the caller passes them to [`schedule_deferred`]
+/// with the exact direct-queue fence value signalled after executing the
+/// upload lists so slots flip only after earlier GPU work retires and the
+/// uploads complete.
+pub(crate) fn take_ready() -> (Vec<HostList>, Vec<DeferredHeapBatch>) {
     // (Asked without the lock by every submission of a run without it.)
     if JOB.get().is_none() {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     let ready = std::mem::take(&mut *lock(&READY));
     STATS[2].fetch_add(ready.len() as u64, Relaxed);
-    ready
+    if crate::descriptor_fence::show_new_later() {
+        let mut lists = Vec::with_capacity(ready.len());
+        let mut deferred = Vec::with_capacity(ready.len());
+        for r in ready {
+            lists.push(r.list);
+            if !r.publish.is_empty() {
+                deferred.push(DeferredHeapBatch {
+                    publish: r.publish,
+                    heap: std::sync::Arc::new(r.heap),
+                });
+            }
+        }
+        return (lists, deferred);
+    }
+    let lists = ready
         .into_iter()
         .map(|r| {
             for p in &r.publish {
@@ -195,7 +226,23 @@ pub(crate) fn take_ready() -> Vec<HostList> {
             }
             r.list
         })
-        .collect()
+        .collect();
+    (lists, Vec::new())
+}
+
+/// Schedules deferred `heap_worker` slot publications to become visible once
+/// `upload_fence` (the direct-queue fence signalled after their upload lists)
+/// has completed on the GPU.
+pub(crate) fn schedule_deferred(batches: Vec<DeferredHeapBatch>, upload_fence: u64) {
+    for batch in batches {
+        let held = batch.heap;
+        for p in batch.publish {
+            let Some(host) = crate::descriptor::heap(p.heap as This).host() else {
+                continue;
+            };
+            host.schedule_heap_worker_publish(p.index, p.handle, p.key, upload_fence, held.clone());
+        }
+    }
 }
 
 /// The heap the next pass is over, and what wakes the worker.
