@@ -26,7 +26,10 @@
 //! `VICTORY_AMBIENT`:
 //! - unset or `0`/`off`: the title's own output.
 //! - a number: that share of the estimate (1: all of it).
-//! - `constant:<level>`: the constant, as beloooo's fork has it.
+//! - `estimate:<share>:<least>`: the estimate, never under `<least>`
+//!   (`vi-br-port a071066b`).
+//! - `constant:<level>[:<share>]`: the constant, optionally raised to `<share>`
+//!   of the slow mean where brighter (`vi-br-port 031d6e7f`).
 //!
 //! `VICTORY_AMBIENT_SHADE=<strength>,<radius in metres>` sets the creases.
 //! `VICTORY_AMBIENT_ONCE=1`: one bounce of the title's own light, without the
@@ -41,6 +44,14 @@
 //! `VICTORY_AMBIENT_TRUE_DEPTH=1`: exclude stencil-plane views when picking
 //! `Role::Resolve`'s depth SRV (`Victory-NV-Lite f84e6bb2` + `victory-nvidia`
 //! `d226814d`/`bda6e597` + `vi-br-port 783b2e11`).
+//! `VICTORY_AMBIENT_KEY=<mean>[:<most_gain>][:inside][:air][:geo][:room][:tint]`
+//! (or shorthand `room[:...]`) lifts the floor in rooms darker than `<mean>`
+//! using the scene stencil's indoor bit (`vi-br-port 7656395d..249c9b57`).
+//! `VICTORY_AMBIENT_OUTSIDE=<share>[:<least>]`: with `constant:`, keeps the
+//! constant inside rooms and uses the estimate outside (`vi-br-port 849a20b3`,
+//! `2e863f96`).
+//! `VICTORY_AMBIENT_CELLS=full` averages every texel of each 64x36 cell in
+//! `keep`; `VICTORY_AMBIENT_LAMPS=<luma>` sets the hard luminance clamp (20).
 //!
 //! The air of a room is lit by the same probes: without rays they hold the
 //! sky's light indoors too, a brown veil at sunset. `VICTORY_AMBIENT_AIR`
@@ -93,6 +104,10 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
 /// visible surfaces: root parameter and place in its table, in dwords.
 pub(crate) const LIGHT: (u8, u32) = (1, 176);
 pub(crate) const DEPTH: (u8, u32) = (0, 464);
+/// Stencil plane SRV in `CS_ScreenProbes_TemporalResolve_ReflectiveCaustics`
+/// (`34fb51b8a0312e82`): bit 3 of `.y` marks interior ("inside a room") pixels
+/// (`vi-br-port 783b2e11`).
+pub(crate) const STENCIL: (u8, u32) = (0, 464);
 /// In `CS_ScreenProbes_TemporalResolve_ReflectiveCaustics` (`34fb51b8a0312e82`),
 /// `(0, 464)` names the stencil plane while the real depth SRV sits at `(0, 688)`.
 pub(crate) const TRUE_DEPTH: (u8, u32) = (0, 688);
@@ -103,17 +118,29 @@ pub(crate) const AIR: (u8, u32) = (1, 32);
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Set {
     Off,
-    Estimate(f32),
-    Constant(f32),
+    /// The share of the estimate, and the least light it gives (0: none).
+    Estimate(f32, f32),
+    /// The level, and the share of the light around that takes its place where
+    /// that is more (0: none).
+    Constant(f32, f32),
 }
 
 fn parse(set: &str) -> Set {
     let set = set.trim();
     let number = |t: &str| t.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0);
-    match set.strip_prefix("constant:") {
-        Some(level) => number(level).map_or(Set::Off, Set::Constant),
-        None => number(set).map_or(Set::Off, Set::Estimate),
+    let pair = |rest: &str| {
+        let (a, b) = rest.split_once(':').unwrap_or((rest, ""));
+        (number(a), number(b).unwrap_or(0.0))
+    };
+    if let Some(rest) = set.strip_prefix("constant:") {
+        let (level, share) = pair(rest);
+        return level.map_or(Set::Off, |level| Set::Constant(level, share));
     }
+    if let Some(rest) = set.strip_prefix("estimate:") {
+        let (level, least) = pair(rest);
+        return level.map_or(Set::Off, |level| Set::Estimate(level, least));
+    }
+    number(set).map_or(Set::Off, |level| Set::Estimate(level, 0.0))
 }
 
 fn parse_positive(set: &str, default: f32) -> f32 {
@@ -200,6 +227,128 @@ fn shoulder() -> f32 {
 pub(crate) fn true_depth() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_TRUE_DEPTH").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_AMBIENT_CELLS=full`: average every texel of each 64x36 cell in
+/// `keep` instead of 5x5 samples (`vi-br-port a071066b`). Keeps thin ceiling
+/// tubes from flickering as the camera turns.
+fn full_cells() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_AMBIENT_CELLS").is_ok_and(|v| v.trim() == "full"))
+}
+
+/// `VICTORY_AMBIENT_LAMPS=<luminance>`: hard cap on per-texel radiance before
+/// averaging (default `20.0`, `vi-br-port 3fa3c1a9`). Ignored when
+/// `VICTORY_AMBIENT_SHOULDER` is set.
+fn lamps() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| parse_positive(&std::env::var("VICTORY_AMBIENT_LAMPS").unwrap_or_default(), 20.0))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+struct KeyWords {
+    inside: bool,
+    air: bool,
+    geo: bool,
+    room: bool,
+    tint: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct KeyConfig {
+    key: f32,
+    most_gain: f32,
+    words: KeyWords,
+}
+
+impl Default for KeyConfig {
+    fn default() -> Self {
+        Self { key: 0.0, most_gain: 1.0, words: KeyWords::default() }
+    }
+}
+
+/// Parses `VICTORY_AMBIENT_KEY`:
+/// - `<mean>[:<most_gain>][:inside][:air][:geo][:room][:tint]` (`vi-br-port`)
+/// - or shorthand starting with a flag word like `room` / `room:air:geo`
+///   (defaults `<mean> = 0.2`, `<most_gain> = 8.0`).
+fn parse_key(set: &str) -> KeyConfig {
+    let set = set.trim();
+    if set.is_empty() || set == "0" || set == "off" {
+        return KeyConfig::default();
+    }
+    let tokens: Vec<&str> = set.split(':').map(str::trim).filter(|t| !t.is_empty()).collect();
+    if tokens.is_empty() {
+        return KeyConfig::default();
+    }
+    let parse_num = |t: &str| t.parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0);
+    let is_word = |t: &str| matches!(t, "inside" | "air" | "geo" | "room" | "tint");
+    let (key, most_gain, word_start) = if let Some(k) = parse_num(tokens[0]) {
+        if let Some(m) = tokens.get(1).and_then(|t| parse_num(t)) {
+            (k, m, 2)
+        } else if tokens.get(1).is_some_and(|t| is_word(t)) {
+            (k, 8.0, 1)
+        } else {
+            (k, 8.0, 2)
+        }
+    } else if is_word(tokens[0]) {
+        (0.2, 8.0, 0)
+    } else {
+        return KeyConfig::default();
+    };
+    let rest = &tokens[word_start.min(tokens.len())..];
+    let room = rest.contains(&"room");
+    let words = KeyWords {
+        inside: room || rest.contains(&"inside"),
+        air: rest.contains(&"air"),
+        geo: rest.contains(&"geo"),
+        room,
+        tint: rest.contains(&"tint"),
+    };
+    KeyConfig { key, most_gain, words }
+}
+
+fn key_config() -> KeyConfig {
+    static SET: OnceLock<KeyConfig> = OnceLock::new();
+    *SET.get_or_init(|| parse_key(&std::env::var("VICTORY_AMBIENT_KEY").unwrap_or_default()))
+}
+
+/// The key's gain for a measured light: ratio `key / measured`, clamped to
+/// `[1, most]` (`vi-br-port 7656395d`).
+fn key_gain(key: f32, most: f32, measured: f32) -> f32 {
+    if key <= 0.0 {
+        return 1.0;
+    }
+    (key / measured.max(1e-4)).clamp(1.0, most.max(1.0))
+}
+
+/// Global-pass gain under `room`: scaled by the indoor screen share (`vi-br-port 249c9b57`).
+fn whole_gain(gain: f32, share: f32) -> f32 {
+    1.0 + (gain - 1.0) * share.clamp(0.0, 1.0)
+}
+
+/// `VICTORY_AMBIENT_OUTSIDE=<share>[:<least>]`: with `VICTORY_AMBIENT=constant:...`,
+/// outdoor pixels (stencil bit 3 clear) take the directional estimate with
+/// `<share>` and floor `<least>` while rooms keep the constant (`vi-br-port 849a20b3`,
+/// `2e863f96`).
+fn parse_outside(set: &str) -> [f32; 2] {
+    let number = |t: &str| t.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0);
+    let (share, least) = set.split_once(':').unwrap_or((set, ""));
+    match number(share) {
+        Some(share) => [share, number(least).unwrap_or(0.0)],
+        None => [0.0, 0.0],
+    }
+}
+
+fn outside() -> [f32; 2] {
+    static SET: OnceLock<[f32; 2]> = OnceLock::new();
+    *SET.get_or_init(|| parse_outside(&std::env::var("VICTORY_AMBIENT_OUTSIDE").unwrap_or_default()))
+}
+
+/// Whether any enabled ambient feature uses the scene's stencil plane
+/// (`VICTORY_AMBIENT_KEY` with `inside`/`room`, or `VICTORY_AMBIENT_OUTSIDE`).
+pub(crate) fn needs_stencil() -> bool {
+    let kc = key_config();
+    (kc.key > 0.0 && (kc.words.inside || kc.words.room)) || outside()[0] > 0.0
 }
 
 /// Whether a 10-dword `D3D12_SHADER_RESOURCE_VIEW_DESC` names a depth-stencil
@@ -294,27 +443,78 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=15, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=29, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), DescriptorTable(SRV(t1))"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
+// After the cells' places: the slow log-average of their luminance, then
+// per-channel log-average RGB, then indoor-only log-average/share and mean.
+#define GEO (2 * CELLS + 1)
+#define GEO_RGB (2 * CELLS + 2)
+#define INSIDE (2 * CELLS + 3)
+#define INSIDE_MEAN (2 * CELLS + 4)
+// Per-5x5-sample share of the title's own light for `once` (x: share, y: written).
+#define SHARES (2 * CELLS + 5)
 #define PX 160
 #define PY 90
 cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
     float follow; float most; float air; float once;
-    float scrub_violet; float clean; float shoulder;
+    float scrub_violet; float clean; float shoulder; float around;
+    float lamps; float full; float least; float key;
+    float most_gain; float inside_only; float air_hold; float geo_key;
+    float air_tint; float room; float outside_level; float outside_least;
+    float has_stencil;
 };
 Texture2D<float> depth : register(t0);
-// Cells: the light they send out (then, at CELLS, the slow mean), from
-// CELLS + 1 on where they are, from SHARES on the share of the title's own
-// light at each of the 25 places of a cell the keep reads (x; y: written).
-#define SHARES (2 * CELLS + 1)
+// The scene's stencil plane (plane 1): bit 3 in `.y` marks "inside a room".
+Texture2D<uint2> stencil : register(t1);
+// Cells: [0..CELLS) radiance (rgb: one-bounce when once=1, a: observed raw luma),
+// [CELLS] slow mean, [CELLS+1..2*CELLS+1) 3D positions, then GEO/INSIDE/SHARES.
 RWStructuredBuffer<float4> cells : register(u1);
 // Three a point: red, green and blue, each a mean and a direction.
 RWStructuredBuffer<float4> points : register(u2);
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
+
+bool pixel_inside(int2 p) {
+    int2 sp = clamp(p, int2(0, 0), int2(int(width) - 1, int(height) - 1));
+    return (stencil.Load(int3(sp, 0)).y & 8u) != 0u;
+}
+
+float gain_of(float measured) {
+    return clamp(key / max(measured, 1e-4), 1.0, max(most_gain, 1.0));
+}
+
+float gain_to_key(float4 mean_now) {
+    if (key <= 0.0 || mean_now.a <= 0.0) return 1.0;
+    if (room > 0.0) {
+        float4 in_room = cells[INSIDE];
+        if (in_room.a <= 0.0) return 1.0;
+        return gain_of(geo_key > 0.0 ? in_room.x : cells[INSIDE_MEAN].x);
+    }
+    float measured = dot(mean_now.rgb, LUMA);
+    if (geo_key > 0.0) {
+        float4 geo = cells[GEO];
+        if (geo.a <= 0.0) return 1.0;
+        measured = geo.x;
+    }
+    return gain_of(measured);
+}
+
+float gain_whole(float4 mean_now) {
+    float g = gain_to_key(mean_now);
+    if (room > 0.0) {
+        float4 in_room = cells[INSIDE];
+        g = lerp(1.0, g, in_room.a > 0.0 ? saturate(in_room.z) : 0.0);
+    }
+    return g;
+}
+
+float gain_at(float4 mean_now, int2 p) {
+    if (inside_only > 0.0 && has_stencil > 0.0 && !pixel_inside(p)) return 1.0;
+    return gain_to_key(mean_now);
+}
 
 // The point seen at a texel, in metres from the eye (x right, y up, z away).
 float3 seen(int2 p, float2 size) {
@@ -332,8 +532,11 @@ void keep(uint3 at : SV_DispatchThreadID) {
     uint w, h;
     radiance.GetDimensions(w, h);
     float3 sum = 0;
-    for (uint y = 0; y < 5; y++) for (uint x = 0; x < 5; x++) {
-        uint2 p = uint2((float2(at.xy) + (float2(x, y) + 0.5) / 5.0) * float2(w, h) / float2(CX, CY));
+    float3 raw_sum = 0;
+    // 5x5 samples of the cell, or (full) every texel of it.
+    uint2 n = full > 0.0 ? max(uint2(w / CX, h / CY), uint2(1, 1)) : uint2(5, 5);
+    for (uint y = 0; y < n.y; y++) for (uint x = 0; x < n.x; x++) {
+        uint2 p = uint2((float2(at.xy) + (float2(x, y) + 0.5) / float2(n)) * float2(w, h) / float2(CX, CY));
         float3 c = max(radiance[p], 0.0);
         c = any(isnan(c)) || any(isinf(c)) ? 0.0 : c;
         // Lamps and glints count, but not for everything.
@@ -341,22 +544,42 @@ void keep(uint3 at : SV_DispatchThreadID) {
         if (shoulder > 0.0) {
             c /= (1.0 + c_luma / shoulder);
         } else {
-            c /= max(1.0, c_luma / 20.0);
+            c /= max(1.0, c_luma / max(lamps, 1e-3));
         }
+        raw_sum += c;
         // Not the stand-in's own light, reflected (`once`).
-        float4 share = cells[SHARES + (at.y * CX + at.x) * 25 + y * 5 + x];
+        uint2 sk = min(uint2(x * 5 / n.x, y * 5 / n.y), uint2(4, 4));
+        float4 share = cells[SHARES + (at.y * CX + at.x) * 25 + sk.y * 5 + sk.x];
         sum += once > 0.0 && share.y > 0.0 ? c * saturate(share.x) : c;
     }
-    cells[at.y * CX + at.x] = float4(sum / 25.0, 1.0);
+    float inv = 1.0 / float(n.x * n.y);
+    // `.rgb`: one-bounce radiance for gather/mean; `.a`: observed screen luma
+    // so `VICTORY_AMBIENT_KEY` sees actual room brightness even when `once=1`.
+    cells[at.y * CX + at.x] = float4(sum * inv, dot(raw_sum * inv, LUMA));
 }
 [RootSignature(RS)]
 [numthreads(1, 1, 1)]
 void mean() {
     float3 sum = 0;
-    for (uint i = 0; i < CELLS; i++) sum += cells[i].rgb;
+    float logs = 0;
+    float3 logs_rgb = 0;
+    for (uint i = 0; i < CELLS; i++) {
+        float4 cell = cells[i];
+        float3 c = cell.rgb;
+        sum += c;
+        logs += log(max(cell.a, 0.0) + 1e-3);
+        logs_rgb += log(c + 1e-3);
+    }
     float4 was = cells[CELLS];
     float3 now = sum / CELLS;
     cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, follow) : now, 1.0);
+    float4 geo_was = cells[GEO];
+    float geo_now = logs / CELLS;
+    float geo_log = geo_was.a > 0.0 ? lerp(geo_was.y, geo_now, follow) : geo_now;
+    cells[GEO] = float4(max(exp(geo_log) - 1e-3, 0.0), geo_log, 0.0, 1.0);
+    float4 rgb_was = cells[GEO_RGB];
+    float3 rgb_now = logs_rgb / CELLS;
+    cells[GEO_RGB] = float4(rgb_was.a > 0.0 ? lerp(rgb_was.rgb, rgb_now, follow) : rgb_now, 1.0);
 }
 #endif
 
@@ -367,6 +590,34 @@ void place(uint3 at : SV_DispatchThreadID) {
     float2 size = float2(width, height);
     float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(CX, CY)), size);
     cells[CELLS + 1 + at.y * CX + at.x] = float4(p, p.z * p.z);
+}
+// (`room` / `outside`) Cells inside a room by stencil bit 3 at their centre:
+// slow log-average & mean observed luminance, and slow indoor screen share.
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void inside_share() {
+    float n = 0, logs = 0, sum = 0;
+    for (uint i = 0; i < CELLS; i++) {
+        int2 p = int2((float2(i % CX, i / CX) + 0.5) * float2(width, height) / float2(CX, CY));
+        if (!pixel_inside(p)) continue;
+        float l = max(cells[i].a, 0.0);
+        n += 1.0;
+        logs += log(l + 1e-3);
+        sum += l;
+    }
+    float4 was = cells[INSIDE];
+    float4 mean_was = cells[INSIDE_MEAN];
+    float share_now = n / float(CELLS);
+    float share = mean_was.y > 0.0 ? lerp(was.z, share_now, follow) : share_now;
+    float geo_log = was.y;
+    float mean_luma = mean_was.x;
+    if (n > 0.0) {
+        geo_log = was.a > 0.0 ? lerp(was.y, logs / n, follow) : logs / n;
+        mean_luma = was.a > 0.0 ? lerp(mean_was.x, sum / n, follow) : sum / n;
+    }
+    float seen_one = was.a > 0.0 || n > 0.0 ? 1.0 : 0.0;
+    cells[INSIDE] = float4(max(exp(geo_log) - 1e-3, 0.0), geo_log, share, seen_one);
+    cells[INSIDE_MEAN] = float4(mean_luma, 1.0, 0.0, seen_one);
 }
 #endif
 
@@ -419,6 +670,14 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
     float far = float(at.z) / float(d);
     float cap = air * lerp(dot(cells[CELLS].rgb, LUMA), dot(seen_there, LUMA), far);
+    // (`air` hold) With `once == 0`, `cells[CELLS]` includes the key's added
+    // light, so divide it back out; with `once > 0`, `cells[CELLS]` already
+    // holds title-only radiance and needs no extra division.
+    if (air_hold > 0.0 && once <= 0.0) cap /= gain_whole(cells[CELLS]);
+    float bound_share = 1.0;
+    if (outside_level > 0.0 && cells[INSIDE_MEAN].y > 0.0) bound_share = saturate(cells[INSIDE].z);
+    float3 c;
+    bool write_back = false;
     if (clean > 0.0) {
         if (isnan(cap) || isinf(cap) || cap < 0.0) cap = 0.0;
         float3 raw = scattered[at];
@@ -426,25 +685,42 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
         // Clamp non-finite texels per channel before computing luminance so
         // +Inf * (cap / +Inf) never yields NaN inside the scattering volume
         // (`Victory-NV-Lite f84e6bb2`).
-        float3 c = float3(
+        c = float3(
             isnan(raw.r) ? 0.0 : clamp(raw.r, 0.0, 65024.0),
             isnan(raw.g) ? 0.0 : clamp(raw.g, 0.0, 65024.0),
             isnan(raw.b) ? 0.0 : clamp(raw.b, 0.0, 65024.0)
         );
         float has = dot(c, LUMA);
         if (has > cap && has > 0.0) {
-            scattered[at] = c * (cap / has);
+            c *= lerp(1.0, cap / has, bound_share);
+            write_back = true;
         } else if (bad) {
-            scattered[at] = c;
+            write_back = true;
         }
-        return;
+    } else {
+        c = scattered[at];
+        // A NaN or infinity in the air is summed along every view ray through
+        // it: black or white patches floating in the room.
+        if (any(isnan(c)) || any(isinf(c))) { scattered[at] = 0; return; }
+        float has = dot(c, LUMA);
+        if (has > cap && has > 0.0) {
+            c *= lerp(1.0, cap / has, bound_share);
+            write_back = true;
+        }
     }
-    float3 c = scattered[at];
-    // A NaN or infinity in the air is summed along every view ray through
-    // it: black or white patches floating in the room.
-    if (any(isnan(c)) || any(isinf(c))) { scattered[at] = 0; return; }
-    float has = dot(c, LUMA);
-    if (has > cap) scattered[at] = c * (cap / has);
+    float4 mean_now = cells[CELLS];
+    float mean_luma = dot(mean_now.rgb, LUMA);
+    if (air_tint > 0.0 && mean_now.a > 0.0 && mean_luma > 1e-5) {
+        float t = air_tint * saturate(gain_whole(mean_now) - 1.0);
+        if (t > 0.0) {
+            float4 bulk = cells[GEO_RGB];
+            float3 rgb = bulk.a > 0.0 ? max(exp(bulk.rgb) - 1e-3, 1e-5) : mean_now.rgb;
+            float3 hue = rgb / max(dot(rgb, LUMA), 1e-5);
+            c = lerp(c, dot(c, LUMA) * hue, t);
+            write_back = true;
+        }
+    }
+    if (write_back) scattered[at] = c;
 }
 #endif
 
@@ -496,9 +772,27 @@ void raise(uint3 at : SV_DispatchThreadID) {
         open = saturate(1.0 - strength * 2.0 * sum / N * fade);
     }
     float3 found;
-    if (constant > 0.0) {
-        found = float3(1.0, 0.98, 0.94) * constant * open;
+    // (`VICTORY_AMBIENT_OUTSIDE`) Outside rooms take the estimate instead of
+    // the constant (`vi-br-port 849a20b3`, `2e863f96`).
+    bool outdoors = constant > 0.0 && outside_level > 0.0 && has_stencil > 0.0 && !pixel_inside(p);
+    float share_of_estimate = outdoors ? outside_level : level;
+    float least_light = outdoors ? outside_least : least;
+    if (constant > 0.0 && !outdoors) {
+        found = float3(1.0, 0.98, 0.94) * constant;
+        float4 mean_now = cells[CELLS];
+        float3 part = around * mean_now.rgb;
+        if (around > 0.0 && mean_now.a > 0.0 && dot(part, LUMA) > dot(found, LUMA)) found = part;
+        found *= open * gain_at(mean_now, p);
         light[p] = pack(found);
+        if (once > 0.0) {
+            float2 gc = (float2(p) + 0.5) / size * float2(CX, CY);
+            uint2 cell = min(uint2(gc), uint2(CX - 1, CY - 1));
+            uint2 k = min(uint2((gc - float2(cell)) * 5.0), uint2(4, 4));
+            uint2 q = uint2((float2(cell) + (float2(k) + 0.5) / 5.0) * size / float2(CX, CY));
+            if (q.x == uint(p.x) && q.y == uint(p.y)) {
+                cells[SHARES + (cell.y * CX + cell.x) * 25 + k.y * 5 + k.x] = float4(0.0, 0.0, 0.0, 0.0);
+            }
+        }
         return;
     }
     // Between the four points around, those at its own depth first; which
@@ -523,7 +817,15 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float3 all = float3(sr.w, sg.w, sb.w) / sum;
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
-    found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
+    found = lerp(found, cells[CELLS].rgb, 0.2) * share_of_estimate * open;
+    // Never under the least light asked for (`estimate:<share>:<least>` /
+    // `VICTORY_AMBIENT_OUTSIDE`), lifted inside rooms by `VICTORY_AMBIENT_KEY`.
+    float3 floor_light = float3(1.0, 0.98, 0.94) * least_light * open * gain_at(cells[CELLS], p);
+    if (outdoors && around > 0.0 && cells[CELLS].a > 0.0) {
+        float3 part = around * cells[CELLS].rgb * open;
+        if (dot(part, LUMA) > dot(floor_light, LUMA)) floor_light = part;
+    }
+    if (dot(found, LUMA) < dot(floor_light, LUMA)) found = floor_light;
     if (clean > 0.0) {
         found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
     }
@@ -571,9 +873,9 @@ void raise(uint3 at : SV_DispatchThreadID) {
 #[cfg(windows)]
 const CELLS: u64 = 64 * 36;
 #[cfg(windows)]
-const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS) * 16;
+const CELL_BYTES: u64 = (2 * CELLS + 5 + 25 * CELLS) * 16;
 #[cfg(windows)]
-const WORDS: usize = 15;
+const WORDS: usize = 29;
 #[cfg(windows)]
 const POINT_BYTES: u64 = 160 * 90 * 48;
 
@@ -583,11 +885,13 @@ struct Pass {
     keep: ID3D12PipelineState,
     mean: ID3D12PipelineState,
     place: ID3D12PipelineState,
+    inside: ID3D12PipelineState,
     gather: ID3D12PipelineState,
     raise: ID3D12PipelineState,
     air: ID3D12PipelineState,
     cells: ID3D12Resource,
     points: ID3D12Resource,
+    readback: ID3D12Resource,
 }
 // SAFETY: D3D12 objects are free-threaded.
 #[cfg(windows)]
@@ -617,20 +921,49 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let keep = pipeline("KEEP", s!("keep"))?;
     let mean = pipeline("KEEP", s!("mean"))?;
     let place = pipeline("PLACE", s!("place"))?;
+    let inside = pipeline("PLACE", s!("inside_share"))?;
     let gather = pipeline("GATHER", s!("gather"))?;
     let raise = pipeline("RAISE", s!("raise"))?;
     let air = pipeline("AIR", s!("clear_air"))?;
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
+    let readback = {
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 256,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut readback: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation of a small read-back buffer.
+        unsafe {
+            device.CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                None,
+                &mut readback,
+            )?;
+        }
+        readback.ok_or_else(windows::core::Error::empty)?
+    };
     Ok(Pass {
         root: root.ok_or_else(windows::core::Error::empty)?,
         keep,
         mean,
         place,
+        inside,
         gather,
         raise,
         air,
         cells: made(CELL_BYTES)?,
         points: made(POINT_BYTES)?,
+        readback,
     })
 }
 
@@ -665,6 +998,8 @@ pub(crate) struct Views {
     pub(crate) image: D3D12_GPU_DESCRIPTOR_HANDLE,
     /// The scene's depth, for [`Role::Resolve`].
     pub(crate) depth: Option<D3D12_GPU_DESCRIPTOR_HANDLE>,
+    /// The scene's stencil plane, for [`Role::Resolve`] when available.
+    pub(crate) stencil: Option<D3D12_GPU_DESCRIPTOR_HANDLE>,
     /// The size of the image, and how many slices it has.
     pub(crate) size: [u32; 2],
     pub(crate) slices: u32,
@@ -679,23 +1014,38 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     let Some(pass) = pass() else {
         return false;
     };
-    let (level, constant) = match set() {
+    let (level, constant, around, least) = match set() {
         Set::Off => return false,
-        Set::Estimate(level) => (level, 0.0f32),
-        Set::Constant(level) => (0.0, level),
+        Set::Estimate(level, least) => (level, 0.0f32, 0.0f32, least),
+        Set::Constant(level, around) => (0.0, level, around, 0.0f32),
     };
-    if role != Role::Radiance && constant == 0.0 && !KEPT.load(Ordering::Relaxed) {
+    if role != Role::Radiance && (constant == 0.0 || role == Role::Air) && !KEPT.load(Ordering::Relaxed) {
         return false;
     }
-    if role == Role::Air && (constant > 0.0 || air() == 0.0) {
+    if role == Role::Air && air() == 0.0 {
         return false;
     }
+    let kc = key_config();
+    let [outside_level, outside_least] = if constant > 0.0 { outside() } else { [0.0, 0.0] };
+    let outdoors = outside_level > 0.0 && views.stencil.is_some();
+    let measure_rooms = ((kc.key > 0.0 && kc.words.room) || outdoors) && views.stencil.is_some();
     static SAID: Mutex<u32> = Mutex::new(0);
     {
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
         if *said < 4 {
             *said += 1;
-            tracing::info!(?role, size = ?views.size, level, constant, "a stand-in for the indirect light");
+            tracing::info!(
+                ?role,
+                size = ?views.size,
+                level,
+                constant,
+                least,
+                outside_level,
+                outside_least,
+                key = kc.key,
+                stencil = views.stencil.is_some(),
+                "a stand-in for the indirect light"
+            );
         }
     }
     list.keep(&pass.cells);
@@ -715,6 +1065,20 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[12] = if scrub_violet() { 1.0f32 } else { 0.0 }.to_bits();
     words[13] = if clean() { 1.0f32 } else { 0.0 }.to_bits();
     words[14] = shoulder().to_bits();
+    words[15] = around.to_bits();
+    words[16] = lamps().to_bits();
+    words[17] = if full_cells() { 1.0f32 } else { 0.0 }.to_bits();
+    words[18] = least.to_bits();
+    words[19] = kc.key.to_bits();
+    words[20] = kc.most_gain.to_bits();
+    words[21] = if kc.words.inside && views.stencil.is_some() { 1.0f32 } else { 0.0 }.to_bits();
+    words[22] = if kc.words.air { 1.0f32 } else { 0.0 }.to_bits();
+    words[23] = if kc.words.geo { 1.0f32 } else { 0.0 }.to_bits();
+    words[24] = if kc.words.tint { 0.6f32 } else { 0.0 }.to_bits();
+    words[25] = if kc.key > 0.0 && kc.words.room { 1.0f32 } else { 0.0 }.to_bits();
+    words[26] = outside_level.to_bits();
+    words[27] = outside_least.to_bits();
+    words[28] = if views.stencil.is_some() { 1.0f32 } else { 0.0 }.to_bits();
     let l = &list.list;
     // End any open per-pipeline card-meter span before replacing the PSO so
     // ambient passes are timed only under `Kind::Ambient`, not charged to the
@@ -734,6 +1098,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
+        if let Some(stencil) = views.stencil.or(views.depth) {
+            l.SetComputeRootDescriptorTable(5, stencil);
+        }
         let run = |pso: &ID3D12PipelineState, x, y, z| {
             l.SetPipelineState(pso);
             l.Dispatch(x, y, z);
@@ -744,12 +1111,18 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 run(&pass.keep, 8, 9, 1);
                 run(&pass.mean, 1, 1, 1);
                 KEPT.store(true, Ordering::Relaxed);
+                if kc.key > 0.0 || outside()[0] > 0.0 {
+                    report_mean(list, pass);
+                }
             }
             Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
             Role::Resolve => {
-                if constant == 0.0 {
+                if constant == 0.0 || air() > 0.0 || outdoors {
                     run(&pass.place, 8, 9, 1);
                     run(&pass.gather, 20, 45, 1);
+                }
+                if measure_rooms {
+                    run(&pass.inside, 1, 1, 1);
                 }
                 run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
@@ -757,6 +1130,86 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     }
     list.end_meter_deferred(timed);
     true
+}
+
+/// Every 5 s (when `VICTORY_AMBIENT_KEY` or `VICTORY_AMBIENT_OUTSIDE` is on):
+/// logs the slow mean / room measures from the previous copy and records a new
+/// copy into `pass.readback` (`vi-br-port 783b2e11`, `249c9b57`).
+#[cfg(windows)]
+fn report_mean(list: &HostList, pass: &Pass) {
+    use std::sync::atomic::Ordering::Relaxed;
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    static COPIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|t| t.elapsed().as_secs_f32() < 5.0) {
+            return;
+        }
+        *last = Some(std::time::Instant::now());
+    }
+    if COPIED.load(Relaxed) {
+        let mut data = std::ptr::null_mut();
+        // SAFETY: the copy was recorded >=5 s ago and has run; 64 bytes mapped.
+        unsafe {
+            if pass.readback.Map(0, None, Some(&mut data)).is_ok() {
+                let m = std::slice::from_raw_parts(data.cast::<f32>(), 16).to_vec();
+                pass.readback.Unmap(0, None);
+                let luma_val = luma([m[0], m[1], m[2]]);
+                let kc = key_config();
+                let geo = m[4];
+                let (room_geo, room_share, room_mean, room_seen) = (m[8], m[10], m[12], m[11] > 0.0);
+                let measured = match (kc.words.room, kc.words.geo) {
+                    (true, true) => room_geo,
+                    (true, false) => room_mean,
+                    (false, true) => geo,
+                    (false, false) => luma_val,
+                };
+                let valid = if kc.words.room { room_seen } else { m[3] > 0.0 };
+                let gain = if valid { key_gain(kc.key, kc.most_gain, measured) } else { 1.0 };
+                let air_gain = if kc.words.room {
+                    whole_gain(gain, if room_seen { room_share } else { 0.0 })
+                } else {
+                    gain
+                };
+                tracing::info!(
+                    mean = ?[m[0], m[1], m[2]],
+                    luma = luma_val,
+                    geo,
+                    key = kc.key,
+                    gain,
+                    air_gain,
+                    room_share,
+                    room_geo,
+                    room_mean,
+                    inside_only = kc.words.inside,
+                    air_hold = kc.words.air,
+                    by_geo = kc.words.geo,
+                    by_room = kc.words.room,
+                    "the indirect light's stand-in: slow mean of the light around and the key's gain"
+                );
+            }
+        }
+    }
+    list.keep(&pass.readback);
+    let l = &list.list;
+    // SAFETY: an open list; `pass.cells` is in UAV state and `pass.readback`
+    // stays COPY_DEST.
+    unsafe {
+        l.ResourceBarrier(&[crate::host::transition(
+            &pass.cells,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+        )]);
+        l.CopyBufferRegion(&pass.readback, 0, &pass.cells, CELLS * 16, 16);
+        l.CopyBufferRegion(&pass.readback, 16, &pass.cells, (2 * CELLS + 1) * 16, 16);
+        l.CopyBufferRegion(&pass.readback, 32, &pass.cells, (2 * CELLS + 3) * 16, 32);
+        l.ResourceBarrier(&[crate::host::transition(
+            &pass.cells,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        )]);
+    }
+    COPIED.store(true, Relaxed);
 }
 
 #[cfg(test)]
@@ -768,8 +1221,12 @@ mod tests {
         assert_eq!(parse(""), Set::Off);
         assert_eq!(parse("off"), Set::Off);
         assert_eq!(parse("0"), Set::Off);
-        assert_eq!(parse("0.8"), Set::Estimate(0.8));
-        assert_eq!(parse("constant:0.3"), Set::Constant(0.3));
+        assert_eq!(parse("0.8"), Set::Estimate(0.8, 0.0));
+        assert_eq!(parse("estimate:0.8:0.1"), Set::Estimate(0.8, 0.1));
+        assert_eq!(parse("estimate:x:0.1"), Set::Off);
+        assert_eq!(parse("constant:0.3"), Set::Constant(0.3, 0.0));
+        assert_eq!(parse("constant:0.1:0.5"), Set::Constant(0.1, 0.5));
+        assert_eq!(parse("constant:0.1:x"), Set::Constant(0.1, 0.0));
         assert_eq!(parse("constant:nan"), Set::Off);
         assert_eq!(parse_positive("", 4.0), 4.0);
         assert_eq!(parse_positive("0", 4.0), 4.0);
@@ -777,6 +1234,66 @@ mod tests {
         assert_eq!(parse_positive("1.5", 0.0), 1.5);
         assert_eq!(parse_shade(""), [1.0, 0.6]);
         assert_eq!(parse_shade("0.5, 0.8"), [0.5, 0.8]);
+    }
+
+    #[test]
+    fn key_and_outside_settings() {
+        assert_eq!(parse_key(""), KeyConfig::default());
+        assert_eq!(parse_key("off"), KeyConfig::default());
+        let plain = parse_key("0.2:8");
+        assert_eq!(plain.key, 0.2);
+        assert_eq!(plain.most_gain, 8.0);
+        assert_eq!(plain.words, KeyWords::default());
+        let prison = parse_key("0.2:8:inside:air:geo");
+        assert!(prison.words.inside && prison.words.air && prison.words.geo && !prison.words.room);
+        // `room` implies `inside`.
+        let room = parse_key("0.2:8:room:air:geo:tint");
+        assert!(room.words.room && room.words.inside && room.words.air && room.words.geo && room.words.tint);
+        // Shorthand `VICTORY_AMBIENT_KEY=room` defaults key=0.2, most_gain=8.0.
+        let short = parse_key("room");
+        assert_eq!(short.key, 0.2);
+        assert_eq!(short.most_gain, 8.0);
+        assert!(short.words.room && short.words.inside);
+        assert_eq!(key_gain(0.0, 8.0, 0.01), 1.0);
+        assert_eq!(key_gain(0.2, 8.0, 0.4), 1.0);
+        assert_eq!(key_gain(0.2, 8.0, 0.1), 2.0);
+        assert_eq!(key_gain(0.2, 8.0, 0.0002), 8.0);
+        assert_eq!(whole_gain(8.0, 0.0), 1.0);
+        assert_eq!(whole_gain(8.0, 1.0), 8.0);
+        assert_eq!(whole_gain(3.0, 0.5), 2.0);
+
+        assert_eq!(parse_outside(""), [0.0, 0.0]);
+        assert_eq!(parse_outside("0"), [0.0, 0.0]);
+        assert_eq!(parse_outside("1"), [1.0, 0.0]);
+        assert_eq!(parse_outside("1:0.16"), [1.0, 0.16]);
+        assert_eq!(parse_outside("x:0.16"), [0.0, 0.0]);
+    }
+
+    /// With `VICTORY_AMBIENT_ONCE=1`, `keep` records observed raw luminance in
+    /// `cells[i].a` so `VICTORY_AMBIENT_KEY` sees actual room brightness and
+    /// reaches negative-feedback equilibrium instead of pinning at `most_gain`.
+    #[test]
+    fn key_with_once_reaches_equilibrium_instead_of_pinning_gain() {
+        let mut light = 0.02f32;
+        let mut share = 1.0f32;
+        let mut slow_obs = 0.02f32;
+        let mut slow_once = 0.02f32;
+        let (key, most_gain, least, albedo, direct) = (0.18f32, 6.0f32, 0.08f32, 0.5f32, 0.02f32);
+        let mut gain = 1.0f32;
+        for _ in 0..400 {
+            let observed = albedo * light;
+            let one_bounce = observed * share;
+            slow_obs = slow_obs + (observed - slow_obs) * 0.04;
+            slow_once = slow_once + (one_bounce - slow_once) * 0.04;
+            gain = key_gain(key, most_gain, slow_obs);
+            let floor = least * gain;
+            let est = 0.8 * slow_once;
+            light = direct.max(est.max(floor));
+            share = (direct / light.max(1e-6)).clamp(0.0, 1.0);
+        }
+        // Observed room radiance settles near key=0.18 with gain strictly below most_gain=6.0.
+        assert!(gain > 1.5 && gain < most_gain - 0.5, "gain={gain}, slow_obs={slow_obs}");
+        assert!((slow_obs - key).abs() < 0.03, "slow_obs={slow_obs}, expected ~{key}");
     }
 
     #[test]

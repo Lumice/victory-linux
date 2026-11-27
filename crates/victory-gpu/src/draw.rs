@@ -2893,7 +2893,7 @@ impl State {
     /// views are excluded per `Victory-NV-Lite f84e6bb2` and `victory-nvidia`
     /// `d226814d`/`bda6e597`).
     fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
-        use crate::ambient::{AIR, DEPTH, LIGHT, RADIANCE, Role, TRUE_DEPTH, Views};
+        use crate::ambient::{AIR, DEPTH, LIGHT, RADIANCE, Role, STENCIL, TRUE_DEPTH, Views};
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
         };
@@ -2903,7 +2903,7 @@ impl State {
         else {
             return false;
         };
-        let resolve_placed = crate::ambient::true_depth();
+        let resolve_placed = crate::ambient::true_depth() || crate::ambient::needs_stencil();
         let view_at = |(slot, offset): (u8, u32)| {
             let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
                 return None;
@@ -3009,6 +3009,25 @@ impl State {
             }
             Role::Radiance | Role::Air => None,
         };
+        let stencil = match role {
+            Role::Resolve if crate::ambient::needs_stencil() => {
+                let usual = stencil_at(STENCIL)
+                    .then(|| entry(ResourceType::Srv, STENCIL))
+                    .flatten()
+                    .filter(|(d, _)| (d.Width, d.Height) == (of.Width, of.Height));
+                usual
+                    .or_else(|| {
+                        t.used
+                            .iter()
+                            .filter(|u| u.kind == ResourceType::Srv && u.root == RootType::Table)
+                            .filter(|u| stencil_at((u.slot, u.table_offset_dwords)))
+                            .filter_map(|u| entry(ResourceType::Srv, (u.slot, u.table_offset_dwords)))
+                            .find(|(d, _)| (d.Width, d.Height) == (of.Width, of.Height))
+                    })
+                    .map(|(_, handle)| handle)
+            }
+            _ => None,
+        };
         // (R32_UINT holding R9G9B9E5; R11G11B10_FLOAT.)
         let format = if role == Role::Resolve { 42 } else { 26 };
         let volume = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
@@ -3022,6 +3041,7 @@ impl State {
             &Views {
                 image,
                 depth,
+                stencil,
                 size: [of.Width as u32, of.Height],
                 slices: u32::from(of.DepthOrArraySize),
             },
