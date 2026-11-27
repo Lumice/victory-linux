@@ -17,11 +17,12 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_COMMITMENT_LIMIT, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::System::Memory::{
-    CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER,
-    MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
-    MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
-    MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
-    SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQueryEx,
+    CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_DECOMMIT,
+    MEM_EXTENDED_PARAMETER, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER,
+    MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS,
+    MapViewOfFile3, MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE,
+    SEC_COMMIT, SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree,
+    VirtualQueryEx,
 };
 use windows_sys::Win32::System::ProcessStatus::{
     K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
@@ -30,6 +31,11 @@ use windows_sys::Win32::System::ProcessStatus::{
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use windows_sys::core::BOOL;
 
+use victory_gpu::xmem_stats::{
+    Accounting, StatsMode, XMEM_STATS_ENV, compute_console_working_set, compute_host_working_set,
+    is_gpu_optimal, parse_stats_mode,
+};
+pub use victory_gpu::xmem_stats::WorkingSet;
 use crate::{HleExport, HleModule, hle_export};
 
 /// `VirtualFree`'s flag that joins adjacent placeholders into one (not in
@@ -53,6 +59,39 @@ pub(crate) fn on_wine() -> bool {
 
 /// Standard memory the title has handed to the system.
 static TRANSFERRED: AtomicUsize = AtomicUsize::new(0);
+
+/// Live XMem allocation accounting for `VICTORY_XMEM_STATS=console`.
+static ACCOUNTING: Accounting = Accounting::new();
+
+/// Reporting mode for `XMemGetWorkingSetStatistics`, read once from
+/// `VICTORY_XMEM_STATS` (default: host process commit).
+pub(crate) fn stats_mode() -> StatsMode {
+    static MODE: OnceLock<StatsMode> = OnceLock::new();
+    *MODE.get_or_init(|| match parse_stats_mode(std::env::var_os(XMEM_STATS_ENV).as_deref()) {
+        Ok(StatsMode::Console) => {
+            let (gpu_opt, standard) = victory_gpu::console::current().title_memory();
+            tracing::info!(
+                title_limit_mb = (gpu_opt + standard) >> 20,
+                gpu_optimal_limit_mb = gpu_opt >> 20,
+                "XMemGetWorkingSetStatistics reports console-budgeted XMem accounting ({XMEM_STATS_ENV}=console)"
+            );
+            StatsMode::Console
+        }
+        Ok(StatsMode::Host) => StatsMode::Host,
+        Err(value) => {
+            tracing::warn!(
+                value,
+                "{XMEM_STATS_ENV} ignored: expected 'console' or 'host'; keeping host stats"
+            );
+            StatsMode::Host
+        }
+    })
+}
+
+/// Whether `VICTORY_XMEM_STATS=console` is enabled.
+pub(crate) fn console_stats() -> bool {
+    stats_mode() == StatsMode::Console
+}
 
 // Console additions to the host's flags.
 /// 2 MiB pages; the host reads this bit as large pages, which need a
@@ -164,8 +203,19 @@ pub extern "system" fn XMemVirtualAlloc(
     if at.is_null() && constrained && highest < FOUR_GIB {
         at = low_guards::retry(size, || allocate(&mut parameter));
     }
-    if !at.is_null() && kind & MEM_COMMIT != 0 {
-        victory_gpu::title_pages_changed(at as usize, size);
+    if !at.is_null() {
+        if console_stats() {
+            let gpu_opt = is_gpu_optimal(flags);
+            if !placeholder && kind & MEM_RESERVE != 0 {
+                ACCOUNTING.record_reserve(at as usize, size, gpu_opt);
+            }
+            if kind & MEM_COMMIT != 0 {
+                ACCOUNTING.record_commit(at as usize, size, gpu_opt);
+            }
+        }
+        if kind & MEM_COMMIT != 0 {
+            victory_gpu::title_pages_changed(at as usize, size);
+        }
     }
     if base.is_null() {
         if placeholder && !at.is_null() {
@@ -318,6 +368,9 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
     if block.is_null() {
         return block.cast();
     }
+    if console_stats() {
+        ACCOUNTING.add_default_heap(layout.size());
+    }
     victory_gpu::title_pages_changed(block as usize, layout.size());
     // SAFETY: the block holds the alignment (at least the header) and then
     // `size` bytes.
@@ -339,11 +392,16 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     // whole reservation, or a header-prefixed block.
     unsafe {
         if attributes & ALLOC_32BIT != 0 {
-            VirtualFree(address, 0, MEM_RELEASE);
+            if VirtualFree(address, 0, MEM_RELEASE) != 0 && console_stats() {
+                ACCOUNTING.record_release(address as usize);
+            }
             return;
         }
         let user = address.cast::<u8>();
         let [size, align] = user.sub(HEADER).cast::<[usize; 2]>().read();
+        if console_stats() {
+            ACCOUNTING.sub_default_heap(size);
+        }
         dealloc(
             user.sub(align),
             Layout::from_size_align_unchecked(size, align),
@@ -371,6 +429,8 @@ struct Section {
     persistent: OnceLock<Option<MappedBase>>,
     /// The section's size in bytes.
     size: usize,
+    /// Whether this physical allocation requested GPU-optimal memory.
+    gpu_optimal: bool,
     /// One bit per 64 KiB page, set once committed through the persistent
     /// view. A saved call, not a guarantee: `commit` is idempotent, so the
     /// DirectStorage workers may write this concurrently and a lost race
@@ -394,11 +454,12 @@ unsafe impl Send for Section {}
 unsafe impl Sync for Section {}
 
 impl Section {
-    fn new(handle: HANDLE, size: usize, pages: usize) -> Section {
+    fn new(handle: HANDLE, size: usize, pages: usize, gpu_optimal: bool) -> Section {
         Section {
             handle,
             persistent: OnceLock::new(),
             size,
+            gpu_optimal,
             committed: (0..pages.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
             fallback_noted: OnceLock::new(),
             holding: Mutex::new(Vec::new()),
@@ -651,7 +712,8 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // For the GPU side's in-place census: only a committed section can be
     // opened as a host heap.
     victory_gpu::title_memory_section(handle as usize, size as u64, on_wine());
-    let section = Arc::new(Section::new(handle, size, n));
+    let gpu_optimal = is_gpu_optimal(flags);
+    let section = Arc::new(Section::new(handle, size, n, gpu_optimal));
     let mut physical = physical();
     let first = physical.next_page;
     physical.next_page += n * FRAMES;
@@ -664,6 +726,10 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         physical.pages.insert(number, slice);
         // SAFETY: the title passes room for `n` page numbers.
         unsafe { pages.add(index).write(number) };
+    }
+    drop(physical);
+    if console_stats() {
+        ACCOUNTING.add_physical_pages(n, gpu_optimal);
     }
     1
 }
@@ -678,10 +744,22 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     if pages.is_null() {
         return 0;
     }
+    let (mut freed_std, mut freed_gpu) = (0usize, 0usize);
     let mut physical = physical();
     for i in 0..n {
         // SAFETY: the title passes `n` page numbers.
-        physical.pages.remove(&unsafe { *pages.add(i) });
+        if let Some(slice) = physical.pages.remove(&unsafe { *pages.add(i) }) {
+            if slice.section.gpu_optimal {
+                freed_gpu += 1;
+            } else {
+                freed_std += 1;
+            }
+        }
+    }
+    drop(physical);
+    if console_stats() {
+        ACCOUNTING.sub_physical_pages(freed_std, false);
+        ACCOUNTING.sub_physical_pages(freed_gpu, true);
     }
     1
 }
@@ -1741,63 +1819,47 @@ fn unmap(
     }
 }
 
-/// The oldest layout we know; newer titles pass other flag values (Minecraft
-/// 0x20000001) and read the same leading fields.
-#[repr(C)]
-#[derive(Debug, Default)]
-pub struct WorkingSet {
-    pub title_limit: usize,
-    pub title_used: usize,
-    pub tools_limit: usize,
-    pub tools_used: usize,
-    pub stack_used: u32,
-    pub physical_pages: u32,
-    pub gpu_optimal_limit: usize,
-    pub gpu_optimal_used: usize,
-    pub tools_gpu_optimal_limit: usize,
-    pub tools_gpu_optimal_used: usize,
-    pub kernel_pool_used: u32,
-    pub kernel_pool_limit: u32,
-}
-
-/// The title's budget and our process's commit as what it uses. No tools
-/// memory: a retail console.
-// shortcut: all fields are filled whatever the flags ask for, and use is
-// not split by bandwidth class (GPU-optimal use reads 0); track
-// allocations per class if a title budgets from that field.
+/// The title's budget and memory usage. No tools memory: a retail console.
+///
+/// With `VICTORY_XMEM_STATS=console`, reports live XMem allocations (committed
+/// virtual regions, physical pages, and default heap blocks) split by
+/// GPU-optimal vs standard bandwidth class and clamped within the console
+/// budget so `title_limit - title_used` never underflows. Otherwise keeps the
+/// legacy host `PagefileUsage` reporting.
 pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut WorkingSet) -> BOOL {
     if out.is_null() {
         return 0;
     }
-    let mut counters = PROCESS_MEMORY_COUNTERS {
-        cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
-        ..Default::default()
+    let budget = victory_gpu::console::current().title_memory();
+    let transferred = TRANSFERRED.load(Ordering::Relaxed);
+    let mode = stats_mode();
+    let stats = match mode {
+        StatsMode::Console => compute_console_working_set(budget, transferred, ACCOUNTING.snapshot()),
+        StatsMode::Host => {
+            let mut counters = PROCESS_MEMORY_COUNTERS {
+                cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: our own process and a sized structure.
+            unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
+            compute_host_working_set(budget, transferred, counters.PagefileUsage)
+        }
     };
-    // SAFETY: our own process and a sized structure.
-    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
-    let (gpu_optimal, standard) = victory_gpu::console::current().title_memory();
-    let stats = WorkingSet {
-        title_limit: gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed),
-        title_used: counters.PagefileUsage,
-        gpu_optimal_limit: gpu_optimal,
-        ..Default::default()
-    };
-    // What the title is told, logged at the first asking and at every
-    // 1,024th: "used" is all the process has committed, the layer's own
-    // memory and the card's included (27 GB in run 60's gameplay against a
-    // limit of 13.5 GB). A title that budgets its streaming from these two
-    // figures believes it is far over its limit.
-    // shortcut: the figure is not yet the title's own memory alone (its
-    // heaps and the pages it mapped); count those if this line shows the
-    // title asking.
     static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let asked = ASKED.fetch_add(1, Ordering::Relaxed);
     if asked.is_multiple_of(1024) {
         tracing::info!(
             asked = asked + 1,
-            which = _which,
+            mode = match mode {
+                StatsMode::Console => "console",
+                StatsMode::Host => "host",
+            },
+            which = format_args!("{_which:#x}"),
             limit_mb = stats.title_limit >> 20,
             used_mb = stats.title_used >> 20,
+            gpu_opt_limit_mb = stats.gpu_optimal_limit >> 20,
+            gpu_opt_used_mb = stats.gpu_optimal_used >> 20,
+            phys_pages = stats.physical_pages,
             "the title asks how much memory it uses"
         );
     }
@@ -1849,8 +1911,8 @@ pub(crate) fn module() -> HleModule {
     }
 }
 
-/// The title's `VirtualAlloc`: the host's, and the GPU side is told of the
-/// commit (`victory_gpu::title_pages_changed`).
+/// The title's `VirtualAlloc`: the host's, tracked in [`ACCOUNTING`] and
+/// reported to the GPU side (`victory_gpu::title_pages_changed`) when enabled.
 extern "system" fn title_virtual_alloc(
     base: *const c_void,
     size: usize,
@@ -1859,23 +1921,57 @@ extern "system" fn title_virtual_alloc(
 ) -> *mut c_void {
     // SAFETY: the title's own arguments, passed through.
     let at = unsafe { VirtualAlloc(base, size, kind, protect) };
-    if !at.is_null() && kind & MEM_COMMIT != 0 {
-        victory_gpu::title_pages_changed(at as usize, size);
+    if !at.is_null() {
+        if console_stats() {
+            if kind & MEM_RESERVE != 0 {
+                ACCOUNTING.record_reserve(at as usize, size, false);
+            }
+            if kind & MEM_COMMIT != 0 {
+                ACCOUNTING.record_commit(at as usize, size, false);
+            }
+        }
+        if kind & MEM_COMMIT != 0 && victory_gpu::title_pages_told() {
+            victory_gpu::title_pages_changed(at as usize, size);
+        }
     }
     at
 }
 
-/// The host memory call we stand in front of, only while the GPU side
-/// wants to be told of commits (`victory_gpu::title_pages_told`): the
-/// title imports it from `api-ms-win-core-memory-l1-1-0.dll`.
+/// The title's `VirtualFree` (bound only when `VICTORY_XMEM_STATS=console`):
+/// forwards to the host and subtracts released/decommitted XMem regions from
+/// [`ACCOUNTING`].
+extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
+    // SAFETY: the title's own arguments, passed through.
+    let ok = unsafe { VirtualFree(address, size, kind) };
+    if ok != 0 && !address.is_null() {
+        if kind == MEM_RELEASE {
+            ACCOUNTING.record_release(address as usize);
+        } else if kind & MEM_DECOMMIT != 0 {
+            ACCOUNTING.record_decommit(address as usize, size);
+        }
+    }
+    ok
+}
+
+/// The host memory calls we stand in front of when the GPU side wants to be
+/// told of commits (`victory_gpu::title_pages_told`) or when
+/// `VICTORY_XMEM_STATS=console` tracks title `VirtualFree` calls: the title
+/// imports them from `api-ms-win-core-memory-l1-1-0.dll`.
 pub(crate) fn host_memory_module() -> HleModule {
+    let mut exports = vec![HleExport {
+        name: "VirtualAlloc",
+        address: title_virtual_alloc as *const () as usize,
+    }];
+    if console_stats() {
+        exports.push(HleExport {
+            name: "VirtualFree",
+            address: title_virtual_free as *const () as usize,
+        });
+    }
     HleModule {
         name: "host memory",
         dlls: &["kernel32.dll", "kernelbase.dll", "api-ms-win-core-memory-*"],
-        exports: vec![HleExport {
-            name: "VirtualAlloc",
-            address: title_virtual_alloc as *const () as usize,
-        }],
+        exports,
     }
 }
 

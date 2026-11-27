@@ -98,6 +98,7 @@ mod texture;
 mod watch;
 #[cfg(windows)]
 mod texback;
+pub mod xmem_stats;
 
 pub use queue::remap_coalesce;
 #[cfg(windows)]
