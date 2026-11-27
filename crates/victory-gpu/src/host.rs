@@ -815,6 +815,13 @@ pub(crate) struct HostList {
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: Mutex<Scratch>,
+    /// Device-local (`D3D12_HEAP_TYPE_DEFAULT`) 256-byte-aligned CBV scratch
+    /// for GPU-chained unaligned constant buffer reads of GPU-copied bytes
+    /// (`VICTORY_GPU_COPIES=1`), allocated lazily and pooled on reset.
+    cbv_scratch: Mutex<GpuScratch>,
+    /// Exact `(shadow_id, dst, dst_end)` ranges written by `HostList::gpu_copy`
+    /// in this recording so later unaligned CBVs in the same list chain on GPU.
+    gpu_copy_dsts: Mutex<Vec<(u64, usize, usize)>>,
     /// Host texture states the list assumes, by host copy: at its start and
     /// at its end. Lists are recorded on many threads and run in submission
     /// order, so the transitions from a texture's real state are made at
@@ -1550,6 +1557,59 @@ impl<T> Spare<T> {
 
 /// Scratch chunks no list holds.
 static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
+
+/// A chunk of device-local (`D3D12_HEAP_TYPE_DEFAULT`) memory for GPU-chained
+/// 256-byte-aligned CBV copies (`HostList::gpu_cbv_copy`), pooled across resets.
+struct GpuChunk {
+    buffer: ID3D12Resource,
+    gpu: u64,
+}
+
+// SAFETY: a free-threaded D3D12 buffer and its immutable GPU virtual address.
+unsafe impl Send for GpuChunk {}
+
+#[derive(Default)]
+struct GpuScratch {
+    chunks: Vec<(GpuChunk, u64)>,
+    current: usize,
+    used: u64,
+}
+
+impl Drop for GpuScratch {
+    fn drop(&mut self) {
+        give_gpu_chunks(std::mem::take(&mut self.chunks));
+    }
+}
+
+const GPU_SCRATCH_CHUNK: u64 = 256 << 10;
+const GPU_SCRATCH_SPARE_MOST: u64 = 16 << 20;
+
+static GPU_SCRATCH_SPARE: Mutex<Spare<GpuChunk>> = Mutex::new(Spare::new());
+
+fn take_gpu_chunk(host: &Host, size: u64) -> Option<GpuChunk> {
+    if let Some(chunk) = GPU_SCRATCH_SPARE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take(size)
+    {
+        return Some(chunk);
+    }
+    let buffer = host.uav_buffer(size)?;
+    name(&buffer, || format!("gpu cbv scratch {size:#x}"));
+    // SAFETY: live D3D12 buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    Some(GpuChunk { buffer, gpu })
+}
+
+fn give_gpu_chunks(chunks: Vec<(GpuChunk, u64)>) {
+    if chunks.is_empty() {
+        return;
+    }
+    let mut spare = GPU_SCRATCH_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+    for (chunk, size) in chunks {
+        let _ = spare.give(chunk, size, GPU_SCRATCH_SPARE_MOST);
+    }
+}
 
 /// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
 fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
@@ -2978,16 +3038,17 @@ fn blocked_by(
     if written.is_empty() && inflight_gpu_copied.is_empty() {
         return None;
     }
-    // Unmirrored GPU-copy destinations earlier in this submission: `(dst_shadow_ptr, from, to)`.
-    let mut same_sub: Vec<crate::gpu_copy::UnmirroredDst> = Vec::new();
+    // Unmirrored GPU-copy destinations earlier in this submission:
+    // `(dst_shadow_ptr, from, to, resolvable_by_wait)`.
+    let mut same_sub: Vec<crate::gpu_copy::SameSubUnmirrored> = Vec::new();
     for list in runs {
         for step in &list.deferred().copies {
             match step {
                 &Step::Copy(dst, src, len) => {
                     let src_end = src.saturating_add(len);
                     let dst_end = dst.saturating_add(len);
-                    if crate::gpu_copy::touches_unmirrored(&same_sub, src, src_end)
-                        || crate::gpu_copy::touches_unmirrored(&same_sub, dst, dst_end)
+                    if crate::gpu_copy::find_resolvable_same_sub(&same_sub, src, src_end).is_some()
+                        || crate::gpu_copy::find_resolvable_same_sub(&same_sub, dst, dst_end).is_some()
                         || crate::gpu_copy::touches_unmirrored(inflight_gpu_copied, src, src_end)
                         || crate::gpu_copy::touches_unmirrored(inflight_gpu_copied, dst, dst_end)
                     {
@@ -3028,8 +3089,13 @@ fn blocked_by(
                     let dst_end = g.dst.saturating_add(g.len);
                     let needs_cpu_src = g.from_scratch.is_some();
                     if needs_cpu_src
-                        && (crate::gpu_copy::touches_unmirrored(&same_sub, g.src, src_end)
-                            || crate::gpu_copy::touches_unmirrored(inflight_gpu_copied, g.src, src_end))
+                        && (crate::gpu_copy::find_resolvable_same_sub(&same_sub, g.src, src_end)
+                            .is_some()
+                            || crate::gpu_copy::touches_unmirrored(
+                                inflight_gpu_copied,
+                                g.src,
+                                src_end,
+                            ))
                     {
                         if count {
                             LATE_STATS[15].fetch_add(1, Ordering::Relaxed);
@@ -3038,6 +3104,10 @@ fn blocked_by(
                         }
                         return Some(WHY_READ);
                     }
+                    let (src_same_hit, src_same_unres) =
+                        crate::gpu_copy::same_sub_overlap_info(&same_sub, g.src, src_end);
+                    let (dst_same_hit, dst_same_unres) =
+                        crate::gpu_copy::same_sub_overlap_info(&same_sub, g.dst, dst_end);
                     let wait = match crate::gpu_copy::classify_wait(
                         written,
                         g.dst,
@@ -3049,8 +3119,8 @@ fn blocked_by(
                         crate::gpu_copy::CopyWait::Yes => crate::gpu_copy::CopyWait::Yes,
                         crate::gpu_copy::CopyWait::ForReaders => crate::gpu_copy::CopyWait::ForReaders,
                         crate::gpu_copy::CopyWait::No => {
-                            if crate::gpu_copy::touches_unmirrored(&same_sub, g.src, src_end)
-                                || crate::gpu_copy::touches_unmirrored(&same_sub, g.dst, dst_end)
+                            if src_same_hit
+                                || dst_same_hit
                                 || crate::gpu_copy::touches_unmirrored(inflight_gpu_copied, g.src, src_end)
                                 || crate::gpu_copy::touches_unmirrored(inflight_gpu_copied, g.dst, dst_end)
                             {
@@ -3073,10 +3143,13 @@ fn blocked_by(
                             return Some(WHY_READ);
                         }
                         crate::gpu_copy::CopyWait::ForReaders => {
+                            let resolvable =
+                                !g.from_wc_uncompared && !src_same_unres && !dst_same_unres;
                             same_sub.push((
                                 std::sync::Arc::as_ptr(&g.shadow) as usize,
                                 g.dst,
                                 dst_end,
+                                resolvable,
                             ));
                         }
                         crate::gpu_copy::CopyWait::No => {}
@@ -3084,7 +3157,7 @@ fn blocked_by(
                 }
                 &Step::Fill(_, src, len, source) => {
                     let src_end = src.saturating_add(len);
-                    let overlap = crate::gpu_copy::find_unmirrored_overlap(&same_sub, src, src_end)
+                    let overlap = crate::gpu_copy::find_resolvable_same_sub(&same_sub, src, src_end)
                         .map(|u| (u, true))
                         .or_else(|| {
                             crate::gpu_copy::find_unmirrored_overlap(
@@ -3147,7 +3220,8 @@ fn blocked_by(
                 Step::Texture(staging) => {
                     let (at, len) = staging.memory();
                     let end = at.saturating_add(len);
-                    let unmirrored = crate::gpu_copy::touches_unmirrored(&same_sub, at, end)
+                    let unmirrored = crate::gpu_copy::find_resolvable_same_sub(&same_sub, at, end)
+                        .is_some()
                         || crate::gpu_copy::touches_unmirrored(inflight_gpu_copied, at, end);
                     if unmirrored || touches(written, at, end) {
                         if count {
@@ -3161,7 +3235,8 @@ fn blocked_by(
                 }
                 &Step::Plane((at, len), _) => {
                     let end = at.saturating_add(len);
-                    let unmirrored = crate::gpu_copy::touches_unmirrored(&same_sub, at, end)
+                    let unmirrored = crate::gpu_copy::find_resolvable_same_sub(&same_sub, at, end)
+                        .is_some()
                         || crate::gpu_copy::touches_unmirrored(inflight_gpu_copied, at, end);
                     if unmirrored || touches(written, at, end) {
                         if count {
@@ -3176,14 +3251,17 @@ fn blocked_by(
                 Step::Refresh(shadow, at, len) => {
                     let shadow_ptr = std::sync::Arc::as_ptr(shadow) as usize;
                     let end = at.saturating_add(*len);
-                    if crate::gpu_copy::touches_other_shadow(&same_sub, shadow_ptr, *at, end)
-                        || crate::gpu_copy::touches_other_shadow(
-                            inflight_gpu_copied,
-                            shadow_ptr,
-                            *at,
-                            end,
-                        )
-                    {
+                    if crate::gpu_copy::touches_other_shadow_same_sub(
+                        &same_sub,
+                        shadow_ptr,
+                        *at,
+                        end,
+                    ) || crate::gpu_copy::touches_other_shadow(
+                        inflight_gpu_copied,
+                        shadow_ptr,
+                        *at,
+                        end,
+                    ) {
                         if count {
                             LATE_STATS[15].fetch_add(1, Ordering::Relaxed);
                             crate::gpu_copy::STATS[9].fetch_add(1, Ordering::Relaxed);
@@ -4669,6 +4747,8 @@ impl Host {
                 list,
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
+                cbv_scratch: Mutex::default(),
+                gpu_copy_dsts: Mutex::default(),
                 states: Mutex::default(),
                 twins: Mutex::default(),
                 aliases: Mutex::default(),
@@ -7042,6 +7122,15 @@ impl HostList {
                 give_chunks(std::mem::take(&mut scratch.chunks));
             }
         }
+        {
+            let mut cbv = self.cbv_scratch.lock().unwrap_or_else(|e| e.into_inner());
+            (cbv.current, cbv.used) = (0, 0);
+            give_gpu_chunks(std::mem::take(&mut cbv.chunks));
+        }
+        self.gpu_copy_dsts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         // SAFETY: the list is not executing.
         let reset = unsafe {
             self.allocator
@@ -8057,6 +8146,7 @@ impl HostList {
                 let from_wc_uncompared = from.carded()
                     && crate::census::skip_wc_compare()
                     && crate::census::is_wc(from.title_start());
+                let to_id = to.id();
                 to.gpu_writes(self, dst as u64, len as u64);
                 let mut deferred = self.deferred();
                 deferred.copies.push(Step::GpuCopy(GpuCopy {
@@ -8076,6 +8166,12 @@ impl HostList {
                 // so a subsequent indirect draw re-clamps if this copy updated args.
                 deferred.textures.remove(&(usize::MAX - 0x77));
                 drop(deferred);
+                let dst_end = dst.saturating_add(len);
+                self.gpu_copy_dsts
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((to_id, dst, dst_end));
+                crate::gpu_copy::note_active_dst(to_id, dst, dst_end, crate::frame::current());
                 STATS[0].fetch_add(1, Ordering::Relaxed);
                 STATS[1].fetch_add(len as u64, Ordering::Relaxed);
                 STATS[2].fetch_add(1, Ordering::Relaxed);
@@ -8114,6 +8210,7 @@ impl HostList {
                         wait_for_all_buffers(host, &self.list);
                     }
                 }
+                let to_id = to.id();
                 to.gpu_writes(self, dst as u64, len as u64);
                 let mut deferred = self.deferred();
                 deferred.copies.push(Step::GpuCopy(GpuCopy {
@@ -8131,6 +8228,12 @@ impl HostList {
                 deferred.refreshed.clear();
                 deferred.textures.remove(&(usize::MAX - 0x77));
                 drop(deferred);
+                let dst_end = dst.saturating_add(len);
+                self.gpu_copy_dsts
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((to_id, dst, dst_end));
+                crate::gpu_copy::note_active_dst(to_id, dst, dst_end, crate::frame::current());
                 STATS[0].fetch_add(1, Ordering::Relaxed);
                 STATS[1].fetch_add(len as u64, Ordering::Relaxed);
                 STATS[3].fetch_add(1, Ordering::Relaxed);
@@ -8179,6 +8282,93 @@ impl HostList {
         name(&buffer, || format!("gpu copy bounce {len:#x}"));
         self.keep(&buffer);
         Some(buffer)
+    }
+
+    /// Allocates `len` bytes (256-byte aligned) in per-list device-local CBV
+    /// scratch, pooled across list resets.
+    fn gpu_cbv_scratch(&self, host: &Host, len: u64) -> Option<(ID3D12Resource, u64, u64)> {
+        let aligned = len.max(1).next_multiple_of(256);
+        let mut s = self.cbv_scratch.lock().unwrap_or_else(|e| e.into_inner());
+        while s.current < s.chunks.len() && s.used + aligned > s.chunks[s.current].1 {
+            (s.current, s.used) = (s.current + 1, 0);
+        }
+        if s.current == s.chunks.len() {
+            let size = aligned.max(GPU_SCRATCH_CHUNK).next_multiple_of(1 << 16);
+            let chunk = take_gpu_chunk(host, size)?;
+            s.chunks.push((chunk, size));
+            s.used = 0;
+        }
+        let (buffer, gpu) = (s.chunks[s.current].0.buffer.clone(), s.chunks[s.current].0.gpu);
+        let at = s.used;
+        s.used += aligned;
+        Some((buffer, at, gpu + at))
+    }
+
+    /// For an unaligned CBV (`RootCbv` or `TableCbv`) whose byte range
+    /// `[address, address + len)` overlaps an active GPU-copy destination on
+    /// `shadow`, chains the alignment copy directly on the GPU into 256-byte-
+    /// aligned `DEFAULT` CBV scratch instead of emitting a CPU `Step::Fill`
+    /// that would read stale title RAM or trigger a `WHY_READ` settle.
+    pub(crate) fn gpu_cbv_copy(
+        &self,
+        shadow: &std::sync::Arc<crate::shadow::Shadow>,
+        address: u64,
+        len: usize,
+        source: crate::gpu_copy::FillSource,
+    ) -> Option<u64> {
+        use crate::gpu_copy::{ActiveDstMatch, ActiveDstTracker, CBV_GPU_STATS, FillSource};
+        if !crate::gpu_copy::enabled() || len == 0 || len > 65_536 || shadow.in_place() {
+            return None;
+        }
+        let (start, span_len) = shadow.span();
+        if address < start
+            || address
+                .checked_add(len as u64)
+                .is_none_or(|end| end > start + span_len)
+        {
+            return None;
+        }
+        let shadow_id = shadow.id();
+        let from = address as usize;
+        let to = from.saturating_add(len);
+        let local = {
+            let dsts = self.gpu_copy_dsts.lock().unwrap_or_else(|e| e.into_inner());
+            ActiveDstTracker::match_slice(&dsts, shadow_id, from, to)
+        };
+        let global = crate::gpu_copy::check_active_dst(shadow_id, from, to, crate::frame::current());
+        if ActiveDstTracker::combine(local, global) != ActiveDstMatch::SameShadow {
+            return None;
+        }
+        let host = host()?;
+        let (cbv_buf, cbv_off, cbv_gpu) = self.gpu_cbv_scratch(host, len as u64)?;
+        shadow.refresh(self, address, len as u64);
+        self.keep(&shadow.buffer);
+        // SAFETY: open command list; live buffers (`cbv_buf` held in
+        // `cbv_scratch` until reset, `shadow.buffer` kept via `keep`);
+        // source and destination offsets/lengths verified in bounds above.
+        unsafe {
+            wait_for_all_buffers(host, &self.list);
+            self.list.CopyBufferRegion(
+                &cbv_buf,
+                cbv_off,
+                &shadow.buffer,
+                shadow.offset(address),
+                len as u64,
+            );
+            wait_for_all_buffers(host, &self.list);
+        }
+        CBV_GPU_STATS[0].fetch_add(1, Ordering::Relaxed);
+        CBV_GPU_STATS[1].fetch_add(len as u64, Ordering::Relaxed);
+        match source {
+            FillSource::RootCbv => {
+                CBV_GPU_STATS[2].fetch_add(1, Ordering::Relaxed);
+            }
+            FillSource::TableCbv => {
+                CBV_GPU_STATS[3].fetch_add(1, Ordering::Relaxed);
+            }
+            FillSource::TextureFootprint => {}
+        }
+        Some(cbv_gpu)
     }
 
     /// Copies `len` bytes from `src` to `dst` when the list is submitted.

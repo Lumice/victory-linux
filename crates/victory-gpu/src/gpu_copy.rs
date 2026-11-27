@@ -275,6 +275,17 @@ pub(crate) fn classify_wait(
 /// title memory on landing), NOT in title memory yet.
 pub(crate) type UnmirroredDst = (usize, usize, usize);
 
+/// A same-submission unmirrored GPU-copy destination:
+/// `(shadow_ptr, from, to, resolvable_by_wait)`.
+///
+/// `resolvable_by_wait` is `true` when waiting for earlier in-flight submissions
+/// will allow this copy to mirror at submit time (`free == true`). It is `false`
+/// when the copy is unmirrored solely because `from_wc_uncompared` (or an
+/// unresolvable upstream same-submission copy) prevents submit-time mirroring:
+/// draining unrelated prior flights would accomplish nothing and must not stall
+/// `relay_wait`.
+pub(crate) type SameSubUnmirrored = (usize, usize, usize, bool);
+
 /// Whether `[from, to)` overlaps any range in `unmirrored` (any shadow).
 pub(crate) fn touches_unmirrored(unmirrored: &[UnmirroredDst], from: usize, to: usize) -> bool {
     find_unmirrored_overlap(unmirrored, from, to).is_some()
@@ -293,6 +304,221 @@ pub(crate) fn find_unmirrored_overlap(
         .iter()
         .copied()
         .find(|&(_, a, b)| a < to && from < b)
+}
+
+/// First wait-resolvable entry in `same_sub` whose exact byte range overlaps `[from, to)`.
+pub(crate) fn find_resolvable_same_sub(
+    same_sub: &[SameSubUnmirrored],
+    from: usize,
+    to: usize,
+) -> Option<UnmirroredDst> {
+    if from >= to {
+        return None;
+    }
+    same_sub
+        .iter()
+        .copied()
+        .find(|&(_, a, b, resolvable)| resolvable && a < to && from < b)
+        .map(|(s, a, b, _)| (s, a, b))
+}
+
+/// Checks whether `[from, to)` overlaps any entry in `same_sub` (resolvable or
+/// unresolvable), returning `(hit, any_unresolvable)`.
+pub(crate) fn same_sub_overlap_info(
+    same_sub: &[SameSubUnmirrored],
+    from: usize,
+    to: usize,
+) -> (bool, bool) {
+    if from >= to {
+        return (false, false);
+    }
+    let mut hit = false;
+    let mut unresolvable = false;
+    for &(_, a, b, res) in same_sub {
+        if a < to && from < b {
+            hit = true;
+            if !res {
+                unresolvable = true;
+            }
+        }
+    }
+    (hit, unresolvable)
+}
+
+/// Whether a refresh of `shadow_ptr` over `[from, to)` overlaps a wait-resolvable
+/// same-submission unmirrored GPU copy targeting a *different* `Shadow`.
+pub(crate) fn touches_other_shadow_same_sub(
+    same_sub: &[SameSubUnmirrored],
+    shadow_ptr: usize,
+    from: usize,
+    to: usize,
+) -> bool {
+    from < to
+        && same_sub
+            .iter()
+            .any(|&(dst_shadow, a, b, resolvable)| resolvable && dst_shadow != shadow_ptr && a < to && from < b)
+}
+
+/// Result of checking whether a CBV byte range `[from, to)` in `shadow_id`
+/// overlaps any recently GPU-copied destination range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ActiveDstMatch {
+    /// No active GPU-copy destination overlaps `[from, to)`.
+    None,
+    /// One or more active GPU-copy destinations on `shadow_id` overlap
+    /// `[from, to)`, and no overlapping destination belongs to another shadow.
+    SameShadow,
+    /// An active GPU-copy destination on a *different* shadow overlaps
+    /// `[from, to)` (multi-shadow aliasing hazard: do not GPU-copy from `shadow_id`).
+    AliasedOtherShadow,
+}
+
+/// Frames an active GPU-copy destination stays registered so parallel-recorded
+/// command lists on the next frame still chain unaligned CBV reads on the GPU.
+pub(crate) const ACTIVE_DST_TTL_FRAMES: u64 = 8;
+
+/// Exact-byte-range tracker of active / recent GPU-copy destinations, keyed by
+/// `(shadow_id, from, to)` with frame-based TTL pruning.
+#[derive(Default)]
+pub(crate) struct ActiveDstTracker {
+    /// `(shadow_id, from, to, last_frame)`
+    entries: Vec<(u64, usize, usize, u64)>,
+}
+
+impl ActiveDstTracker {
+    const MAX_ENTRIES: usize = 512;
+
+    /// Records that `shadow_id` received a GPU copy into exact bytes `[from, to)`
+    /// at `frame`.
+    pub(crate) fn record(&mut self, shadow_id: u64, from: usize, to: usize, frame: u64) {
+        if from >= to {
+            return;
+        }
+        if let Some(e) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.0 == shadow_id && e.1 == from && e.2 == to)
+        {
+            e.3 = e.3.max(frame);
+            return;
+        }
+        if self.entries.len() >= Self::MAX_ENTRIES {
+            self.entries
+                .retain(|e| e.3.saturating_add(ACTIVE_DST_TTL_FRAMES) >= frame);
+            if self.entries.len() >= Self::MAX_ENTRIES {
+                // Evict the oldest entry.
+                if let Some((idx, _)) = self.entries.iter().enumerate().min_by_key(|(_, e)| e.3) {
+                    self.entries.swap_remove(idx);
+                }
+            }
+        }
+        self.entries.push((shadow_id, from, to, frame));
+    }
+
+    /// Checks whether exact byte range `[from, to)` on `shadow_id` overlaps any
+    /// non-expired GPU-copy destination.
+    pub(crate) fn match_for_shadow(
+        &self,
+        shadow_id: u64,
+        from: usize,
+        to: usize,
+        frame: u64,
+    ) -> ActiveDstMatch {
+        if from >= to {
+            return ActiveDstMatch::None;
+        }
+        let mut same = false;
+        for &(id, a, b, last_frame) in &self.entries {
+            if last_frame.saturating_add(ACTIVE_DST_TTL_FRAMES) < frame {
+                continue;
+            }
+            if a < to && from < b {
+                if id == shadow_id {
+                    same = true;
+                } else {
+                    return ActiveDstMatch::AliasedOtherShadow;
+                }
+            }
+        }
+        if same {
+            ActiveDstMatch::SameShadow
+        } else {
+            ActiveDstMatch::None
+        }
+    }
+
+    /// Checks a per-list slice of `(shadow_id, from, to)` entries (all active).
+    pub(crate) fn match_slice(
+        entries: &[(u64, usize, usize)],
+        shadow_id: u64,
+        from: usize,
+        to: usize,
+    ) -> ActiveDstMatch {
+        if from >= to {
+            return ActiveDstMatch::None;
+        }
+        let mut same = false;
+        for &(id, a, b) in entries {
+            if a < to && from < b {
+                if id == shadow_id {
+                    same = true;
+                } else {
+                    return ActiveDstMatch::AliasedOtherShadow;
+                }
+            }
+        }
+        if same {
+            ActiveDstMatch::SameShadow
+        } else {
+            ActiveDstMatch::None
+        }
+    }
+
+    /// Combines a per-list match with a global match; aliasing on either side wins.
+    pub(crate) fn combine(a: ActiveDstMatch, b: ActiveDstMatch) -> ActiveDstMatch {
+        match (a, b) {
+            (ActiveDstMatch::AliasedOtherShadow, _) | (_, ActiveDstMatch::AliasedOtherShadow) => {
+                ActiveDstMatch::AliasedOtherShadow
+            }
+            (ActiveDstMatch::SameShadow, _) | (_, ActiveDstMatch::SameShadow) => {
+                ActiveDstMatch::SameShadow
+            }
+            (ActiveDstMatch::None, ActiveDstMatch::None) => ActiveDstMatch::None,
+        }
+    }
+}
+
+static ACTIVE_DST_COUNT: AtomicU64 = AtomicU64::new(0);
+static ACTIVE_DSTS: Mutex<Option<ActiveDstTracker>> = Mutex::new(None);
+
+/// Registers `[from, to)` on `shadow_id` as an active GPU-copy destination so
+/// subsequent unaligned CBV binds chain on the GPU instead of emitting `Step::Fill`.
+pub(crate) fn note_active_dst(shadow_id: u64, from: usize, to: usize, frame: u64) {
+    if from >= to {
+        return;
+    }
+    let mut guard = ACTIVE_DSTS.lock().unwrap_or_else(|e| e.into_inner());
+    let tracker = guard.get_or_insert_with(ActiveDstTracker::default);
+    tracker.record(shadow_id, from, to, frame);
+    ACTIVE_DST_COUNT.store(tracker.entries.len() as u64, Relaxed);
+}
+
+/// Checks whether `[from, to)` on `shadow_id` overlaps any active global GPU-copy
+/// destination (zero lock overhead when no GPU copy has been recorded yet).
+pub(crate) fn check_active_dst(
+    shadow_id: u64,
+    from: usize,
+    to: usize,
+    frame: u64,
+) -> ActiveDstMatch {
+    if from >= to || ACTIVE_DST_COUNT.load(Relaxed) == 0 {
+        return ActiveDstMatch::None;
+    }
+    let guard = ACTIVE_DSTS.lock().unwrap_or_else(|e| e.into_inner());
+    match guard.as_ref() {
+        Some(tracker) => tracker.match_for_shadow(shadow_id, from, to, frame),
+        None => ActiveDstMatch::None,
+    }
 }
 
 /// Whether a refresh of `shadow_ptr` over `[from, to)` overlaps an unmirrored
@@ -358,14 +584,14 @@ pub(crate) fn evaluate_steps(
     if written.is_empty() && inflight_unmirrored.is_empty() {
         return None;
     }
-    let mut same_sub: Vec<UnmirroredDst> = Vec::new();
+    let mut same_sub: Vec<SameSubUnmirrored> = Vec::new();
     for &step in steps {
         match step {
             AbstractStep::CpuCopy { dst, src, len } => {
                 let src_end = src.saturating_add(len);
                 let dst_end = dst.saturating_add(len);
-                if touches_unmirrored(&same_sub, src, src_end)
-                    || touches_unmirrored(&same_sub, dst, dst_end)
+                if find_resolvable_same_sub(&same_sub, src, src_end).is_some()
+                    || find_resolvable_same_sub(&same_sub, dst, dst_end).is_some()
                     || touches_unmirrored(inflight_unmirrored, src, src_end)
                     || touches_unmirrored(inflight_unmirrored, dst, dst_end)
                 {
@@ -389,11 +615,13 @@ pub(crate) fn evaluate_steps(
                 let src_end = src.saturating_add(len);
                 let dst_end = dst.saturating_add(len);
                 if needs_cpu_src
-                    && (touches_unmirrored(&same_sub, src, src_end)
+                    && (find_resolvable_same_sub(&same_sub, src, src_end).is_some()
                         || touches_unmirrored(inflight_unmirrored, src, src_end))
                 {
                     return Some(BlockOutcome::GpuCopySameSubReader);
                 }
+                let (src_same_hit, src_same_unres) = same_sub_overlap_info(&same_sub, src, src_end);
+                let (dst_same_hit, dst_same_unres) = same_sub_overlap_info(&same_sub, dst, dst_end);
                 let wait = match classify_wait(
                     written,
                     dst,
@@ -405,8 +633,8 @@ pub(crate) fn evaluate_steps(
                     CopyWait::Yes => CopyWait::Yes,
                     CopyWait::ForReaders => CopyWait::ForReaders,
                     CopyWait::No => {
-                        if touches_unmirrored(&same_sub, src, src_end)
-                            || touches_unmirrored(&same_sub, dst, dst_end)
+                        if src_same_hit
+                            || dst_same_hit
                             || touches_unmirrored(inflight_unmirrored, src, src_end)
                             || touches_unmirrored(inflight_unmirrored, dst, dst_end)
                         {
@@ -418,13 +646,17 @@ pub(crate) fn evaluate_steps(
                 };
                 match wait {
                     CopyWait::Yes => return Some(BlockOutcome::GpuCopyCpuSrc),
-                    CopyWait::ForReaders => same_sub.push((dst_shadow, dst, dst_end)),
+                    CopyWait::ForReaders => {
+                        let resolvable =
+                            !src_wc_uncompared && !src_same_unres && !dst_same_unres;
+                        same_sub.push((dst_shadow, dst, dst_end, resolvable));
+                    }
                     CopyWait::No => {}
                 }
             }
             AbstractStep::Fill { src, len } => {
                 let src_end = src.saturating_add(len);
-                if touches_unmirrored(&same_sub, src, src_end) {
+                if find_resolvable_same_sub(&same_sub, src, src_end).is_some() {
                     return Some(BlockOutcome::GpuCopySameSubReader);
                 }
                 if touches_unmirrored(inflight_unmirrored, src, src_end) {
@@ -436,7 +668,7 @@ pub(crate) fn evaluate_steps(
             }
             AbstractStep::Texture { at, len } | AbstractStep::Plane { at, len } => {
                 let end = at.saturating_add(len);
-                if touches_unmirrored(&same_sub, at, end)
+                if find_resolvable_same_sub(&same_sub, at, end).is_some()
                     || touches_unmirrored(inflight_unmirrored, at, end)
                 {
                     return Some(BlockOutcome::GpuCopySameSubReader);
@@ -447,7 +679,7 @@ pub(crate) fn evaluate_steps(
             }
             AbstractStep::Refresh { shadow, at, len } => {
                 let end = at.saturating_add(len);
-                if touches_other_shadow(&same_sub, shadow, at, end) {
+                if touches_other_shadow_same_sub(&same_sub, shadow, at, end) {
                     return Some(BlockOutcome::GpuCopySameSubAliasRefresh);
                 }
                 if touches_other_shadow(inflight_unmirrored, shadow, at, end) {
@@ -578,6 +810,13 @@ pub(crate) fn classify_check(
 /// - 9: submission waits triggered by unmirrored GPU-copy reader/alias hazards
 pub(crate) static STATS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 
+/// Per-frame GPU-chained unaligned CBV copy stats (swapped on each frame-rate line):
+/// - 0: GPU-chained CBV copies total
+/// - 1: GPU-chained CBV bytes
+/// - 2: from `FillSource::RootCbv`
+/// - 3: from `FillSource::TableCbv`
+pub(crate) static CBV_GPU_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
 /// Per-frame CPU fallback counts by [`FallbackReason`].
 pub(crate) static FALLBACKS: [AtomicU64; FallbackReason::COUNT] =
     [const { AtomicU64::new(0) }; FallbackReason::COUNT];
@@ -613,12 +852,14 @@ pub(crate) fn log_frame_line(frames: f64) {
         return;
     }
     let s: [f64; 10] = std::array::from_fn(|i| STATS[i].swap(0, Relaxed) as f64 / frames);
+    let cbv: [f64; 4] = std::array::from_fn(|i| CBV_GPU_STATS[i].swap(0, Relaxed) as f64 / frames);
     let f: [f64; FallbackReason::COUNT] =
         std::array::from_fn(|i| FALLBACKS[i].swap(0, Relaxed) as f64 / frames);
     let fb_total: f64 = f.iter().sum();
     tracing::info!(
         "GPU buffer copies per frame (VICTORY_GPU_COPIES=1): {:.1} ({:.1} KB; {:.1} gpu->gpu, {:.1} upload->gpu, \
-         {:.1} same-buf, {:.1} mirrored, {:.1} deferred-to-relay, {:.1} tex-src, {:.1} auto-dst, {:.1} reader-waits); \
+         {:.1} same-buf, {:.1} mirrored, {:.1} deferred-to-relay, {:.1} tex-src, {:.1} auto-dst, {:.1} reader-waits; \
+         cbv-gpu {:.1} [{:.1} KB: root {:.1}, table {:.1}]); \
          CPU fallbacks {:.1} (no-dst-shadow {:.1}, in-place {:.1}, too-large {:.1}, oob {:.1}, alloc {:.1})",
         s[0],
         s[1] / 1024.0,
@@ -630,6 +871,10 @@ pub(crate) fn log_frame_line(frames: f64) {
         s[7],
         s[8],
         s[9],
+        cbv[0],
+        cbv[1] / 1024.0,
+        cbv[2],
+        cbv[3],
         fb_total,
         f[FallbackReason::NoDstShadow as usize],
         f[FallbackReason::InPlace as usize],
@@ -1361,9 +1606,11 @@ mod tests {
             None
         );
 
-        // 8. Disjoint GPU copy from an uncompared WC card buffer marks dst unmirrored
-        //    so a subsequent same-sub reader waits while flights exist, yet still
-        //    terminates when written and inflight are empty.
+        // 8. Disjoint GPU copy from an uncompared WC card buffer cannot become
+        //    mirrored by draining unrelated flights in `written`, so a same-sub
+        //    reader must NOT spuriously drain all flights. An *in-flight* WC
+        //    GPU copy (already submitted in an earlier flight) DOES block until
+        //    that specific flight lands.
         let steps_wc = [
             AbstractStep::GpuCopy {
                 dst_shadow: 4,
@@ -1375,14 +1622,83 @@ mod tests {
             },
             AbstractStep::Fill { src: 0x5000_0100, len: 64 },
         ];
-        assert_eq!(
-            evaluate_steps(&heap_written, &[], &steps_wc, allow_all),
-            Some(BlockOutcome::GpuCopySameSubReader)
-        );
+        assert_eq!(evaluate_steps(&heap_written, &[], &steps_wc, allow_all), None);
         assert_eq!(evaluate_steps(&[], &[], &steps_wc, allow_all), None);
+        assert_eq!(
+            evaluate_steps(
+                &heap_written,
+                &[(4, 0x5000_0000, 0x5000_1000)],
+                &[AbstractStep::Fill { src: 0x5000_0100, len: 64 }],
+                allow_all,
+            ),
+            Some(BlockOutcome::GpuCopyInflightFill)
+        );
 
         // 9. Empty written + empty inflight ALWAYS returns None (termination guarantee for relay_wait).
         assert_eq!(evaluate_steps(&[], &[], &steps_after, |_, _| false), None);
+    }
+
+    #[test]
+    fn exact_range_overlap_and_active_dst_tracker_invariants() {
+        // Exact byte-range boundary checks: adjacent ranges do NOT overlap,
+        // 1-byte intersection at either edge DOES overlap.
+        let unmirrored = vec![(10usize, 0x14ed_edee0usize, 0x14ed_ee6e0usize)];
+        assert!(!touches_unmirrored(&unmirrored, 0x14ed_ed000, 0x14ed_edee0));
+        assert!(!touches_unmirrored(&unmirrored, 0x14ed_ee6e0, 0x14ed_ef000));
+        assert!(!touches_unmirrored(&unmirrored, 0x14ed_edee0, 0x14ed_edee0));
+        assert!(touches_unmirrored(&unmirrored, 0x14ed_ededf, 0x14ed_edee1));
+        assert!(touches_unmirrored(&unmirrored, 0x14ed_ee6df, 0x14ed_ee6e1));
+        assert!(touches_unmirrored(&unmirrored, 0x14ed_ec000, 0x14ed_fc000)); // 64 KiB root-CBV sweep
+
+        // ActiveDstTracker: same shadow hit, adjacent non-overlap miss,
+        // multi-shadow alias refusal, and TTL expiration.
+        let mut active = ActiveDstTracker::default();
+        active.record(100, 0x14ed_edee0, 0x14ed_ee6e0, 10);
+        assert_eq!(
+            active.match_for_shadow(100, 0x14ed_ed000, 0x14ed_edee0, 10),
+            ActiveDstMatch::None
+        );
+        assert_eq!(
+            active.match_for_shadow(100, 0x14ed_ee6e0, 0x14ed_ef000, 10),
+            ActiveDstMatch::None
+        );
+        assert_eq!(
+            active.match_for_shadow(100, 0x14ed_edee0, 0x14ed_ee6e0, 10),
+            ActiveDstMatch::SameShadow
+        );
+        assert_eq!(
+            active.match_for_shadow(100, 0x14ed_ecfa0, 0x14ed_ecfa0 + 65536, 12),
+            ActiveDstMatch::SameShadow
+        );
+        // Different shadow covering the same address -> AliasedOtherShadow (must not GPU-copy wrong shadow).
+        assert_eq!(
+            active.match_for_shadow(200, 0x14ed_edee0, 0x14ed_ee6e0, 12),
+            ActiveDstMatch::AliasedOtherShadow
+        );
+        // After ACTIVE_DST_TTL_FRAMES expires, entry no longer matches.
+        assert_eq!(
+            active.match_for_shadow(100, 0x14ed_edee0, 0x14ed_ee6e0, 10 + ACTIVE_DST_TTL_FRAMES + 1),
+            ActiveDstMatch::None
+        );
+        // Refreshing the entry keeps it live.
+        active.record(100, 0x14ed_edee0, 0x14ed_ee6e0, 25);
+        assert_eq!(
+            active.match_for_shadow(100, 0x14ed_edee0, 0x14ed_ee6e0, 26),
+            ActiveDstMatch::SameShadow
+        );
+
+        // Per-flight unblocking simulation (relay_exact): flight 1 wrote 0x5000..0x5800,
+        // flight 2 wrote 0x9000..0x9800. A fill reading 0x5000..0x5800 blocks while
+        // flight 1 is in flight and unblocks immediately when flight 1 lands, even
+        // though flight 2 is still in flight.
+        let both_flights = vec![(1, 0x5000, 0x5800), (2, 0x9000, 0x9800)];
+        let only_flight2 = vec![(2, 0x9000, 0x9800)];
+        let fill = [AbstractStep::Fill { src: 0x5000, len: 0x800 }];
+        assert_eq!(
+            evaluate_steps(&[], &both_flights, &fill, |_, _| true),
+            Some(BlockOutcome::GpuCopyInflightFill)
+        );
+        assert_eq!(evaluate_steps(&[], &only_flight2, &fill, |_, _| true), None);
     }
 
     #[test]

@@ -883,11 +883,14 @@ fn buffer_range(buffer: This, offset: u64, len: u64) -> Option<*mut u8> {
 /// Records a title buffer copy either on the GPU at its place in `list`
 /// (`VICTORY_GPU_COPIES=1`) or deferred to CPU submission (`defer_copy`).
 #[cfg(windows)]
-fn buffer_copy(list: &crate::host::HostList, to: *mut u8, from: *const u8, len: usize) {
+fn buffer_copy(this: This, list: &crate::host::HostList, to: *mut u8, from: *const u8, len: usize) {
     if len == 0 {
         return;
     }
     if list.gpu_copy(to as usize, from as usize, len) {
+        // Invalidate cached dynamic descriptor tables on this list so a later
+        // draw reusing the same table re-copies any GPU-chained CBV updated here.
+        with_state(this, |_, state| state.invalidate_fresh_tables());
         return;
     }
     list.defer_copy(to, from, len);
@@ -909,7 +912,7 @@ extern "system" fn copy_buffer_region(
         && let Some(from) = buffer_range(src, src_offset, len)
     {
         list.gather_close_reason(crate::segment_hazard::CloseReason::CopyOrWrite);
-        buffer_copy(list, to, from, len as usize);
+        buffer_copy(this, list, to, from, len as usize);
     }
     #[cfg(not(windows))]
     let _ = (this, dst, dst_offset, src, src_offset, len);
@@ -1014,7 +1017,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             crate::resource::buffer_bytes(src),
         ) {
             list.gather_close_reason(crate::segment_hazard::CloseReason::CopyOrWrite);
-            buffer_copy(list, to, from, a.min(b) as usize);
+            buffer_copy(this, list, to, from, a.min(b) as usize);
         }
     }
     #[cfg(not(windows))]
@@ -1540,6 +1543,7 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
         list.gather_close_reason(crate::segment_hazard::CloseReason::CopyOrWrite);
         let len = len as usize;
         if list.gpu_copy(dst as usize, src as usize, len) {
+            with_state(this, |_, state| state.invalidate_fresh_tables());
             return;
         }
         list.defer(move || {

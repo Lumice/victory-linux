@@ -434,6 +434,10 @@ impl State {
     /// slots out, and up to 4,900 draws a frame went without their tables.
     /// shortcut: a list the title runs a second time without a reset then
     /// reads slots others may have taken (logged once).
+    pub(crate) fn invalidate_fresh_tables(&mut self) {
+        self.fresh_tables.clear();
+    }
+
     pub(crate) fn tables_done(&mut self) {
         if self.tables_gone && self.dynamic.is_empty() {
             return;
@@ -674,6 +678,11 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
     if srv || gpu % 256 == 0 {
         shadow.refresh(list, address, len);
         return Some(gpu);
+    }
+    if let Some(cbv_gpu) =
+        list.gpu_cbv_copy(&shadow, address, len as usize, crate::gpu_copy::FillSource::RootCbv)
+    {
+        return Some(cbv_gpu);
     }
     let (gpu, to) = list.scratch(len)?;
     list.defer_fill(to, address as *const u8, len as usize, crate::gpu_copy::FillSource::RootCbv);
@@ -3382,6 +3391,17 @@ impl State {
                         {
                             shadow.refresh(list, address, u64::from(aligned_size));
                             host.constant_at(index, shadow.gpu(address), size);
+                        } else if aligned_size > 0
+                            && aligned_size <= 65536
+                            && let Some(shadow) = crate::shadow::peek(address, u64::from(size))
+                            && let Some(gpu) = list.gpu_cbv_copy(
+                                &shadow,
+                                address,
+                                size as usize,
+                                crate::gpu_copy::FillSource::TableCbv,
+                            )
+                        {
+                            host.constant_at(index, gpu, size);
                         } else {
                             let Some((gpu, to)) = list.scratch(u64::from(size)) else {
                                 host.make_null(index);
