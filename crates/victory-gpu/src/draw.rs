@@ -2893,17 +2893,45 @@ impl State {
     /// views are excluded per `Victory-NV-Lite f84e6bb2` and `victory-nvidia`
     /// `d226814d`/`bda6e597`).
     fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
-        use crate::ambient::{AIR, DEPTH, LIGHT, RADIANCE, Role, STENCIL, TRUE_DEPTH, Views};
+        use crate::ambient::{
+            AIR, DEPTH, LIGHT, MISS_ALPHA, MISS_DEPTH, MISS_LIGHT, MISS_OPAQUE, MissNote, RADIANCE, Role,
+            STENCIL, TRUE_DEPTH, Views,
+        };
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
         };
+        if role == Role::Miss && !crate::ambient::specular_on() {
+            return false;
+        }
+        // Which surface layer `CS_RayMiss` runs on (first root constant):
+        // opaque by default, alpha only with `VICTORY_AMBIENT_SPECULAR_ALPHA=1`,
+        // water (2) left as the title had it (`victory-nvidia 2db59d48`, `9f6fb779`).
+        let layer = match role {
+            Role::Miss => t
+                .used
+                .iter()
+                .find(|u| u.root == RootType::Constants)
+                .and_then(|u| match self.roots_ref(true).get(usize::from(u.slot)) {
+                    Some(Root::Constants(c)) => c.first().copied(),
+                    _ => None,
+                })
+                .unwrap_or(u32::MAX),
+            _ => 0,
+        };
+        if role == Role::Miss
+            && !(layer == MISS_OPAQUE || (crate::ambient::specular_alpha() && layer == MISS_ALPHA))
+        {
+            crate::ambient::note_miss(MissNote::Water);
+            return false;
+        }
         let Some(heap) = (self.heaps[0] != 0)
             .then(|| crate::descriptor::heap(self.heaps[0] as This).host())
             .flatten()
         else {
             return false;
         };
-        let resolve_placed = crate::ambient::true_depth() || crate::ambient::needs_stencil();
+        let resolve_placed =
+            role == Role::Miss || crate::ambient::true_depth() || crate::ambient::needs_stencil();
         let view_at = |(slot, offset): (u8, u32)| {
             let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
                 return None;
@@ -2953,21 +2981,92 @@ impl State {
                         | DXGI_FORMAT_D24_UNORM_S8_UINT
                 )
         };
+        let miss_depth_like = |d: &D3D12_RESOURCE_DESC, (w, h): (u64, u32)| {
+            use windows::Win32::Graphics::Dxgi::Common::{
+                DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_R32_FLOAT,
+                DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32G8X24_TYPELESS,
+            };
+            d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                && matches!(
+                    d.Format,
+                    DXGI_FORMAT_R32_TYPELESS
+                        | DXGI_FORMAT_R32_FLOAT
+                        | DXGI_FORMAT_D32_FLOAT
+                        | DXGI_FORMAT_R32G8X24_TYPELESS
+                        | DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+                )
+                && d.Width.abs_diff(w * 2) <= 1
+                && u64::from(d.Height).abs_diff(u64::from(h) * 2) <= 1
+        };
+        let scan = |kind: ResourceType, fits: &dyn Fn(&D3D12_RESOURCE_DESC) -> bool| {
+            t.used
+                .iter()
+                .filter(|u| u.kind == kind && u.root == RootType::Table)
+                .filter(|u| kind != ResourceType::Srv || !stencil_at((u.slot, u.table_offset_dwords)))
+                .filter_map(|u| entry(kind, (u.slot, u.table_offset_dwords)))
+                .find(|(desc, _)| fits(desc))
+        };
         let at = match role {
             Role::Resolve => LIGHT,
             Role::Radiance => RADIANCE,
             Role::Air => AIR,
+            Role::Miss => MISS_LIGHT,
         };
-        let Some((of, image)) = entry(ResourceType::Uav, at) else {
+        let image = match role {
+            Role::Miss => entry(ResourceType::Uav, at).or_else(|| {
+                scan(ResourceType::Uav, &|d| {
+                    d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Format.0 == 26
+                })
+            }),
+            _ => entry(ResourceType::Uav, at),
+        };
+        let log_missing_miss = || {
+            crate::ambient::note_miss(MissNote::NotReady);
+            static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            if seen.len() < 16 && !seen.contains(&p.name) {
+                seen.push(p.name.clone());
+                let held: Vec<String> = t
+                    .used
+                    .iter()
+                    .filter(|u| u.root == RootType::Table && matches!(u.kind, ResourceType::Uav | ResourceType::Srv))
+                    .map(|u| {
+                        let at = (u.slot, u.table_offset_dwords);
+                        match entry(u.kind, at) {
+                            Some((d, _)) => format!(
+                                "{:?}{:?} {}x{} f{} dim{}{}",
+                                u.kind,
+                                at,
+                                d.Width,
+                                d.Height,
+                                d.Format.0,
+                                d.Dimension.0,
+                                if stencil_at(at) { " stencil" } else { "" }
+                            ),
+                            None => format!("{:?}{:?} -", u.kind, at),
+                        }
+                    })
+                    .collect();
+                tracing::info!(
+                    program = %p.name,
+                    tables = %held.join("; "),
+                    "reflections stand-in: a miss program whose rays' image or depth was not found"
+                );
+            }
+        };
+        let Some((of, image)) = image else {
             once!(?role, "no stand-in for the indirect light: missing image UAV");
+            if role == Role::Miss {
+                log_missing_miss();
+            }
             return false;
         };
-        let depth = match role {
+        let (depth, depth_size) = match role {
             Role::Resolve => {
                 let found = if crate::ambient::true_depth() {
                     let usual = if stencil_at(DEPTH) {
-                        static STENCIL: AtomicU64 = AtomicU64::new(0);
-                        if STENCIL.fetch_add(1, Ordering::Relaxed) == 0 {
+                        static STENCIL_ONCE: AtomicU64 = AtomicU64::new(0);
+                        if STENCIL_ONCE.fetch_add(1, Ordering::Relaxed) == 0 {
                             tracing::info!(
                                 ?role,
                                 at = ?DEPTH,
@@ -2986,14 +3085,7 @@ impl State {
                                 .flatten()
                                 .filter(|(d, _)| depth_like(d) && (d.Width, d.Height) == (of.Width, of.Height))
                         })
-                        .or_else(|| {
-                            t.used
-                                .iter()
-                                .filter(|u| u.kind == ResourceType::Srv && u.root == RootType::Table)
-                                .filter(|u| !stencil_at((u.slot, u.table_offset_dwords)))
-                                .filter_map(|u| entry(ResourceType::Srv, (u.slot, u.table_offset_dwords)))
-                                .find(|(d, _)| depth_like(d) && (d.Width, d.Height) == (of.Width, of.Height))
-                        })
+                        .or_else(|| scan(ResourceType::Srv, &|d| depth_like(d) && (d.Width, d.Height) == (of.Width, of.Height)))
                 } else {
                     entry(ResourceType::Srv, DEPTH)
                 };
@@ -3005,9 +3097,23 @@ impl State {
                     once!(?role, "no stand-in for the indirect light: depth dimensions differ");
                     return false;
                 }
-                Some(depth)
+                (Some(depth), [seen.Width as u32, seen.Height])
             }
-            Role::Radiance | Role::Air => None,
+            Role::Miss => {
+                let half = (of.Width, of.Height);
+                let found = (!stencil_at(MISS_DEPTH))
+                    .then(|| entry(ResourceType::Srv, MISS_DEPTH))
+                    .flatten()
+                    .filter(|(d, _)| miss_depth_like(d, half))
+                    .or_else(|| scan(ResourceType::Srv, &|d| miss_depth_like(d, half)));
+                let Some((seen, depth)) = found else {
+                    once!(?role, "no stand-in for the indirect light: missing miss depth SRV");
+                    log_missing_miss();
+                    return false;
+                };
+                (Some(depth), [seen.Width as u32, seen.Height])
+            }
+            Role::Radiance | Role::Air => (None, [of.Width as u32, of.Height]),
         };
         let stencil = match role {
             Role::Resolve if crate::ambient::needs_stencil() => {
@@ -3026,6 +3132,14 @@ impl State {
                     })
                     .map(|(_, handle)| handle)
             }
+            Role::Miss if crate::ambient::needs_stencil() => t
+                .used
+                .iter()
+                .filter(|u| u.kind == ResourceType::Srv && u.root == RootType::Table)
+                .filter(|u| stencil_at((u.slot, u.table_offset_dwords)))
+                .filter_map(|u| entry(ResourceType::Srv, (u.slot, u.table_offset_dwords)))
+                .find(|(d, _)| d.Width == u64::from(depth_size[0]) && d.Height == depth_size[1])
+                .map(|(_, handle)| handle),
             _ => None,
         };
         // (R32_UINT holding R9G9B9E5; R11G11B10_FLOAT.)
@@ -3033,9 +3147,12 @@ impl State {
         let volume = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
         if of.Format.0 != format || volume != (role == Role::Air) {
             once!(?role, format = of.Format.0, "no stand-in for the indirect light: another image");
+            if role == Role::Miss {
+                log_missing_miss();
+            }
             return false;
         }
-        crate::ambient::after(
+        let ran = crate::ambient::after(
             list,
             role,
             &Views {
@@ -3044,8 +3161,13 @@ impl State {
                 stencil,
                 size: [of.Width as u32, of.Height],
                 slices: u32::from(of.DepthOrArraySize),
+                depth_size,
             },
-        )
+        );
+        if ran && role == Role::Miss {
+            crate::ambient::note_miss(MissNote::Ran(layer));
+        }
+        ran
     }
 
     /// What a draw or dispatch runs, for the device-removed report
