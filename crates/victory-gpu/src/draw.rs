@@ -5269,6 +5269,12 @@ impl State {
         list.note_op(|| {
             self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
         });
+        // The count is the title's buffer, written by the title's own pass and
+        // never moved to `INDIRECT_ARGUMENT`: read as an indirect argument
+        // after those writes (TuxBox PR #298 / #337).
+        if counter.is_some() {
+            list.indirect_count_barrier();
+        }
         if kind == MESH {
             self.mesh_scissor(list, true);
         }

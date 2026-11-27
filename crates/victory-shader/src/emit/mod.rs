@@ -765,6 +765,48 @@ pub fn shader_quad_read() -> bool {
     })
 }
 
+/// Console thread ids in two-by-two blocks for compute programs that take
+/// implicit derivatives (`VICTORY_SHADER_DERIV_QUADS=1`, off by default).
+///
+/// A compute group that samples with an implicit level of detail and has
+/// rows (even width and height) is laid out two by two: console lanes 4k to
+/// 4k+3 are one 2x2 block of a row pair, blocks running left to right
+/// (TuxBox PR #325 measured this on RADV and NVIDIA for D3D12 derivative
+/// groups; for the console it is inferred: `CS_DenoiseSpatial` and the
+/// `CS_RTShadowTrace32*` family take raw VGPR0/1 as pixel coordinates, enter
+/// whole-quad mode and read quad partners with DPP `quad_perm`, which only
+/// gives pixel neighbours in that layout). Our host never declares compute
+/// derivatives, so its lanes stay row-major and TuxBox's host-side fix does
+/// not apply; where the program reads other lanes, though, the thread id we
+/// hand it is relabelled from its console lane, row by row. With this
+/// switch that relabelling follows the block layout instead, so quad
+/// partners are pixel neighbours as on the console. Changes nothing for
+/// programs without lane code, without implicit derivatives or with one row.
+///
+/// Part of the translation: `build.rs` hashes `VICTORY_SHADER_DERIV_QUADS`
+/// into [`translation_fingerprint`].
+pub fn shader_deriv_quads() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_DERIV_QUADS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SHADER_DERIV_QUADS").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_DERIV_QUADS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_shader_deriv_quads<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let prev = TEST_DERIV_QUADS.replace(Some(on));
+    let r = f();
+    TEST_DERIV_QUADS.set(prev);
+    r
+}
+
 #[cfg(test)]
 thread_local! {
     static TEST_QUAD_READ: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };

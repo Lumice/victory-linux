@@ -268,6 +268,10 @@ struct Lower<'a> {
     /// Compute code that reads other lanes: thread ids follow the host
     /// lanes, so lane n is console lane n.
     console_lanes: bool,
+    /// With `console_lanes`, a group that takes implicit derivatives and has rows
+    /// (`VICTORY_SHADER_DERIV_QUADS=1`): its console group size; the thread id is
+    /// relabelled from the console lane in two-by-two blocks ([`block_thread`]).
+    deriv_blocks: Option<[u32; 3]>,
     /// Mesh: the thread index in the group (made in the entry block).
     flat: Option<V>,
     /// 64-bit float wave sums made (their two dwords), by the terms' dwords, mask and the
@@ -1063,6 +1067,40 @@ fn lds_flag_region(p: &Program, st: &Structured, blocks: &[usize]) -> bool {
         );
     }
     leaks.is_empty()
+}
+
+/// Whether an image instruction takes implicit derivatives on the console: the
+/// sample family without an explicit level or gradients (`_l`, `_lz`, `_d`, `_cd`),
+/// and `image_get_lod`. Gathers are left out (HLSL's `Gather` reads the top level).
+fn implicit_derivative(name: &str) -> bool {
+    if name == "image_get_lod" {
+        return true;
+    }
+    let Some(rest) = name.strip_prefix("image_sample") else {
+        return false;
+    };
+    rest.split('_')
+        .filter(|p| !p.is_empty())
+        .all(|p| !matches!(p, "l" | "lz" | "d" | "cd"))
+}
+
+/// The console group size when a compute group taking implicit derivatives (`takes`) is
+/// laid out in two-by-two blocks: it has rows (or layers) and an even width and height
+/// (TuxBox PR #325's condition).
+fn derivative_blocks([x, y, z]: [u32; 3], takes: bool) -> Option<[u32; 3]> {
+    (takes && (y > 1 || z > 1) && x % 2 == 0 && y % 2 == 0).then_some([x, y, z])
+}
+
+/// The thread (x, y, z) at console lane order `l` of a group `[x, y, _]` laid out in
+/// two-by-two blocks: lanes 4k..4k+3 are one block of a row pair, (0,0) (1,0) (0,1)
+/// (1,1), blocks left to right, then row pairs, then layers. The inverse of TuxBox's
+/// `((z * (Y/2) + y/2) * (X/2) + x/2) * 4 + (y & 1) * 2 + (x & 1)`; what
+/// `Lower::thread_component` emits.
+#[cfg_attr(not(test), allow(dead_code))]
+fn block_thread(l: u32, [x, y, _]: [u32; 3]) -> [u32; 3] {
+    let (hx, hy) = (x / 2, y / 2);
+    let q = l >> 2;
+    [(q % hx) << 1 | (l & 1), ((q / hx) % hy) << 1 | ((l >> 1) & 1), q / (hx * hy)]
 }
 
 /// Masks held as numbers or constant lane sets in guards or lane branches: the lane tests its
@@ -4016,6 +4054,14 @@ impl<'a> Lower<'a> {
         } else {
             None
         };
+        // A derivative-taking group with rows numbers its console lanes in 2x2 blocks
+        // (`VICTORY_SHADER_DERIV_QUADS`); only the relabelled thread id sees that.
+        let deriv_blocks = match x.native.io {
+            StageIo::Cs(cs) if console_lanes && super::shader_deriv_quads() => {
+                derivative_blocks(cs.threads, insts().any(|i| implicit_derivative(i.name())))
+            }
+            _ => None,
+        };
         let idiom = super::shader_idiom();
         let ieee_mode = x.ieee_mode || insts().any(sets_mode_ieee);
         s.m.strict_float = ieee_mode;
@@ -4094,6 +4140,7 @@ impl<'a> Lower<'a> {
             uav_barriers,
             src0: None,
             console_lanes,
+            deriv_blocks,
             split_lds,
             split_lds_barriers,
             lds_meet,
@@ -7585,15 +7632,7 @@ impl<'a> Lower<'a> {
         if self.halves.is_some() || self.twin.is_some() {
             let f = self.console_thread();
             self.s.flags |= flags::WAVE_OPS;
-            let (xk, yk, xy) = (self.s.m.i32(x), self.s.m.i32(y), self.s.m.i32(x * y));
-            return Val::I32(match c {
-                0 => self.s.m.bin(e, Bin::URem, f, xk),
-                1 => {
-                    let t = self.s.m.bin(e, Bin::UDiv, f, xk);
-                    self.s.m.bin(e, Bin::URem, t, yk)
-                }
-                _ => self.s.m.bin(e, Bin::UDiv, f, xy),
-            });
+            return Val::I32(self.thread_component(f, c, [x, y]));
         }
         let flat = self.s.op(
             e,
@@ -7617,15 +7656,52 @@ impl<'a> Lower<'a> {
         let lane = self.lane_index();
         let f = self.s.m.bin(e, Bin::Add, base, lane);
         self.s.flags |= flags::WAVE_OPS;
-        let (xk, yk, xy) = (self.s.m.i32(x), self.s.m.i32(y), self.s.m.i32(x * y));
-        Val::I32(match c {
-            0 => self.s.m.bin(e, Bin::URem, f, xk),
-            1 => {
-                let t = self.s.m.bin(e, Bin::UDiv, f, xk);
-                self.s.m.bin(e, Bin::URem, t, yk)
+        Val::I32(self.thread_component(f, c, [x, y]))
+    }
+
+    /// Component `c` of the console thread whose index in the group (its console lane
+    /// order) is `f`, in a group `x` by `y` by any: row by row, or with `deriv_blocks` in
+    /// two-by-two blocks of a row pair ([`block_thread`], which this mirrors).
+    fn thread_component(&mut self, f: V, c: u8, [x, y]: [u32; 2]) -> V {
+        let e = self.s.entry;
+        if self.deriv_blocks.is_none() {
+            let (xk, yk, xy) = (self.s.m.i32(x), self.s.m.i32(y), self.s.m.i32(x * y));
+            return match c {
+                0 => self.s.m.bin(e, Bin::URem, f, xk),
+                1 => {
+                    let t = self.s.m.bin(e, Bin::UDiv, f, xk);
+                    self.s.m.bin(e, Bin::URem, t, yk)
+                }
+                _ => self.s.m.bin(e, Bin::UDiv, f, xy),
+            };
+        }
+        let (hx, hy) = (x / 2, y / 2);
+        let two = self.s.m.i32(2);
+        let q = self.s.m.bin(e, Bin::LShr, f, two);
+        match c {
+            0 => {
+                let hxk = self.s.m.i32(hx);
+                let bx = self.s.m.bin(e, Bin::URem, q, hxk);
+                let one = self.s.m.i32(1);
+                let bx = self.s.m.bin(e, Bin::Shl, bx, one);
+                let w = self.s.m.bin(e, Bin::And, f, one);
+                self.s.m.bin(e, Bin::Or, bx, w)
             }
-            _ => self.s.m.bin(e, Bin::UDiv, f, xy),
-        })
+            1 => {
+                let (hxk, hyk) = (self.s.m.i32(hx), self.s.m.i32(hy));
+                let t = self.s.m.bin(e, Bin::UDiv, q, hxk);
+                let by = self.s.m.bin(e, Bin::URem, t, hyk);
+                let one = self.s.m.i32(1);
+                let by = self.s.m.bin(e, Bin::Shl, by, one);
+                let w = self.s.m.bin(e, Bin::LShr, f, one);
+                let w = self.s.m.bin(e, Bin::And, w, one);
+                self.s.m.bin(e, Bin::Or, by, w)
+            }
+            _ => {
+                let k = self.s.m.i32(hx * hy);
+                self.s.m.bin(e, Bin::UDiv, q, k)
+            }
+        }
     }
 
     /// Mesh: the counts and the primitives no lane exports. The console's
@@ -17636,6 +17712,138 @@ mod tests {
                 env!("VICTORY_SHADER_SWITCHES").split(',').any(|s| s == sw),
                 "{sw} must be in VICTORY_SHADER_SWITCHES"
             );
+        }
+    }
+
+    #[test]
+    fn deriv_quads_switch_is_hashed_into_fingerprint() {
+        assert!(
+            env!("VICTORY_SHADER_SWITCHES").split(',').any(|s| s == "VICTORY_SHADER_DERIV_QUADS"),
+            "VICTORY_SHADER_DERIV_QUADS must be in VICTORY_SHADER_SWITCHES"
+        );
+    }
+
+    #[test]
+    fn implicit_derivative_names() {
+        for n in [
+            "image_sample",
+            "image_sample_o",
+            "image_sample_cl",
+            "image_sample_b",
+            "image_sample_b_cl",
+            "image_sample_c",
+            "image_sample_c_o",
+            "image_sample_c_b",
+            "image_get_lod",
+        ] {
+            assert!(super::implicit_derivative(n), "{n} takes implicit derivatives");
+        }
+        for n in [
+            "image_sample_l",
+            "image_sample_lz",
+            "image_sample_lz_o",
+            "image_sample_c_lz",
+            "image_sample_d",
+            "image_sample_d_cl",
+            "image_sample_cd",
+            "image_sample_c_d_o",
+            "image_gather4",
+            "image_gather4_lz",
+            "image_load",
+            "buffer_load_dword",
+        ] {
+            assert!(!super::implicit_derivative(n), "{n} takes no implicit derivatives");
+        }
+    }
+
+    #[test]
+    fn derivative_blocks_need_rows_and_even_sides() {
+        use super::derivative_blocks as b;
+        assert_eq!(b([8, 4, 1], true), Some([8, 4, 1]));
+        assert_eq!(b([4, 4, 2], true), Some([4, 4, 2]));
+        assert_eq!(b([8, 8, 1], true), Some([8, 8, 1]));
+        assert_eq!(b([8, 4, 1], false), None, "no implicit derivatives");
+        assert_eq!(b([64, 1, 1], true), None, "one row keeps row order");
+        assert_eq!(b([6, 3, 1], true), None, "odd height");
+        assert_eq!(b([5, 4, 1], true), None, "odd width");
+        assert_eq!(b([4, 1, 2], true), None, "one row per layer");
+    }
+
+    /// Two-by-two blocks: a bijection of the group, the inverse of TuxBox PR #325's
+    /// lane formula, and quads whose lane partners (`quad_perm` [1,0,3,2] / [2,3,0,1])
+    /// are the horizontal / vertical pixel neighbours.
+    #[test]
+    fn block_thread_is_the_two_by_two_layout() {
+        for g in [[8u32, 4, 1], [4, 4, 2], [8, 8, 1], [16, 2, 1], [4, 8, 1], [32, 32, 1], [4, 4, 4]] {
+            let n = g[0] * g[1] * g[2];
+            let mut seen = std::collections::HashSet::new();
+            for l in 0..n {
+                let [x, y, z] = super::block_thread(l, g);
+                assert!(x < g[0] && y < g[1] && z < g[2], "{g:?} lane {l} -> {x},{y},{z}");
+                assert!(seen.insert((x, y, z)), "{g:?}: lane {l} repeats {x},{y},{z}");
+                let tux = ((z * (g[1] / 2) + y / 2) * (g[0] / 2) + x / 2) * 4 + (y & 1) * 2 + (x & 1);
+                assert_eq!(tux, l, "{g:?}: TuxBox numbers {x},{y},{z} as {tux}, not {l}");
+                let [hx, hy, hz] = super::block_thread(l ^ 1, g);
+                assert_eq!((hx ^ 1, hy, hz), (x, y, z), "horizontal partner");
+                let [vx, vy, vz] = super::block_thread(l ^ 2, g);
+                assert_eq!((vx, vy ^ 1, vz), (x, y, z), "vertical partner");
+            }
+        }
+        assert_eq!(
+            (0..4).map(|l| super::block_thread(l, [8, 4, 1])).collect::<Vec<_>>(),
+            vec![[0, 0, 0], [1, 0, 0], [0, 1, 0], [1, 1, 0]]
+        );
+        assert_eq!(super::block_thread(4, [8, 4, 1]), [2, 0, 0]);
+        assert_eq!(super::block_thread(16, [8, 4, 1]), [0, 2, 0]);
+    }
+
+    /// The switch leaves a compute program without implicit derivatives as it was,
+    /// thread ids read with lane code included.
+    #[test]
+    fn deriv_quads_leaves_programs_without_derivatives_alone() {
+        let words = [
+            0xD765_0001u32,
+            0x0001_00C1, // v_mbcnt_lo_u32_b32 v1, -1, 0
+            0x4A04_0300, // v_add_nc_u32 v2, v0, v1
+            0x7E00_0502, // v_readfirstlane_b32 s0, v2
+            S_ENDPGM,
+        ];
+        let lower_cs = |on: bool| {
+            let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64: false,
+                vgprs: 8,
+                layout: vec![],
+                used: vec![],
+                io: StageIo::Cs(ComputeIo { rsrc2: 0, threads: [8, 4, 1] }),
+                code,
+            };
+            let p = ir::build(&native.code, false, native.vgprs).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+            let io = io::raise(&p, &native).unwrap();
+            let prev = super::TEST_HOST_WAVE.replace(Some(32));
+            let r = crate::emit::with_shader_deriv_quads(on, || {
+                lower(&Parts {
+                    native: &native,
+                    p: &p,
+                    st: &st,
+                    io: &io,
+                    res: &res,
+                    inputs: vec![],
+                    outputs: vec![],
+                    prims: vec![],
+                    mesh_stride: 0,
+                    ieee_mode: false,
+                })
+            });
+            super::TEST_HOST_WAVE.set(prev);
+            r
+        };
+        match (lower_cs(false), lower_cs(true)) {
+            (Ok(off), Ok(on)) => assert_eq!(off.dxil, on.dxil),
+            (off, on) => assert_eq!(off.is_ok(), on.is_ok(), "same outcome either way"),
         }
     }
 
