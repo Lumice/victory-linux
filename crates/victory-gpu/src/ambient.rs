@@ -342,6 +342,7 @@ fn scrub_violet() -> bool {
 /// Pure model of the violet/magenta stale-probe garbage filter in `raise`
 /// (`victory-nvidia 826ba150`). Sky light keeps green > 0.4 * blue and sunsets
 /// keep blue low, so neither is dropped.
+#[cfg(test)]
 fn is_violet_probe_garbage([r, g, b]: [f32; 3]) -> bool {
     let magenta = g < 0.5 * r.min(b) && r.max(b) > 0.02;
     let blue_violet = b > 2.5 * g && b > r && b > 0.02;
@@ -518,6 +519,7 @@ pub(crate) fn needs_stencil() -> bool {
 
 /// Pure model of `hold_history` (`Role::History`, after `CS_UpdateHistory`).
 /// Returns `(output_rgb, should_write)`.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn hold_history_pixel(
     was_raw: [f32; 3],
@@ -570,6 +572,7 @@ fn hold_history_pixel(
 /// Pure model of `reflect_light` (`Role::Miss`): replaces sky-cube glare with
 /// the directional + room-keyed estimate indoors, and optionally preserves
 /// sanitized sky-cube reflections outdoors when `spec.room` is true.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn specular_miss_resolve(
     was_sky: [f32; 3],
@@ -635,6 +638,7 @@ fn specular_miss_resolve(
 }
 
 /// Pure model of the temporally stable room RGB update in `inside_share`.
+#[cfg(test)]
 fn update_room_rgb(
     was: [f32; 3],
     was_valid: bool,
@@ -667,6 +671,7 @@ fn update_room_rgb(
 
 /// Pure model of `room_floor_hue` in HLSL: gently pulls warm-white floor tint
 /// 30% toward the room's clamped normalized hue.
+#[cfg(test)]
 fn room_floor_hue(room_ref: [f32; 3], hold_decay: f32) -> [f32; 3] {
     let base = [1.0f32, 0.98, 0.94];
     let rl = luma(room_ref);
@@ -692,6 +697,7 @@ fn room_floor_hue(room_ref: [f32; 3], hold_decay: f32) -> [f32; 3] {
 /// Pure model of `lift_to_floor` in HLSL: smooth, hue-preserving floor lift
 /// that is C0-continuous at `luma(found) == luma(floor_light)` and equals
 /// `floor_light` when `found == 0`.
+#[cfg(test)]
 fn lift_to_floor(found: [f32; 3], floor_light: [f32; 3]) -> [f32; 3] {
     let lf = luma(found);
     let ll = luma(floor_light);
@@ -710,6 +716,7 @@ fn lift_to_floor(found: [f32; 3], floor_light: [f32; 3]) -> [f32; 3] {
 }
 
 /// Pure model of `raise`'s room-keyed ambient estimate at one pixel.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn room_keyed_estimate(
     dir_found: [f32; 3],
@@ -764,6 +771,7 @@ fn luma([r, g, b]: [f32; 3]) -> f32 {
 
 /// Pure model of `keep`'s luminance compression: soft shoulder when
 /// `shoulder > 0`, else linear clamp above `lamps`.
+#[cfg(test)]
 fn compress_radiance([r, g, b]: [f32; 3], shoulder_luma: f32, lamps: f32) -> [f32; 3] {
     let r = if r.is_finite() { r.max(0.0) } else { 0.0 };
     let g = if g.is_finite() { g.max(0.0) } else { 0.0 };
@@ -779,6 +787,7 @@ fn compress_radiance([r, g, b]: [f32; 3], shoulder_luma: f32, lamps: f32) -> [f3
 
 /// Pure model of `f84e6bb2`'s per-channel `clear_air` NaN/Inf scrub + cap.
 /// Returns `(output_rgb, should_write)`.
+#[cfg(test)]
 fn clean_air_voxel(raw: [f32; 3], cap: f32) -> ([f32; 3], bool) {
     let cap = if cap.is_finite() && cap >= 0.0 { cap } else { 0.0 };
     let bad = raw.iter().any(|v| !v.is_finite());
@@ -800,6 +809,7 @@ fn clean_air_voxel(raw: [f32; 3], cap: f32) -> ([f32; 3], bool) {
 
 /// Pure model of `raise`'s `most` cap (`clean=true` matches `f84e6bb2`: exact
 /// replacement at `most <= 1.0` and per-channel `min(was, found * most)` above).
+#[cfg(test)]
 fn apply_most_cap(was: [f32; 3], found: [f32; 3], most: f32, clean_mode: bool) -> [f32; 3] {
     if clean_mode && most <= 1.0 {
         return found;
@@ -2048,29 +2058,42 @@ mod tests {
 
     /// With `VICTORY_AMBIENT_ONCE=1`, `keep` records observed raw luminance in
     /// `cells[i].a` so `VICTORY_AMBIENT_KEY` sees actual room brightness and
-    /// reaches negative-feedback equilibrium instead of pinning at `most_gain`.
+    /// settles at the closed-form fixed point `sqrt(albedo * least * key)`
+    /// instead of pinning at `most_gain`.
     #[test]
     fn key_with_once_reaches_equilibrium_instead_of_pinning_gain() {
-        let mut light = 0.02f32;
-        let mut share = 1.0f32;
-        let mut slow_obs = 0.02f32;
-        let mut slow_once = 0.02f32;
         let (key, most_gain, least, albedo, direct) = (0.18f32, 6.0f32, 0.08f32, 0.5f32, 0.02f32);
-        let mut gain = 1.0f32;
-        for _ in 0..400 {
-            let observed = albedo * light;
-            let one_bounce = observed * share;
-            slow_obs = slow_obs + (observed - slow_obs) * 0.04;
-            slow_once = slow_once + (one_bounce - slow_once) * 0.04;
-            gain = key_gain(key, most_gain, slow_obs);
-            let floor = least * gain;
-            let est = 0.8 * slow_once;
-            light = direct.max(est.max(floor));
-            share = (direct / light.max(1e-6)).clamp(0.0, 1.0);
-        }
-        // Observed room radiance settles near key=0.18 with gain strictly below most_gain=6.0.
-        assert!(gain > 1.5 && gain < most_gain - 0.5, "gain={gain}, slow_obs={slow_obs}");
-        assert!((slow_obs - key).abs() < 0.03, "slow_obs={slow_obs}, expected ~{key}");
+        let run_sim = |use_raw_luma: bool| -> (f32, f32) {
+            let mut light = direct;
+            let mut share = 1.0f32;
+            let mut slow_obs = direct;
+            let mut slow_once = direct;
+            let mut gain = 1.0f32;
+            for _ in 0..500 {
+                let observed = albedo * light;
+                let one_bounce = observed * share;
+                slow_obs += (observed - slow_obs) * 0.04;
+                slow_once += (one_bounce - slow_once) * 0.04;
+                let measured = if use_raw_luma { slow_obs } else { slow_once };
+                gain = key_gain(key, most_gain, measured);
+                let floor = least * gain;
+                let est = 0.8 * slow_once;
+                light = direct.max(est.max(floor));
+                share = (direct / light.max(1e-6)).clamp(0.0, 1.0);
+            }
+            (slow_obs, gain)
+        };
+        let (slow_obs, gain) = run_sim(true);
+        let expected_obs = (albedo * least * key).sqrt();
+        let expected_gain = key / expected_obs;
+        assert!((slow_obs - expected_obs).abs() < 1e-3, "slow_obs={slow_obs}, expected={expected_obs}");
+        assert!((gain - expected_gain).abs() < 1e-2, "gain={gain}, expected={expected_gain}");
+        assert!(gain > 1.5 && gain < most_gain - 1.0, "gain={gain}");
+
+        // Without raw-luma tracking (`cells[i].a`), `once=1` strips added light
+        // from the key meter and pins gain at `most_gain` (over-bright blowout).
+        let (_obs_bug, pinned_gain) = run_sim(false);
+        assert_eq!(pinned_gain, most_gain);
     }
 
     #[test]
