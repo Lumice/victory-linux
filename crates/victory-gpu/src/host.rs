@@ -154,23 +154,7 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
 /// scaled down under VRAM pressure. Never returns less than 1,000 ms so
 /// handles not yet recorded into a list or slot remain protected.
 pub(crate) fn vram_idle_ms(video_memory: Option<[u64; 4]>) -> u64 {
-    const NORMAL_MS: u64 = 5_000;
-    const MODERATE_MS: u64 = 2_500;
-    const HIGH_MS: u64 = 1_000;
-    let Some([budget, used, ..]) = video_memory else {
-        return NORMAL_MS;
-    };
-    if budget == 0 {
-        return NORMAL_MS;
-    }
-    let used_pct = (u128::from(used) * 100) / u128::from(budget);
-    if used_pct >= 85 {
-        HIGH_MS
-    } else if used_pct >= 75 {
-        MODERATE_MS
-    } else {
-        NORMAL_MS
-    }
+    crate::vram_sweep::legacy_vram_idle_ms(video_memory)
 }
 
 /// Effective idle timeout (in milliseconds) for system-RAM caches (staging
@@ -11684,6 +11668,32 @@ impl Meter {
                     s[5],
                     s[6],
                     s[7],
+                );
+            }
+            if crate::vram_sweep::enabled()
+                || crate::vram_sweep::STANDIN_STATS[0].load(Ordering::Relaxed)
+                    + crate::vram_sweep::STANDIN_STATS[1].load(Ordering::Relaxed)
+                    > 0
+            {
+                let sw = crate::vram_sweep::SWEEP_STATS
+                    .each_ref()
+                    .map(|c| c.load(Ordering::Relaxed));
+                let st = crate::vram_sweep::STANDIN_STATS
+                    .each_ref()
+                    .map(|c| c.load(Ordering::Relaxed));
+                tracing::info!(
+                    "vram-aware texture sweep (VICTORY_SWEEP_FREE_MB={}, VICTORY_VRAM_IDLE_MS={}), since the start: \
+                     {} sweeps skipped idle (headroom ok), {} sweeps ran idle; evicted {} unmapped, {} idle ({} MiB); \
+                     stand-ins kept non-null on unmake {}, held {}",
+                    crate::vram_sweep::sweep_free_mb(),
+                    crate::vram_sweep::vram_idle_ms_override(),
+                    sw[0],
+                    sw[1],
+                    sw[2],
+                    sw[3],
+                    sw[4] >> 20,
+                    st[0],
+                    st[1],
                 );
             }
             tracing::info!(

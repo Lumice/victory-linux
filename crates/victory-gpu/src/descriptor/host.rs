@@ -1823,9 +1823,32 @@ impl HostHeap {
         textures.later(index, write, frame, most);
     }
 
-    /// See [`TextureQueue::hold`].
-    pub(crate) fn texture_slot_held(&self, index: u32, write: u64, due: u64) {
+    /// See [`TextureQueue::hold`]. When `VICTORY_KEEP_SHOWN > 0` and the slot
+    /// holds no live resource yet, installs a 1x1 neutral stand-in so a texture
+    /// held back for lack of VRAM headroom never reads as null (solid black).
+    pub(crate) fn texture_slot_held(
+        &self,
+        index: u32,
+        write: u64,
+        due: u64,
+        view: Option<&View>,
+    ) {
         self.textures.lock().unwrap_or_else(|e| e.into_inner()).hold(index, write, due);
+        if let Some(view) = view
+            && crate::descriptor_fence::keep_shown() > 0
+            && !self.sampler
+            && index < self.count
+            && is_texture_view(view)
+            && self.made.get(index) == Some(0)
+        {
+            let _held = self.made.lock(index);
+            if self.made.get(index) == Some(0) && !self.kept.has(index) {
+                let standin = neutral_for(view, self.cpu(index));
+                self.keep(index, standin);
+                crate::vram_sweep::STANDIN_STATS[1]
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
     }
 
     /// See [`TextureQueue::room`].
@@ -2069,18 +2092,36 @@ impl HostHeap {
         true
     }
 
-    /// Makes host slot `index` null again, as it is before its view is
-    /// made: a null view of the kind it held. Caller holds `self.made.lock(index)`.
+    /// Releases host slot `index`'s backing texture so `resource::let_go_idle`
+    /// can reclaim its VRAM. When `VICTORY_KEEP_SHOWN > 0` and the slot held a
+    /// non-integer 2D/2DArray texture view, writes a 1x1 neutral stand-in
+    /// instead of null so no shader reading the slot ever flashes solid black.
+    /// Caller holds `self.made.lock(index)`.
     fn unmake(&self, index: u32) {
         let Some(key) = self.made.get(index).filter(|&key| key != 0) else {
             return;
         };
         self.made.set(index, 0);
         match view_at(key as u32, (key >> 32) as u32) {
-            Some(view) => null_for(&view, self.cpu(index)),
-            None => null_view(self.cpu(index)),
+            Some(view)
+                if crate::descriptor_fence::keep_shown() > 0
+                    && !self.sampler
+                    && is_texture_view(&view) =>
+            {
+                let standin = neutral_for(&view, self.cpu(index));
+                self.keep(index, standin);
+                crate::vram_sweep::STANDIN_STATS[0]
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            Some(view) => {
+                null_for(&view, self.cpu(index));
+                self.keep(index, None);
+            }
+            None => {
+                null_view(self.cpu(index));
+                self.keep(index, None);
+            }
         }
-        self.keep(index, None);
     }
 
     /// Makes stale slots reported by [`Self::note_buffer`] null after releasing
@@ -2715,8 +2756,7 @@ impl HostHeap {
                         return None;
                     }
                 }
-                self.made.set(index, 0);
-                self.make_null(index);
+                self.unmake(index);
             } else if for_draw {
                 // Left for later and stale since: out of the sets and the stride table.
                 let _ = self.note_buffer(index, None, false);

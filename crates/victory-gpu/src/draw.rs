@@ -2738,7 +2738,12 @@ impl State {
                         // Held back for the frames of about four seconds
                         // (`most`), or until the card has room; the pass
                         // goes on, within a count that bounds one pass.
-                        host.texture_slot_held(index, write, frame + most);
+                        host.texture_slot_held(
+                            index,
+                            write,
+                            frame + most,
+                            record.as_ref().map(|(view, _)| view),
+                        );
                         if refused > 1024 {
                             break;
                         }

@@ -1976,15 +1976,29 @@ pub(crate) fn let_go_idle() {
     if !sweeping() {
         return;
     }
-    let idle_ms = crate::host::vram_idle_ms(crate::host::host().and_then(|h| h.video_memory()));
+    let video_memory = crate::host::host().and_then(|h| h.video_memory());
+    let policy = if crate::vram_sweep::enabled() {
+        let reserved = crate::shadow::card_room_kept().saturating_add(targets_room_kept());
+        crate::vram_sweep::decide(video_memory, room_percent(), reserved)
+    } else {
+        crate::vram_sweep::SweepPolicy::IdleMs(crate::host::vram_idle_ms(video_memory))
+    };
     let completed_fence = crate::host::fence_completed();
     // What the title unmapped since the last sweep ([`note_unmapped`]): a
     // placed texture filled from there has lost its source and goes now
     // rather than after the idle time.
     let unmapped = take_unmapped();
+    if policy == crate::vram_sweep::SweepPolicy::UnmappedOnly
+        && !unmapped.all
+        && unmapped.ranges.is_empty()
+    {
+        crate::vram_sweep::record_sweep(true, 0, 0, 0);
+        return;
+    }
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
+    let (mut unmapped_went, mut idle_went, mut idle_bytes) = (0u64, 0u64, 0u64);
     let all = textures();
     for &at in all.iter() {
         // SAFETY: a texture leaves the table before it is freed, under the
@@ -2009,8 +2023,13 @@ pub(crate) fn let_go_idle() {
         let gone = {
             let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
             let idle = made.as_ref().is_some_and(|(host, _)| {
-                (source_gone
-                    || crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES))
+                let idle_due = match policy {
+                    crate::vram_sweep::SweepPolicy::UnmappedOnly => false,
+                    crate::vram_sweep::SweepPolicy::IdleMs(idle_ms) => {
+                        crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
+                    }
+                };
+                (source_gone || idle_due)
                     && host.created_fence <= completed_fence
                     && std::sync::Arc::strong_count(host) == 1
                     && crate::host::references(&host.texture) == 1
@@ -2030,12 +2049,24 @@ pub(crate) fn let_go_idle() {
             KINDS[3].fetch_add(host.bytes, Relaxed);
             went += 1;
             bytes += host.bytes;
+            if source_gone {
+                unmapped_went += 1;
+            } else {
+                idle_went += 1;
+                idle_bytes += host.bytes;
+            }
             if first.is_none() {
                 first = Some(at);
             }
             crate::host::retire(host);
         }
     }
+    crate::vram_sweep::record_sweep(
+        policy == crate::vram_sweep::SweepPolicy::UnmappedOnly,
+        unmapped_went,
+        idle_went,
+        idle_bytes,
+    );
     if went > 0 {
         crate::host::trail(|| {
             format!(
