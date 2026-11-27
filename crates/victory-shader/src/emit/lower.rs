@@ -1563,6 +1563,7 @@ impl<'a> Lower<'a> {
         }
         let idiom = super::shader_idiom();
         let ieee_mode = x.ieee_mode || insts().any(sets_mode_ieee);
+        s.m.strict_float = ieee_mode;
         let div_idioms = if idiom {
             find_div_idioms(p)
         } else {
@@ -8421,7 +8422,11 @@ impl<'a> Lower<'a> {
             let t = self.binary(35, a, lo);
             let t = self.binary(36, t, hi);
             let r = self.s.m.cast(c, Cast::FpToSi, t, i32t);
-            let nan = self.s.m.cmp(c, pred::UNO, a, a);
+            let nan = if super::shader_fast_bits() != 0 {
+                self.is_nan_f32(a)
+            } else {
+                self.s.m.cmp(c, pred::UNO, a, a)
+            };
             let z = self.s.m.i32(0);
             let r = self.s.m.select(c, nan, z, r);
             return self.write_half(inst, r, guard);
@@ -12265,6 +12270,44 @@ mod tests {
             env!("VICTORY_SHADER_SWITCHES")
                 .split(',')
                 .any(|s| s == "VICTORY_SHADER_IDIOM")
+        );
+        assert!(
+            env!("VICTORY_SHADER_SWITCHES")
+                .split(',')
+                .any(|s| s == "VICTORY_SHADER_FAST_BITS")
+        );
+    }
+
+    #[test]
+    fn fast_math_bits_flag_and_fold_respect_ieee_mode() {
+        // v1 = v_cvt_f32_u32 v0
+        // v2 = v_add_f32 v1, 0.0 (128)   -> folds away under nsz (24)
+        // v3 = v_mul_f32 v2, 1.0 (242)   -> folds away under nsz (24)
+        // v4 = v_add_f32 v3, 2.0 (244)   -> emitted with nsz arcp (24)
+        // ds_write_b32 lds[0], v4
+        let words = [
+            0x7E02_0D00u32, // v_cvt_f32_u32 v1, v0
+            0x0604_0380,    // v_add_f32 v2, 0.0, v1
+            0x1006_05F2,    // v_mul_f32 v3, 1.0, v2
+            0x0608_07F4,    // v_add_f32 v4, 2.0, v3
+            0x7E0A_0280,    // v_mov_b32 v5, 0
+            0xD834_0000,
+            0x0000_0405,    // ds_write_b32 v5, v4
+            S_ENDPGM,
+        ];
+        let base = crate::emit::with_shader_fast_bits(0, || lower_with_mode(&words, false));
+        let fast = crate::emit::with_shader_fast_bits(24, || lower_with_mode(&words, false));
+        let ieee = crate::emit::with_shader_fast_bits(24, || lower_with_mode(&words, true));
+        assert_ne!(fast.dxil, base.dxil, "fast-math bits must alter bitcode");
+        assert!(
+            fast.dxil.len() < base.dxil.len(),
+            "nsz folds x+0 and x*1 ({} -> {})",
+            base.dxil.len(),
+            fast.dxil.len()
+        );
+        assert_eq!(
+            ieee.dxil, base.dxil,
+            "MODE.IEEE=1 must suppress fast-math flags and folds"
         );
     }
 }

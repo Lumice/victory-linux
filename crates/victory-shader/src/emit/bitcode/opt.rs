@@ -414,8 +414,48 @@ impl Module {
         let ty = self.insts[i as usize].ty;
         match self.insts[i as usize].op {
             Op::Bin(op, a, b) => {
-                // Floats: `x + 0.0`, `x * 1.0` and the like are not `x` for
-                // every `x` (a negative zero, a signalling NaN).
+                // Safe float simplifications when fast-math bits permit and
+                // RDNA2 `MODE.IEEE == 0` (`!strict_float`).
+                if self.types[ty.0 as usize] == TypeDef::Float {
+                    let fast_bits = if self.strict_float {
+                        0
+                    } else {
+                        super::super::shader_fast_bits()
+                    };
+                    let nsz = fast_bits & (1 | 8) != 0;
+                    let arcp = fast_bits & (1 | 16) != 0;
+                    let fa = self.float_value(a);
+                    let fb = self.float_value(b);
+                    let is_zero = |bits: Option<u32>| bits.is_some_and(|b| (b & 0x7FFF_FFFF) == 0);
+                    let is_one = |bits: Option<u32>| bits == Some(0x3F80_0000);
+                    if nsz {
+                        match op {
+                            Bin::Add if is_zero(fb) => return Some(a),
+                            Bin::Add if is_zero(fa) => return Some(b),
+                            Bin::Sub if is_zero(fb) => return Some(a),
+                            Bin::Mul if is_one(fb) => return Some(a),
+                            Bin::Mul if is_one(fa) => return Some(b),
+                            Bin::SDiv if is_one(fb) => return Some(a),
+                            _ => {}
+                        }
+                    }
+                    if arcp
+                        && op == Bin::SDiv
+                        && let Some(kb) = fb
+                    {
+                        let k = f32::from_bits(kb);
+                        if k.is_normal() {
+                            let rcp = 1.0f32 / k;
+                            if rcp.is_normal() {
+                                let rk = self.f32(rcp.to_bits());
+                                self.insts[i as usize].op = Op::Bin(Bin::Mul, a, rk);
+                                *changed = true;
+                                return None;
+                            }
+                        }
+                    }
+                    return None;
+                }
                 let bits = self.int_bits(ty)?;
                 let (ka, kb) = (self.int_k(a).map(|k| k.1), self.int_k(b).map(|k| k.1));
                 let all = mask(bits);

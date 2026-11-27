@@ -230,6 +230,53 @@ pub(crate) fn with_shader_idiom<R>(on: bool, f: impl FnOnce() -> R) -> R {
     r
 }
 
+/// LLVM 3.7 fast-math flags written on floating-point binary operations
+/// (`VICTORY_SHADER_FAST_BITS`, decimal or `0x` hex, masked to `0x1F`):
+/// - bit 0 (1): `fast` (unsafe algebra; implies all others — unsafe on NaN/Inf tests)
+/// - bit 1 (2): `nnan` (unsafe: shaders propagate/test NaNs)
+/// - bit 2 (4): `ninf` (unsafe: shaders divide by 0 / test Inf)
+/// - bit 3 (8): `nsz` (no signed zeros)
+/// - bit 4 (16): `arcp` (allow reciprocal)
+///
+/// Unset or `0` leaves legacy output unchanged. `24` (`nsz | arcp`, matching
+/// upstream `fxceless` 62a8d51e) is the safe combination that preserves NaN
+/// and infinity tests while enabling reciprocal multiplies and signed-zero
+/// simplifications when `MODE.IEEE == 0`.
+///
+/// Part of the translation: `build.rs` hashes `VICTORY_SHADER_FAST_BITS` into
+/// [`translation_fingerprint`].
+pub fn shader_fast_bits() -> u64 {
+    #[cfg(test)]
+    if let Some(bits) = TEST_FAST_BITS.get() {
+        return bits;
+    }
+    static BITS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BITS.get_or_init(|| parse_fast_bits(std::env::var("VICTORY_SHADER_FAST_BITS").ok().as_deref()))
+}
+
+fn parse_fast_bits(value: Option<&str>) -> u64 {
+    let parsed = value
+        .map(str::trim)
+        .and_then(|v| match v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")) {
+            Some(hex) => u64::from_str_radix(hex, 16).ok(),
+            None => v.parse().ok(),
+        });
+    parsed.map_or(0, |b| b & 0x1F)
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_FAST_BITS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_shader_fast_bits<R>(bits: u64, f: impl FnOnce() -> R) -> R {
+    let prev = TEST_FAST_BITS.replace(Some(bits & 0x1F));
+    let r = f();
+    TEST_FAST_BITS.set(prev);
+    r
+}
+
 /// Everything a translation depends on besides the container: the
 /// translator's own source (hashed at build time), the value of every
 /// `VICTORY_*` switch it reads, the host facts the device hands it (widest

@@ -228,6 +228,9 @@ pub(crate) struct Module {
     named: Vec<(String, Vec<Md>)>,
     /// See [`Tag`]: by instruction.
     tags: HashMap<u32, Tag>,
+    /// True when the console shader runs with RDNA2 `MODE.IEEE = 1`, which
+    /// suppresses fast-math flags and float algebraic simplifications.
+    pub(crate) strict_float: bool,
 }
 
 impl Module {
@@ -969,6 +972,11 @@ impl Module {
         }
         w.exit();
 
+        let fast_bits = if self.strict_float {
+            0
+        } else {
+            super::shader_fast_bits()
+        };
         w.enter(FUNCTION_BLOCK, 4);
         w.record(1, &[layout.len() as u64]);
         let mut inst_id = base;
@@ -983,6 +991,13 @@ impl Module {
                     u64::from(inst_id - a)
                 };
                 match &inst.op {
+                    Op::Bin(op, a, b)
+                        if fast_bits != 0
+                            && self.types[inst.ty.0 as usize] == TypeDef::Float
+                            && !(*op == Bin::Sub && self.float_value(*a) == Some(0x8000_0000)) =>
+                    {
+                        w.record(2, &[rel(*a), rel(*b), *op as u64, fast_bits])
+                    }
                     Op::Bin(op, a, b) => w.record(2, &[rel(*a), rel(*b), *op as u64]),
                     Op::Cast(op, v) => w.record(3, &[rel(*v), u64::from(inst.ty.0), *op as u64]),
                     Op::Cmp(p, a, b) => w.record(28, &[rel(*a), rel(*b), u64::from(*p)]),
