@@ -238,6 +238,12 @@ pub(crate) struct Module {
     /// True when the module uses native 16-bit types (`half` or `i16`),
     /// switching `target datalayout` to the native 16-bit alignment layout.
     pub(crate) native_16bit: bool,
+    /// Diagnostic metadata for [`census`]: true when wave64 compute lowering
+    /// ran two console lanes sequentially per host thread (`with_paired_lanes`).
+    pub(crate) paired: bool,
+    /// Diagnostic metadata for [`census`]: true when wave64 split-LDS mode
+    /// inserted group barriers around LDS accesses.
+    pub(crate) split_lds: bool,
 }
 
 impl Module {

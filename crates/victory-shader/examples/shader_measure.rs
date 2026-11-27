@@ -59,6 +59,11 @@ struct Row {
     dxil_bytes: usize,
     rdna: [u32; RDNA_KINDS.len()],
     dxil: [u32; census::KINDS.len()],
+    peak_live: u32,
+    max_block_phis: u32,
+    uav_barriers: u32,
+    paired: u8,
+    split_lds: u8,
     dxv: String,
 }
 
@@ -541,7 +546,8 @@ fn write_tsv(path: &Path, rows: &[Row]) -> Result<(), String> {
     for k in census::KINDS {
         write!(w, "\t{k}").map_err(|e| e.to_string())?;
     }
-    writeln!(w, "\terr").map_err(|e| e.to_string())?;
+    writeln!(w, "\tpeak_live\tmax_block_phis\tuav_barriers\tpaired\tsplit_lds\terr")
+        .map_err(|e| e.to_string())?;
     for r in rows {
         write!(
             w,
@@ -560,7 +566,17 @@ fn write_tsv(path: &Path, rows: &[Row]) -> Result<(), String> {
         for v in r.dxil {
             write!(w, "\t{v}").map_err(|e| e.to_string())?;
         }
-        writeln!(w, "\t{}", r.err.replace(['\t', '\n', '\r'], " ")).map_err(|e| e.to_string())?;
+        writeln!(
+            w,
+            "\t{}\t{}\t{}\t{}\t{}\t{}",
+            r.peak_live,
+            r.max_block_phis,
+            r.uav_barriers,
+            r.paired,
+            r.split_lds,
+            r.err.replace(['\t', '\n', '\r'], " ")
+        )
+        .map_err(|e| e.to_string())?;
     }
     w.flush().map_err(|e| e.to_string())
 }
@@ -568,11 +584,17 @@ fn write_tsv(path: &Path, rows: &[Row]) -> Result<(), String> {
 fn read_tsv(path: &Path) -> Result<Vec<Row>, String> {
     let text = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     let mut lines = text.lines();
-    let _header = lines.next().ok_or("empty TSV")?;
+    let header = lines.next().ok_or("empty TSV")?;
+    let col_idx: HashMap<&str, usize> = header
+        .split('\t')
+        .enumerate()
+        .map(|(i, name)| (name, i))
+        .collect();
+    let base_end = 6 + RDNA_KINDS.len() + census::KINDS.len();
     let mut rows = Vec::new();
     for line in lines {
         let cols: Vec<&str> = line.split('\t').collect();
-        if cols.len() < 6 + RDNA_KINDS.len() + census::KINDS.len() {
+        if cols.len() < base_end {
             continue;
         }
         let mut rdna = [0u32; RDNA_KINDS.len()];
@@ -583,8 +605,16 @@ fn read_tsv(path: &Path) -> Result<Vec<Row>, String> {
         for (idx, slot) in dxil.iter_mut().enumerate() {
             *slot = cols[6 + RDNA_KINDS.len() + idx].parse().unwrap_or(0);
         }
-        let err = cols
-            .get(6 + RDNA_KINDS.len() + census::KINDS.len())
+        let get_u32 = |name: &str| -> u32 {
+            col_idx
+                .get(name)
+                .and_then(|&i| cols.get(i))
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0)
+        };
+        let err = col_idx
+            .get("err")
+            .and_then(|&i| cols.get(i))
             .copied()
             .unwrap_or("")
             .to_owned();
@@ -597,6 +627,11 @@ fn read_tsv(path: &Path) -> Result<Vec<Row>, String> {
             dxv: cols[5].to_owned(),
             rdna,
             dxil,
+            peak_live: get_u32("peak_live"),
+            max_block_phis: get_u32("max_block_phis"),
+            uav_barriers: get_u32("uav_barriers"),
+            paired: get_u32("paired") as u8,
+            split_lds: get_u32("split_lds") as u8,
             err,
         });
     }
@@ -626,9 +661,19 @@ fn print_summary(rows: &[Row], heavy: &HashMap<String, f64>, top_n: usize, elaps
     let mut stages: BTreeMap<String, usize> = BTreeMap::new();
     let mut dxv_ok = 0usize;
     let mut dxv_fail = Vec::new();
+    let mut uav_barriers_sum = 0u64;
+    let mut paired_count = 0usize;
+    let mut split_lds_count = 0usize;
+    let mut peak_lives: Vec<u32> = Vec::with_capacity(ok_rows.len());
+    let mut max_phis: Vec<u32> = Vec::with_capacity(ok_rows.len());
     for r in &ok_rows {
         *stages.entry(r.stage.clone()).or_default() += 1;
         bytes_sum += r.dxil_bytes as u64;
+        uav_barriers_sum += u64::from(r.uav_barriers);
+        paired_count += usize::from(r.paired != 0);
+        split_lds_count += usize::from(r.split_lds != 0);
+        peak_lives.push(r.peak_live);
+        max_phis.push(r.max_block_phis);
         for (s, &v) in dxil_sum.iter_mut().zip(&r.dxil) {
             *s += u64::from(v);
         }
@@ -641,6 +686,15 @@ fn print_summary(rows: &[Row], heavy: &HashMap<String, f64>, top_n: usize, elaps
             dxv_fail.push((r.hash.clone(), r.dxv.clone()));
         }
     }
+    peak_lives.sort_unstable();
+    max_phis.sort_unstable();
+    let pct_val = |v: &[u32], p: usize| -> u32 {
+        if v.is_empty() {
+            0
+        } else {
+            v[((v.len() - 1) * p) / 100]
+        }
+    };
     let ratio = if rdna_sum[0] > 0 {
         dxil_sum[0] as f64 / rdna_sum[0] as f64
     } else {
@@ -660,6 +714,18 @@ fn print_summary(rows: &[Row], heavy: &HashMap<String, f64>, top_n: usize, elaps
         dxil_sum[0],
         ratio,
         bytes_sum as f64 / (1024.0 * 1024.0)
+    );
+    println!(
+        "Reg-pressure proxy: peak_live med={} p90={} max={} (sum={}) | max_block_phis med={} max={} | uav_barriers={} | paired={} | split_lds={}",
+        pct_val(&peak_lives, 50),
+        pct_val(&peak_lives, 90),
+        peak_lives.last().copied().unwrap_or(0),
+        peak_lives.iter().map(|&v| u64::from(v)).sum::<u64>(),
+        pct_val(&max_phis, 50),
+        max_phis.last().copied().unwrap_or(0),
+        uav_barriers_sum,
+        paired_count,
+        split_lds_count
     );
     if dxv_ok > 0 || !dxv_fail.is_empty() {
         println!(
@@ -772,6 +838,12 @@ fn compare_tsvs(before_path: &Path, after_path: &Path, heavy: &HashMap<String, f
     let mut a_tot = [0u64; census::KINDS.len()];
     let mut b_bytes = 0u64;
     let mut a_bytes = 0u64;
+    let mut b_live = 0u64;
+    let mut a_live = 0u64;
+    let mut b_mphi = 0u64;
+    let mut a_mphi = 0u64;
+    let mut b_uavb = 0u64;
+    let mut a_uavb = 0u64;
     let mut regressed_status = 0usize;
     let mut improved_status = 0usize;
     let mut changed_shaders = 0usize;
@@ -783,7 +855,16 @@ fn compare_tsvs(before_path: &Path, after_path: &Path, heavy: &HashMap<String, f
                 common_ok += 1;
                 b_bytes += br.dxil_bytes as u64;
                 a_bytes += ar.dxil_bytes as u64;
-                if br.dxil[0] != ar.dxil[0] || br.dxil_bytes != ar.dxil_bytes {
+                b_live += u64::from(br.peak_live);
+                a_live += u64::from(ar.peak_live);
+                b_mphi += u64::from(br.max_block_phis);
+                a_mphi += u64::from(ar.max_block_phis);
+                b_uavb += u64::from(br.uav_barriers);
+                a_uavb += u64::from(ar.uav_barriers);
+                if br.dxil[0] != ar.dxil[0]
+                    || br.dxil_bytes != ar.dxil_bytes
+                    || br.uav_barriers != ar.uav_barriers
+                {
                     changed_shaders += 1;
                 }
                 for i in 0..census::KINDS.len() {
@@ -825,6 +906,26 @@ fn compare_tsvs(before_path: &Path, after_path: &Path, heavy: &HashMap<String, f
         "Total DXIL bytes: {} -> {} ({:+} / {:+.2}%)",
         b_bytes, a_bytes, delta_bytes, pct_bytes
     );
+    if b_live > 0 || a_live > 0 || b_uavb > 0 || a_uavb > 0 {
+        let dl = a_live as i64 - b_live as i64;
+        let pl = if b_live > 0 { 100.0 * dl as f64 / b_live as f64 } else { 0.0 };
+        let du = a_uavb as i64 - b_uavb as i64;
+        let pu = if b_uavb > 0 { 100.0 * du as f64 / b_uavb as f64 } else { 0.0 };
+        println!(
+            "Reg-pressure proxy sum: peak_live {} -> {} ({:+} / {:+.2}%) | max_block_phis {} -> {} ({:+}) | uav_barriers {} -> {} ({:+} / {:+.2}%)",
+            b_live,
+            a_live,
+            dl,
+            pl,
+            b_mphi,
+            a_mphi,
+            a_mphi as i64 - b_mphi as i64,
+            b_uavb,
+            a_uavb,
+            du,
+            pu
+        );
+    }
     println!("\nPer-category deltas (non-zero):");
     for (i, k) in census::KINDS.iter().enumerate() {
         let d = a_tot[i] as i64 - b_tot[i] as i64;
@@ -864,8 +965,8 @@ fn compare_tsvs(before_path: &Path, after_path: &Path, heavy: &HashMap<String, f
             top_n, hb, ha, hd, hp
         );
         println!(
-            "{:<16} {:>6} {:>3} {:>7} {:>7} {:>7} {:>7} {:>6} {:>6} {}",
-            "hash", "listms", "stg", "before", "after", "delta", "pct", "b_barr", "a_barr", "dxv"
+            "{:<16} {:>6} {:>3} {:>7} {:>7} {:>7} {:>7} {:>5} {:>5} {:>4} {:>4} {:>4} {}",
+            "hash", "listms", "stg", "before", "after", "delta", "pct", "blive", "alive", "buav", "auav", "pair", "dxv"
         );
         for (ms, br, ar) in heavy_list.iter().take(top_n) {
             let d = i64::from(ar.dxil[0]) - i64::from(br.dxil[0]);
@@ -875,7 +976,7 @@ fn compare_tsvs(before_path: &Path, after_path: &Path, heavy: &HashMap<String, f
                 0.0
             };
             println!(
-                "{:<16} {:>6.2} {:>3} {:>7} {:>7} {:>+7} {:>+6.2}% {:>6} {:>6} {}",
+                "{:<16} {:>6.2} {:>3} {:>7} {:>7} {:>+7} {:>+6.2}% {:>5} {:>5} {:>4} {:>4} {:>4} {}",
                 br.hash,
                 ms,
                 br.stage,
@@ -883,8 +984,11 @@ fn compare_tsvs(before_path: &Path, after_path: &Path, heavy: &HashMap<String, f
                 ar.dxil[0],
                 d,
                 pct,
-                br.dxil[dxil_idx("barrier")],
-                ar.dxil[dxil_idx("barrier")],
+                br.peak_live,
+                ar.peak_live,
+                br.uav_barriers,
+                ar.uav_barriers,
+                ar.paired,
                 ar.dxv
             );
         }
@@ -967,6 +1071,11 @@ fn main() {
                                 dxil_bytes: shader.dxil.len(),
                                 rdna,
                                 dxil: c.counts,
+                                peak_live: c.peak_live,
+                                max_block_phis: c.max_block_phis,
+                                uav_barriers: c.uav_barriers,
+                                paired: u8::from(c.paired),
+                                split_lds: u8::from(c.split_lds),
                                 dxv,
                             });
                         }
@@ -980,6 +1089,11 @@ fn main() {
                                 dxil_bytes: 0,
                                 rdna,
                                 dxil: [0; census::KINDS.len()],
+                                peak_live: 0,
+                                max_block_phis: 0,
+                                uav_barriers: 0,
+                                paired: 0,
+                                split_lds: 0,
                                 dxv: "-".into(),
                             });
                         }

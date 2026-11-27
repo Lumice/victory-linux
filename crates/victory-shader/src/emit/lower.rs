@@ -2703,6 +2703,8 @@ impl<'a> Lower<'a> {
         let idiom = super::shader_idiom();
         let ieee_mode = x.ieee_mode || insts().any(sets_mode_ieee);
         s.m.strict_float = ieee_mode;
+        s.m.paired = paired;
+        s.m.split_lds = split_lds;
         let div_idioms = if idiom {
             find_div_idioms(p)
         } else {
