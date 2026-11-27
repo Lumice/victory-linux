@@ -565,6 +565,123 @@ pub(crate) struct HostPipeline {
     pub(crate) writes: crate::segment_hazard::WriteFlags,
     /// Release-enabled drawdebug metadata (pipeline key, stages/names, raster, formats).
     pub(crate) meta: crate::drawdebug::PipelineMeta,
+    /// A mesh pipeline with the amplification stage of `crate::launch`.
+    pub(crate) launch: Option<Launch>,
+}
+
+/// What a mesh pipeline with the amplification stage of `crate::launch` has
+/// besides: the stage's root parameters, and the same pipeline without the
+/// stage for indirect calls the stage does not launch (a count buffer, more
+/// than one record, or the off phase of `VICTORY_MESH_LAUNCH=alt`), made
+/// lazily the first time one arrives.
+pub(crate) struct Launch {
+    /// The direct group count, the record, the budget.
+    pub(crate) roots: [u32; 3],
+    plain: std::sync::OnceLock<Option<ID3D12PipelineState>>,
+    recipe: Recipe,
+}
+
+/// How [`Launch::plain`] is made.
+struct Recipe {
+    root: ID3D12RootSignature,
+    root_blob: Vec<u8>,
+    ms: Arc<Shader>,
+    ps: Option<Arc<Shader>>,
+    pair: Option<Arc<(victory_shader::emit::HostShader, victory_shader::emit::HostShader)>>,
+    state: MeshState,
+    describe: String,
+    depth_bounds: bool,
+    pso_label: String,
+    shaders: String,
+}
+
+impl Launch {
+    /// The pipeline without the amplification stage (`None` if the host
+    /// refused it: the call is dropped).
+    pub(crate) fn plain(&self) -> Option<&ID3D12PipelineState> {
+        self.plain
+            .get_or_init(|| {
+                let r = &self.recipe;
+                let host = host()?;
+                let bytecode = |dxil: &[u8]| D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: dxil.as_ptr().cast(),
+                    BytecodeLength: dxil.len(),
+                };
+                let code = |s: &Arc<Shader>| {
+                    s.translated()
+                        .map_or(D3D12_SHADER_BYTECODE::default(), |t| bytecode(&t.host.dxil))
+                };
+                let (ms, ps) = match &r.pair {
+                    Some(pair) => (bytecode(&pair.0.dxil), bytecode(&pair.1.dxil)),
+                    None => (
+                        code(&r.ms),
+                        r.ps.as_ref().map_or(D3D12_SHADER_BYTECODE::default(), code),
+                    ),
+                };
+                let name = super::library::name(
+                    "mesh payload",
+                    &r.root_blob,
+                    &[&code_bytes(&ms), &code_bytes(&ps)],
+                    &r.describe,
+                );
+                let none = Some(D3D12_SHADER_BYTECODE::default());
+                match mesh_pipeline(&host.device, &r.root, none, ms, ps, &r.state, r.depth_bounds, &name) {
+                    Ok(pso) => {
+                        tracing::info!(
+                            shaders = %r.shaders,
+                            "host mesh pipeline without the launch stage, for an indirect call it does not launch"
+                        );
+                        crate::drawdebug::name_pso(&pso, || format!("{} without the launch stage", r.pso_label));
+                        Some(pso)
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            error = %e,
+                            shaders = %r.shaders,
+                            "host mesh pipeline without the launch stage refused: its indirect calls with a count buffer or several records are dropped"
+                        );
+                        host.log_messages();
+                        None
+                    }
+                }
+            })
+            .as_ref()
+    }
+}
+
+// SAFETY: D3D12 objects are free-threaded; the rest is plain data.
+unsafe impl Send for Launch {}
+// SAFETY: as above.
+unsafe impl Sync for Launch {}
+
+/// The graphics state a mesh pipeline's stream names, with host blend and
+/// effective rasterizer state (`VICTORY_CULL_NONE*`, `VICTORY_FLIP_FRONT_FACE`)
+/// already resolved.
+#[derive(Clone, Copy)]
+struct MeshState {
+    blend: D3D12_BLEND_DESC,
+    sample_mask: u32,
+    rasterizer: D3D12_RASTERIZER_DESC,
+    depth: D3D12_DEPTH_STENCIL_DESC,
+    depth1: D3D12_DEPTH_STENCIL_DESC1,
+    targets: D3D12_RT_FORMAT_ARRAY,
+    depth_format: DXGI_FORMAT,
+    samples: DXGI_SAMPLE_DESC,
+}
+
+impl MeshState {
+    fn of(g: &GraphicsState, rasterizer: D3D12_RASTERIZER_DESC) -> MeshState {
+        MeshState {
+            blend: g.host_blend(),
+            sample_mask: g.sample_mask,
+            rasterizer,
+            depth: g.depth,
+            depth1: g.depth1(),
+            targets: g.targets,
+            depth_format: g.depth_format,
+            samples: g.samples,
+        }
+    }
 }
 
 impl HostPipeline {
@@ -803,6 +920,7 @@ impl HostPipeline {
                     });
                 }
             }
+            super::samplers::know(&t.static_samplers);
             for (n, s) in t.static_samplers.iter().enumerate() {
                 samplers.push(D3D12_STATIC_SAMPLER_DESC {
                     Filter: D3D12_FILTER(s.filter as i32),
@@ -823,7 +941,29 @@ impl HostPipeline {
             bound.push(stage);
         }
         let (legacy_writes, writes) = classify_pipeline_writes(&bound, compute.is_some());
-        let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
+        // A mesh pipeline's amplification stage (`crate::launch`): its three
+        // parameters after the translated stages' (five root words).
+        let mut launch_roots = (mesh.is_some() && crate::launch::on()).then(|| {
+            let first = params.len() as u32;
+            params.extend(crate::launch::params());
+            [first, first + 1, first + 2]
+        });
+        let made = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
+            Err(e) if let Some([first, ..]) = launch_roots => {
+                // Over the root signature's 64 words with them: fall back to
+                // the clamped path without the amplification stage.
+                tracing::warn!(
+                    error = %e,
+                    ?shaders,
+                    "host root signature refused with the launch stage's parameters: made without"
+                );
+                params.truncate(first as usize);
+                launch_roots = None;
+                root_signature(&host.device, &params, &samplers, compute.is_some())
+            }
+            made => made,
+        };
+        let (root, root_blob) = match made {
             Ok(root) => root,
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "host root signature refused");
@@ -889,6 +1029,7 @@ impl HostPipeline {
                     dsv_format: 0,
                     raster: None,
                 },
+                launch: None,
             });
         }
         let Some(g) = g else {
@@ -950,37 +1091,109 @@ impl HostPipeline {
                 Some(pair) => (bytecode(&pair.0.dxil), bytecode(&pair.1.dxil)),
                 None => (code(0), code(1)),
             };
-            // "triangles": the stream names its topology since it did not
-            // load from the library without one (see `mesh_pipeline`); a
-            // new name keeps such entries, stored before, from being
-            // looked up again.
-            let name = super::library::name(
-                "mesh triangles",
-                &root_blob,
-                &[&code_bytes(&ms_code), &code_bytes(&ps_code)],
-                &state,
-            );
-            let pso = match mesh_pipeline(
-                &host.device,
-                &root,
-                ms_code,
-                ps_code,
-                g,
-                depth_bounds,
-                effective_rasterizer,
-                &name,
-            ) {
-                Ok(pso) => pso,
-                Err(e) => {
-                    tracing::warn!(error = %e, ?shaders, "host mesh pipeline refused");
-                    host.log_messages();
-                    return None;
-                }
-            };
             let pso_label = crate::drawdebug::format_pso_name(
                 shaders.iter().map(|s| (s.stage, s.hash.as_str())),
             );
-            tracing::info!(?shaders, "host mesh pipeline");
+            let mesh_state = MeshState::of(g, effective_rasterizer);
+            let with_payload = victory_shader::emit::mesh_payload_bytes() != 0;
+            let make = |launched: bool| {
+                let (amplification, name) = if launched {
+                    (
+                        Some(crate::launch::code()),
+                        super::library::name(
+                            "mesh launched",
+                            &root_blob,
+                            &[&code_bytes(&ms_code), &code_bytes(&ps_code), crate::launch::bytes()],
+                            &state,
+                        ),
+                    )
+                } else if with_payload {
+                    (
+                        Some(D3D12_SHADER_BYTECODE::default()),
+                        super::library::name(
+                            "mesh payload",
+                            &root_blob,
+                            &[&code_bytes(&ms_code), &code_bytes(&ps_code)],
+                            &state,
+                        ),
+                    )
+                } else {
+                    // Default-off path: keep the exact "mesh triangles" stream
+                    // layout without an AS subobject for existing cache hits.
+                    (
+                        None,
+                        super::library::name(
+                            "mesh triangles",
+                            &root_blob,
+                            &[&code_bytes(&ms_code), &code_bytes(&ps_code)],
+                            &state,
+                        ),
+                    )
+                };
+                mesh_pipeline(
+                    &host.device,
+                    &root,
+                    amplification,
+                    ms_code,
+                    ps_code,
+                    &mesh_state,
+                    depth_bounds,
+                    &name,
+                )
+            };
+            let refused = |e: windows::core::Error| {
+                tracing::warn!(error = %e, ?shaders, "host mesh pipeline refused");
+                host.log_messages();
+            };
+            let (pso, launch) = match launch_roots {
+                Some(roots) => match make(true) {
+                    Ok(pso) => {
+                        let recipe = Recipe {
+                            root: root.clone(),
+                            root_blob: root_blob.clone(),
+                            ms: stages[0].0.clone(),
+                            ps: stages.get(1).map(|(s, _)| (*s).clone()),
+                            pair: pair.clone(),
+                            state: mesh_state,
+                            describe: state.clone(),
+                            depth_bounds,
+                            pso_label: pso_label.clone(),
+                            shaders: format!("{shaders:?}"),
+                        };
+                        (
+                            pso,
+                            Some(Launch {
+                                roots,
+                                plain: std::sync::OnceLock::new(),
+                                recipe,
+                            }),
+                        )
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            error = %e,
+                            ?shaders,
+                            "host mesh pipeline refused with the launch stage: made without"
+                        );
+                        host.log_messages();
+                        match make(false) {
+                            Ok(pso) => (pso, None),
+                            Err(e) => {
+                                refused(e);
+                                return None;
+                            }
+                        }
+                    }
+                },
+                None => match make(false) {
+                    Ok(pso) => (pso, None),
+                    Err(e) => {
+                        refused(e);
+                        return None;
+                    }
+                },
+            };
+            tracing::info!(?shaders, launched = launch.is_some(), "host mesh pipeline");
             crate::drawdebug::name_pso(&pso, || pso_label.clone());
             return Some(HostPipeline {
                 compute: false,
@@ -1004,6 +1217,7 @@ impl HostPipeline {
                     dsv_format: g.depth_format.0,
                     raster: Some(raster_meta),
                 },
+                launch,
             });
         }
 
@@ -1165,6 +1379,7 @@ impl HostPipeline {
                 dsv_format: g.depth_format.0,
                 raster: Some(raster_meta),
             },
+            launch: None,
         })
     }
 }
@@ -1367,14 +1582,15 @@ fn rasterizer_for(
     rasterizer
 }
 
+#[allow(clippy::too_many_arguments)]
 fn mesh_pipeline(
     device: &ID3D12Device,
     root: &ID3D12RootSignature,
+    amplification: Option<D3D12_SHADER_BYTECODE>,
     ms: D3D12_SHADER_BYTECODE,
     ps: D3D12_SHADER_BYTECODE,
-    g: &GraphicsState,
+    g: &MeshState,
     depth_bounds: bool,
-    rasterizer: D3D12_RASTERIZER_DESC,
     name: &str,
 ) -> windows::core::Result<ID3D12PipelineState> {
     use windows::core::Interface;
@@ -1392,14 +1608,72 @@ fn mesh_pipeline(
         samples: Sub<DXGI_SAMPLE_DESC>,
         topology: Sub<D3D12_PRIMITIVE_TOPOLOGY_TYPE>,
     }
+    #[repr(C)]
+    struct StreamWithAs<D> {
+        root: Sub<*mut std::ffi::c_void>,
+        amplification: Sub<D3D12_SHADER_BYTECODE>,
+        ms: Sub<D3D12_SHADER_BYTECODE>,
+        ps: Sub<D3D12_SHADER_BYTECODE>,
+        blend: Sub<D3D12_BLEND_DESC>,
+        mask: Sub<u32>,
+        raster: Sub<D3D12_RASTERIZER_DESC>,
+        depth: Sub<D>,
+        targets: Sub<D3D12_RT_FORMAT_ARRAY>,
+        dsv: Sub<DXGI_FORMAT>,
+        samples: Sub<DXGI_SAMPLE_DESC>,
+        topology: Sub<D3D12_PRIMITIVE_TOPOLOGY_TYPE>,
+    }
+    if let Some(amplification) = amplification {
+        let build = |depth: Sub<_>| {
+            let mut stream = StreamWithAs {
+                root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
+                amplification: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS, amplification),
+                ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms),
+                ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
+                blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, g.blend),
+                mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, g.sample_mask),
+                raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
+                depth,
+                targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, g.targets),
+                dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, g.depth_format),
+                samples: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, g.samples),
+                topology: Sub(
+                    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY,
+                    D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                ),
+            };
+            stream_pipeline(device, &mut stream, name)
+        };
+        if depth_bounds {
+            let mut stream = StreamWithAs {
+                root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
+                amplification: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS, amplification),
+                ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms),
+                ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
+                blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, g.blend),
+                mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, g.sample_mask),
+                raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
+                depth: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, g.depth1),
+                targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, g.targets),
+                dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, g.depth_format),
+                samples: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, g.samples),
+                topology: Sub(
+                    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY,
+                    D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                ),
+            };
+            return stream_pipeline(device, &mut stream, name);
+        }
+        return build(Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth));
+    }
     let build = |depth: Sub<_>| {
         let mut stream = Stream {
             root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
             ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms),
             ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
-            blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, g.host_blend()),
+            blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, g.blend),
             mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, g.sample_mask),
-            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, rasterizer),
+            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
             depth,
             targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, g.targets),
             dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, g.depth_format),
@@ -1416,10 +1690,10 @@ fn mesh_pipeline(
             root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
             ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms),
             ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
-            blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, g.host_blend()),
+            blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, g.blend),
             mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, g.sample_mask),
-            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, rasterizer),
-            depth: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, g.depth1()),
+            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
+            depth: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, g.depth1),
             targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, g.targets),
             dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, g.depth_format),
             samples: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, g.samples),
@@ -1567,9 +1841,10 @@ mod tests {
         g.targets.NumRenderTargets = 1;
         g.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
         let name = super::super::library::name("mesh test", &root_blob, &[&ms, &ps], &g.describe());
-        mesh_pipeline(&host.device, &root, code(&ms), code(&ps), &g, false, g.rasterizer, &name).expect("made");
+        let state = MeshState::of(&g, g.rasterizer);
+        mesh_pipeline(&host.device, &root, None, code(&ms), code(&ps), &state, false, &name).expect("made");
         let loaded = super::super::library::LOADED.load(Ordering::Relaxed);
-        mesh_pipeline(&host.device, &root, code(&ms), code(&ps), &g, false, g.rasterizer, &name).expect("made again");
+        mesh_pipeline(&host.device, &root, None, code(&ms), code(&ps), &state, false, &name).expect("made again");
         assert!(
             super::super::library::LOADED.load(Ordering::Relaxed) > loaded,
             "the mesh pipeline was compiled again instead of loaded from the library"

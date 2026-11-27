@@ -517,6 +517,118 @@ pub(crate) fn walk_held(this: This) -> bool {
     true
 }
 
+/// Whether a console compute shader container is one of the title's ray-tracing
+/// skinning passes (`CSComputeSkinning*`, ~30 programs across the title; 10
+/// pipelines / 96 dispatches per frame in the opening rooms). With the BVH
+/// builder off (`VICTORY_BVH_BUILDER != 1`), nothing reads what they write.
+///
+/// Explicitly does NOT match `CSGenerateHairVB` (read by
+/// `CS_GenerateShadowMasks_HairOnly`; skipping it causes blocky orange hair per
+/// edsuuu/VI-BR-PORT@b120167f) or raster skinning (`CS_PedStandardSkinning*`,
+/// `CS_PosOnlyLodSkinning*`, `computeclothSkinning`).
+pub(crate) fn is_rt_skinning_container(container: &[u8]) -> bool {
+    const PREFIX: &[u8] = b"CSComputeSkinning";
+    container.windows(PREFIX.len()).any(|w| w == PREFIX)
+}
+
+/// Pure evaluation of `VICTORY_SKIP_RT_SKIN` (opt-in, default off): active only
+/// when `VICTORY_SKIP_RT_SKIN=1` and neither `VICTORY_BVH_BUILDER=1` nor
+/// `VICTORY_RT_SKIN=1` is set.
+pub(crate) fn skip_rt_skin_from(
+    skip: Option<&str>,
+    builder: Option<&str>,
+    rt_skin: Option<&str>,
+) -> bool {
+    skip.is_some_and(|v| v.trim() == "1")
+        && builder.is_none_or(|v| v.trim() != "1")
+        && rt_skin.is_none_or(|v| v.trim() != "1")
+}
+
+/// Parses 16-hex shader container hashes (`Shader::hash`) for
+/// `VICTORY_LEAVE_OUT=<hash>,...` (opt-in, default empty). Splits on ASCII
+/// whitespace, `,`, or `;` and ignores `#` comments.
+pub(crate) fn parse_leave_out(value: &str) -> std::collections::HashSet<String> {
+    let mut set = std::collections::HashSet::new();
+    for line in value.lines() {
+        let line = line.split('#').next().unwrap_or("");
+        for token in line.split(|c: char| c.is_ascii_whitespace() || matches!(c, ',' | ';')) {
+            if token.len() == 16 && token.bytes().all(|b| b.is_ascii_hexdigit()) {
+                set.insert(token.to_ascii_lowercase());
+            }
+        }
+    }
+    set
+}
+
+/// Returns the matching 16-hex shader hash if any stage in `shaders` is listed
+/// in `list` (`VICTORY_LEAVE_OUT`).
+pub(crate) fn match_leave_out<'a>(
+    shaders: &'a [Arc<Shader>],
+    list: &std::collections::HashSet<String>,
+) -> Option<&'a str> {
+    if list.is_empty() {
+        return None;
+    }
+    shaders
+        .iter()
+        .find(|s| list.contains(&s.hash))
+        .map(|s| s.hash.as_str())
+}
+
+/// Dispatches skipped by [`skips_rt_skin`] since the last frame line.
+#[cfg(windows)]
+pub(crate) static RT_SKIN_SKIPPED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Whether `VICTORY_SKIP_RT_SKIN=1` skips dead RT skinning passes
+/// (`CSComputeSkinning*`) while the BVH builder is off. Opt-in, default off.
+#[cfg(windows)]
+pub(crate) fn skip_rt_skin_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let skip = std::env::var("VICTORY_SKIP_RT_SKIN").ok();
+        let builder = std::env::var("VICTORY_BVH_BUILDER").ok();
+        let rt_skin = std::env::var("VICTORY_RT_SKIN").ok();
+        let on = skip_rt_skin_from(skip.as_deref(), builder.as_deref(), rt_skin.as_deref());
+        if on {
+            tracing::info!(
+                "VICTORY_SKIP_RT_SKIN=1: skipping CSComputeSkinning* RT skinning passes (BVH builder off; CSGenerateHairVB kept)"
+            );
+        }
+        on
+    })
+}
+
+#[cfg(windows)]
+pub(crate) fn is_rt_skin_shaders(shaders: &[Arc<Shader>]) -> bool {
+    shaders
+        .iter()
+        .any(|s| s.stage == "compute" && is_rt_skinning_container(&s.container))
+}
+
+/// Whether a dispatch of `this` is skipped as a dead RT skinning pass
+/// (`VICTORY_SKIP_RT_SKIN=1`).
+#[cfg(windows)]
+pub(crate) fn skips_rt_skin(this: This) -> bool {
+    if this.is_null() || !skip_rt_skin_enabled() {
+        return false;
+    }
+    let p = pipeline(this);
+    if !p.rt_skin {
+        return false;
+    }
+    if RT_SKIN_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::info!(
+                shaders = ?p.shaders,
+                "first RT skinning dispatch skipped (VICTORY_SKIP_RT_SKIN=1; BVH builder off)"
+            );
+        });
+    }
+    true
+}
+
 /// Whether the title's pipeline `this` is one of the structure builder's.
 #[cfg(windows)]
 pub(crate) fn is_builder(this: This) -> bool {
@@ -617,6 +729,9 @@ struct Pipeline {
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
+    /// One of the dead RT skinning passes (`CSComputeSkinning*`).
+    #[cfg(windows)]
+    rt_skin: bool,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -724,6 +839,9 @@ pub(crate) fn prefetch_on_bind(this: This) {
         return;
     }
     if p.builder && !builder_allowed() {
+        return;
+    }
+    if p.rt_skin && skip_rt_skin_enabled() {
         return;
     }
     if walk_hold_enabled() && p.shaders.iter().any(|s| s.stage == "compute" && s.walks()) {
@@ -891,6 +1009,8 @@ fn hand_out(
     #[cfg(windows)]
     let builder = of_builder(&shaders);
     #[cfg(windows)]
+    let rt_skin = is_rt_skin_shaders(&shaders);
+    #[cfg(windows)]
     let walk_held_early =
         walk_hold_enabled() && shaders.iter().any(|s| s.stage == "compute" && s.walks());
     #[cfg(windows)]
@@ -909,6 +1029,8 @@ fn hand_out(
         host,
         #[cfg(windows)]
         builder,
+        #[cfg(windows)]
+        rt_skin,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
@@ -1090,6 +1212,7 @@ pub(crate) fn frame_log_counts() -> (u64, u64) {
 }
 #[cfg(windows)]
 mod make;
+pub(crate) mod samplers;
 #[cfg(windows)]
 mod warm_store;
 
@@ -1111,6 +1234,7 @@ pub(crate) fn library_removal_note() -> String {
 /// early, in `dir` (a folder of the cache) across runs.
 #[cfg(windows)]
 pub fn use_pipeline_cache(dir: std::path::PathBuf) {
+    samplers::use_folder(dir.clone());
     library::use_pipeline_cache(dir);
 }
 
@@ -1235,5 +1359,63 @@ mod tests {
                 (1, 28)
             );
         }
+    }
+
+    #[test]
+    fn rt_skinning_container_matches_cs_compute_skinning_only() {
+        for matched in [
+            b"DXBC...\0CSComputeSkinningDefaultVelocity\0".as_slice(),
+            b"DXBC...\0CSComputeSkinningRigidVelocity\0".as_slice(),
+            b"DXBC...\0CSComputeSkinningPedBlendShapesSecMotionVelocity\0".as_slice(),
+        ] {
+            assert!(
+                is_rt_skinning_container(matched),
+                "expected RT skinning match for {:?}",
+                String::from_utf8_lossy(matched)
+            );
+        }
+        // CSGenerateHairVB is read by CS_GenerateShadowMasks_HairOnly (must NOT
+        // be skipped); raster skinning and cloth skinning must also remain.
+        for kept in [
+            b"DXBC...\0CSGenerateHairVB\0".as_slice(),
+            b"DXBC...\0CS_PedStandardSkinning_0\0".as_slice(),
+            b"DXBC...\0CS_PosOnlyLodSkinning\0".as_slice(),
+            b"DXBC...\0computeclothSkinning\0".as_slice(),
+            b"DXBC...\0bvh_skinningCS\0".as_slice(),
+            b"".as_slice(),
+        ] {
+            assert!(
+                !is_rt_skinning_container(kept),
+                "unexpected RT skinning match for {:?}",
+                String::from_utf8_lossy(kept)
+            );
+        }
+    }
+
+    #[test]
+    fn skip_rt_skin_defaults_off_and_respects_overrides() {
+        assert!(!skip_rt_skin_from(None, None, None));
+        assert!(!skip_rt_skin_from(Some("0"), None, None));
+        assert!(skip_rt_skin_from(Some("1"), None, None));
+        assert!(skip_rt_skin_from(Some(" 1 "), Some("0"), Some("0")));
+        assert!(!skip_rt_skin_from(Some("1"), Some("1"), None));
+        assert!(!skip_rt_skin_from(Some("1"), None, Some("1")));
+    }
+
+    #[test]
+    fn leave_out_parses_hex_hashes_and_matches_stages() {
+        assert!(parse_leave_out("").is_empty());
+        let list = parse_leave_out(
+            "02384A60FDA6F2D0, 731a39171b568298 # decal defrag + heat haze\nnot-a-hash; 1234",
+        );
+        assert_eq!(list.len(), 2);
+        assert!(list.contains("02384a60fda6f2d0"));
+        assert!(list.contains("731a39171b568298"));
+
+        let s = shader("compute", b"leave-out-test-shader");
+        assert_eq!(match_leave_out(&[s.clone()], &list), None);
+        let mut with_s = list.clone();
+        with_s.insert(s.hash.clone());
+        assert_eq!(match_leave_out(&[s.clone()], &with_s), Some(s.hash.as_str()));
     }
 }

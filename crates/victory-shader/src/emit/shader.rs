@@ -13,6 +13,50 @@ pub const SAMPLER_SPACE: u32 = 0;
 /// `t<root parameter index>` in this space.
 pub const ROOT_CBV_SPACE: u32 = 1;
 
+/// Parses `VICTORY_MESH_LAUNCH` into the payload size every translated mesh
+/// shader declares (`4` for `"1"` or `"alt"`, `0` otherwise — default off).
+fn parse_mesh_payload_bytes(value: Option<&std::ffi::OsStr>) -> u32 {
+    if value.is_some_and(|v| v == "1" || v == "alt") {
+        4
+    } else {
+        0
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_MESH_PAYLOAD: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_mesh_payload_bytes<R>(bytes: u32, f: impl FnOnce() -> R) -> R {
+    let prev = TEST_MESH_PAYLOAD.replace(Some(bytes));
+    let r = f();
+    TEST_MESH_PAYLOAD.set(prev);
+    r
+}
+
+/// The bytes of payload every translated mesh shader declares and never reads:
+/// `4` when `VICTORY_MESH_LAUNCH=1` (or `alt`), `0` otherwise (default off).
+/// With it the host puts an amplification shader (`victory-gpu::launch`) in
+/// front of each mesh shader, whose payload size must match what the mesh
+/// shader declares; a mesh shader declaring a 4-byte payload is still accepted
+/// without an amplification shader. Included in [`super::translation_fingerprint`]
+/// via `VICTORY_SHADER_SWITCHES` and explicitly so enabling it rebuilds cached
+/// mesh shaders.
+pub fn mesh_payload_bytes() -> u32 {
+    #[cfg(test)]
+    if let Some(bytes) = TEST_MESH_PAYLOAD.get() {
+        return bytes;
+    }
+    static BYTES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| parse_mesh_payload_bytes(std::env::var_os("VICTORY_MESH_LAUNCH").as_deref()))
+}
+
+/// The register space the host's amplification shader binds in (`b0`, `t0`,
+/// `u0`): no translated shader binds there.
+pub const LAUNCH_SPACE: u32 = 9;
+
 /// The root SRV `t<SLOT_STRIDES>` in [`ROOT_CBV_SPACE`] of a shader that
 /// reads buffers through descriptors it picks from the view heap at an
 /// index it computes (SM 6.6 dynamic resources): a raw buffer of
@@ -82,6 +126,8 @@ pub const USER_DISPATCH_SPREAD: u32 = 0x104;
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
     pub const DOUBLES: u64 = 1 << 2;
+    /// ForceEarlyDepthStencil: HLSL's `[earlydepthstencil]` (no `SFI0` bit).
+    pub const EARLY_DEPTH_STENCIL: u64 = 1 << 3;
     pub const RAW_BUFFERS: u64 = 1 << 4;
     pub const MIN_PRECISION: u64 = 1 << 5;
     pub const STENCIL_REF: u64 = 1 << 11;
@@ -775,7 +821,7 @@ impl Shader {
                         mesh.max_vertices,
                         mesh.max_primitives,
                         mesh.topology.into(),
-                        0,
+                        mesh_payload_bytes(),
                     ]
                     .map(|n| Some(i32c(&mut self, n)));
                     let mut node = vec![Some(t)];
@@ -1018,5 +1064,23 @@ mod tests {
         assert_eq!(elems[1].interp, 1);
         assert_eq!(elems[2].interp, 3);
         assert_eq!(elems[3].interp, 3);
+    }
+
+    #[test]
+    fn mesh_payload_defaults_off_and_joins_translation_fingerprint() {
+        use std::ffi::OsStr;
+        assert_eq!(parse_mesh_payload_bytes(None), 0);
+        assert_eq!(parse_mesh_payload_bytes(Some(OsStr::new(""))), 0);
+        assert_eq!(parse_mesh_payload_bytes(Some(OsStr::new("0"))), 0);
+        assert_eq!(parse_mesh_payload_bytes(Some(OsStr::new("1"))), 4);
+        assert_eq!(parse_mesh_payload_bytes(Some(OsStr::new("alt"))), 4);
+        let switches: Vec<&str> = env!("VICTORY_SHADER_SWITCHES").split(',').collect();
+        assert!(
+            switches.contains(&"VICTORY_MESH_LAUNCH"),
+            "VICTORY_MESH_LAUNCH must be hashed into shader cache key"
+        );
+        let fp_off = with_mesh_payload_bytes(0, super::super::translation_fingerprint);
+        let fp_on = with_mesh_payload_bytes(4, super::super::translation_fingerprint);
+        assert_ne!(fp_off, fp_on, "mesh payload size must alter translation_fingerprint");
     }
 }

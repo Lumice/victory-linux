@@ -35,6 +35,11 @@ mod descriptor_data;
 #[path = "float64.rs"]
 mod float64;
 
+/// Format loads that move 16-bit halves without the d16 form, a child
+/// module so it shares the emitter's state.
+#[path = "halves.rs"]
+mod halves;
+
 type Why = &'static str;
 
 /// How an interpolation evaluates an input channel.
@@ -65,6 +70,8 @@ pub(crate) struct Lowered {
     pub root_cbvs: Vec<u8>,
     pub root_srvs: Vec<u8>,
     pub root_uavs: Vec<u8>,
+    /// See [`super::HostShader::half_views`].
+    pub half_views: Vec<(u8, u32)>,
     pub user_data: Vec<UserData>,
     pub samplers: Vec<[u32; 4]>,
     /// The wave size the shader requires of the host, if any.
@@ -75,6 +82,9 @@ pub(crate) struct Lowered {
     /// Whether the program uses wave operations.
     #[cfg(test)]
     pub wave_ops: bool,
+    /// Whether the program declares D3D12's early depth-stencil test.
+    #[cfg(test)]
+    pub early_depth: bool,
     /// Post-optimisation census (tests only).
     #[cfg(test)]
     pub census: super::bitcode::census::Census,
@@ -222,6 +232,11 @@ struct Lower<'a> {
     params: HashMap<Value, (usize, u32)>,
     user_data: Option<V>,
     user_reads: BTreeMap<u32, UserData>,
+    /// Table descriptors read or written sixteen bits a channel
+    /// ([`super::HostShader::half_views`]): root parameter, dword offset.
+    half_views: std::collections::BTreeSet<(u8, u32)>,
+    /// [`Self::places_read_as_halves`], found before the code is lowered.
+    halves_only: std::collections::BTreeSet<(u8, u32)>,
     samplers: Vec<[u32; 4]>,
     descriptors: HashMap<(Site, bool), &'a Source>,
     scalar: HashMap<Site, Address>,
@@ -3377,6 +3392,16 @@ impl<'a> Lower<'a> {
         s.ordered = s.pixel && p.blocks.iter().flat_map(|b| &b.insts).any(sets_pops_packer);
         s.inputs = x.inputs.clone();
         s.outputs = x.outputs.clone();
+        // The console's early depth test, where it asks for one and the
+        // switch is on (`VICTORY_EARLY_DEPTH=1`).
+        if let StageIo::Ps {
+            db_shader_control, ..
+        } = &x.native.io
+            && super::early_depth_of(*db_shader_control, &s.outputs, super::early_depth())
+                == super::EarlyDepth::Given
+        {
+            s.flags |= flags::EARLY_DEPTH_STENCIL;
+        }
         // (the signatures stay whole while the program is lowered: rows of 16-bit values and
         // the like are found by the elements around them; what is left out goes at the end)
         let (drop_in, drop_out) = super::link::left_out(&x.inputs, &x.outputs);
@@ -3700,6 +3725,8 @@ impl<'a> Lower<'a> {
             params: x.res.params.iter().map(|&(v, p, d)| (v, (p, d))).collect(),
             user_data: None,
             user_reads: BTreeMap::new(),
+            half_views: Default::default(),
+            halves_only: Default::default(),
             samplers: Vec::new(),
             descriptors: x
                 .res
@@ -4812,6 +4839,7 @@ impl<'a> Lower<'a> {
 
     fn run(mut self) -> Result<Lowered, Stop> {
         let p = self.x.p;
+        self.halves_only = self.places_read_as_halves();
         let order = crate::ir::reverse_postorder(&p.blocks);
         for (n, &b) in order.iter().enumerate() {
             self.rpo[b] = n;
@@ -4990,12 +5018,15 @@ impl<'a> Lower<'a> {
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
         let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
+        let half_views = std::mem::take(&mut self.half_views).into_iter().collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
         #[cfg(test)]
         let nonuniform_handles = self.s.nonuniform_handles;
         #[cfg(test)]
         let wave_ops = self.s.flags & flags::WAVE_OPS != 0;
+        #[cfg(test)]
+        let early_depth = self.s.flags & flags::EARLY_DEPTH_STENCIL != 0;
         #[cfg(test)]
         let (dxil, census, all_priv_unnamed) = self.s.finish_with_census();
         #[cfg(not(test))]
@@ -5006,10 +5037,13 @@ impl<'a> Lower<'a> {
             root_cbvs,
             root_srvs,
             root_uavs,
+            half_views,
             #[cfg(test)]
             nonuniform_handles,
             #[cfg(test)]
             wave_ops,
+            #[cfg(test)]
+            early_depth,
             #[cfg(test)]
             census,
             #[cfg(test)]
@@ -9369,6 +9403,22 @@ impl<'a> Lower<'a> {
         biased.then(|| self.host_word(RootType::Other(USER_VIEW_BIAS), rp.slot, 0))
     }
 
+    /// The table descriptor `src` is, as (root parameter, dword in the
+    /// table), when the code loads it from a fixed place in a table: the
+    /// load's own place, not the start of the range its used-resource
+    /// entry describes (a range of several descriptors starts before most
+    /// of them). `None` for a descriptor picked at run time, built in the
+    /// code or chosen by control flow.
+    fn table_place(&self, src: &Source) -> Option<(u8, u32)> {
+        let Source::Loaded { load, first } = src else {
+            return None;
+        };
+        let a = self.scalar.get(load)?;
+        let rp = self.x.native.layout.get(a.param)?;
+        (rp.root == RootType::Table && a.dynamic.is_none())
+            .then(|| (rp.slot, a.offset / 4 + u32::from(*first)))
+    }
+
     /// The used-resource entry a descriptor loaded from a table falls in.
     fn used_kind(&self, src: &Source) -> Option<&'a UsedResource> {
         if let Source::Phi { args, .. } | Source::Select { args, .. } | Source::Lanes { args, .. } =
@@ -11344,12 +11394,44 @@ impl<'a> Lower<'a> {
         Ok(h)
     }
 
+    /// Decodes an SDWA destination for a 16-bit result into `(high, keep, sext)`.
+    /// When `sext_on` (`VICTORY_SDWA_SEXT=1`, upstream VIctory #3124) is active,
+    /// `(WORD_0=4, UNUSED_SEXT=1)` sign-extends bit 15 into bits 31..16 and
+    /// reserved `dst_unused=3` is rejected; when off, preserves legacy padding.
+    fn decode_half_sdwa(
+        dst_sel: u8,
+        dst_unused: u8,
+        opsel_high: bool,
+        sext_on: bool,
+    ) -> Result<(bool, bool, bool), Why> {
+        if sext_on {
+            match (dst_sel, dst_unused) {
+                (4, 2) => Ok((opsel_high, true, false)),
+                (5, 2) => Ok((true, true, false)),
+                (4, 1) => Ok((false, false, true)),
+                (4, 0) | (6, 0..=2) => Ok((opsel_high, false, false)),
+                (5, 0 | 1) => Ok((true, false, false)),
+                _ => Err("an SDWA destination of a 16-bit operation"),
+            }
+        } else {
+            match (dst_sel, dst_unused) {
+                (4, 2) => Ok((opsel_high, true, false)),
+                (5, 2) => Ok((true, true, false)),
+                (4 | 6, _) => Ok((opsel_high, false, false)),
+                (5, _) => Ok((true, false, false)),
+                _ => Err("an SDWA destination of a 16-bit operation"),
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn write_half_16(
         &mut self,
         inst: &Inst,
         reg: u8,
         high: bool,
         keep: bool,
+        sext: bool,
         val_16: V,
         is_float: bool,
         guard: Option<V>,
@@ -11361,21 +11443,25 @@ impl<'a> Lower<'a> {
         } else {
             val_16
         };
-        let zext = self.s.m.cast(c, Cast::ZExt, bits16, self.s.t.i32);
-        let old = match inst.read(Reg::V(reg)).map(|o| self.i32_of(o)) {
-            Some(Ok(o)) if keep => o,
-            _ => self.s.m.i32(0),
-        };
-        let r = if high {
-            let low = self.s.m.i32(0xFFFF);
-            let k16 = self.s.m.i32(16);
-            let o = self.s.m.bin(c, Bin::And, old, low);
-            let shifted = self.s.m.bin(c, Bin::Shl, zext, k16);
-            self.s.m.bin(c, Bin::Or, o, shifted)
+        let r = if sext {
+            self.s.m.cast(c, Cast::SExt, bits16, self.s.t.i32)
         } else {
-            let keep_mask = self.s.m.i32(0xFFFF_0000);
-            let o = self.s.m.bin(c, Bin::And, old, keep_mask);
-            self.s.m.bin(c, Bin::Or, o, zext)
+            let zext = self.s.m.cast(c, Cast::ZExt, bits16, self.s.t.i32);
+            let old = match inst.read(Reg::V(reg)).map(|o| self.i32_of(o)) {
+                Some(Ok(o)) if keep => o,
+                _ => self.s.m.i32(0),
+            };
+            if high {
+                let low = self.s.m.i32(0xFFFF);
+                let k16 = self.s.m.i32(16);
+                let o = self.s.m.bin(c, Bin::And, old, low);
+                let shifted = self.s.m.bin(c, Bin::Shl, zext, k16);
+                self.s.m.bin(c, Bin::Or, o, shifted)
+            } else {
+                let keep_mask = self.s.m.i32(0xFFFF_0000);
+                let o = self.s.m.bin(c, Bin::And, old, keep_mask);
+                self.s.m.bin(c, Bin::Or, o, zext)
+            }
         };
         self.write_placed(inst, Reg::V(reg), r, guard);
         if guard.is_none()
@@ -11395,7 +11481,7 @@ impl<'a> Lower<'a> {
                         self.half_ints.insert((new, !high), other);
                     }
                 }
-            } else {
+            } else if !sext {
                 let zf = self.s.m.f16(0);
                 let zi = self.s.m.i16(0);
                 self.half_floats.insert((new, !high), zf);
@@ -11417,18 +11503,13 @@ impl<'a> Lower<'a> {
         let Some(Operand::Vector { reg, .. }) = v.dst else {
             return Err("a 16-bit result outside a VGPR");
         };
-        let mut high = v.opsel >> 3 & 1 != 0;
-        let mut keep = true;
-        if let Some(sd) = v.sdwa {
-            match (sd.dst_sel, sd.dst_unused) {
-                (4, 2) => {}
-                (5, 2) => high = true,
-                (4 | 6, _) => keep = false,
-                (5, _) => (high, keep) = (true, false),
-                _ => return Err("an SDWA destination of a 16-bit operation"),
-            }
-        }
-        self.write_half_16(inst, reg, high, keep, val_16, is_float, guard);
+        let opsel_high = v.opsel >> 3 & 1 != 0;
+        let (high, keep, sext) = if let Some(sd) = v.sdwa {
+            Self::decode_half_sdwa(sd.dst_sel, sd.dst_unused, opsel_high, super::sdwa_sext())?
+        } else {
+            (opsel_high, true, false)
+        };
+        self.write_half_16(inst, reg, high, keep, sext, val_16, is_float, guard);
         Ok(())
     }
 
@@ -11532,34 +11613,36 @@ impl<'a> Lower<'a> {
         let Some(Operand::Vector { reg, .. }) = v.dst else {
             return Err("a 16-bit result outside a VGPR");
         };
-        let mut high = v.opsel >> 3 & 1 != 0;
-        // SDWA: the word written, the other one kept (preserve) or zero
-        // (pad; a sign extension above the high word adds nothing).
-        let mut keep = true;
-        if let Some(sd) = v.sdwa {
-            match (sd.dst_sel, sd.dst_unused) {
-                (4, 2) => {}
-                (5, 2) => high = true,
-                (4 | 6, _) => keep = false,
-                (5, _) => (high, keep) = (true, false),
-                _ => return Err("an SDWA destination of a 16-bit operation"),
-            }
-        }
-        let c = self.cur;
-        let old = match inst.read(Reg::V(reg)).map(|o| self.i32_of(o)) {
-            Some(Ok(o)) if keep => o,
-            _ => self.s.m.i32(0),
-        };
-        let (k16, low) = (self.s.m.i32(16), self.s.m.i32(0xFFFF));
-        let x = self.s.m.bin(c, Bin::And, x, low);
-        let r = if high {
-            let o = self.s.m.bin(c, Bin::And, old, low);
-            let x = self.s.m.bin(c, Bin::Shl, x, k16);
-            self.s.m.bin(c, Bin::Or, o, x)
+        let opsel_high = v.opsel >> 3 & 1 != 0;
+        // SDWA: the word written, the other one kept (preserve), bit 15 copied
+        // upward (sext: dst_unused 1 with WORD_0 when VICTORY_SDWA_SEXT=1), or
+        // zero (pad; a sign extension above the high word or a whole dword adds
+        // nothing). Reserved dst_unused 3 is refused when VICTORY_SDWA_SEXT=1.
+        let (high, keep, sext) = if let Some(sd) = v.sdwa {
+            Self::decode_half_sdwa(sd.dst_sel, sd.dst_unused, opsel_high, super::sdwa_sext())?
         } else {
-            let keep = self.s.m.i32(0xFFFF_0000);
-            let o = self.s.m.bin(c, Bin::And, old, keep);
-            self.s.m.bin(c, Bin::Or, o, x)
+            (opsel_high, true, false)
+        };
+        let c = self.cur;
+        let (k16, low) = (self.s.m.i32(16), self.s.m.i32(0xFFFF));
+        let r = if sext {
+            let t = self.s.m.bin(c, Bin::Shl, x, k16);
+            self.s.m.bin(c, Bin::AShr, t, k16)
+        } else {
+            let old = match inst.read(Reg::V(reg)).map(|o| self.i32_of(o)) {
+                Some(Ok(o)) if keep => o,
+                _ => self.s.m.i32(0),
+            };
+            let x = self.s.m.bin(c, Bin::And, x, low);
+            if high {
+                let o = self.s.m.bin(c, Bin::And, old, low);
+                let x = self.s.m.bin(c, Bin::Shl, x, k16);
+                self.s.m.bin(c, Bin::Or, o, x)
+            } else {
+                let keep = self.s.m.i32(0xFFFF_0000);
+                let o = self.s.m.bin(c, Bin::And, old, keep);
+                self.s.m.bin(c, Bin::Or, o, x)
+            }
         };
         self.write_placed(inst, Reg::V(reg), r, guard);
         Ok(())
@@ -14156,6 +14239,16 @@ impl<'a> Lower<'a> {
             .copied()
             .ok_or("an untracked buffer")?;
         let used = self.used_kind(src);
+        // Sixteen bits a channel through a view of a table (`VICTORY_HALF_VIEWS=1`):
+        // the bits go as unsigned integers, and the host is told so it shows
+        // 16-bit float or signed buffer views there as their unsigned twins.
+        let place = typed.then(|| self.table_place(src)).flatten().filter(|p| {
+            self.halves_only.contains(p) && (d16 || self.format_load_read_as_halves(inst))
+        });
+        let halves = place.is_some();
+        if let Some(place) = place {
+            self.half_views.insert(place);
+        }
         let (base, extra) = self.built_offset(src)?;
         if base != 0 {
             let b = self.s.m.i32(base);
@@ -14370,6 +14463,8 @@ impl<'a> Lower<'a> {
             let mut vals =
                 self.vgprs(inst, data.as_ref().ok_or("buffer store data")?, regs as u8)?;
             if d16 {
+                // Through a view of a table each half is stored as it is
+                // (`halves`). Reached another way:
                 // shortcut: d16 data is taken as f16 (integer formats would
                 // keep 16 bits), widened for the 32-bit float store.
                 let mut wide = Vec::new();
@@ -14378,6 +14473,11 @@ impl<'a> Lower<'a> {
                     if k % 2 == 1 {
                         let k16 = self.s.m.i32(16);
                         x = self.s.m.bin(c, Bin::LShr, x, k16);
+                    }
+                    if halves {
+                        let low = self.s.m.i32(0xffff);
+                        wide.push(self.s.m.bin(c, Bin::And, x, low));
+                        continue;
                     }
                     let f32t = self.s.t.f32;
                     let f = self
@@ -14390,16 +14490,24 @@ impl<'a> Lower<'a> {
             let mut args = Vec::new();
             let (op, name) = if typed {
                 // shortcut: typed stores are taken to write all four channels
-                // of a float format.
+                // of a float format (or four unsigned integers when `halves`).
                 if count != 4 || *offen || *offset != 0 {
                     return Err("a typed buffer store of some channels or at an offset");
                 }
-                args.push(self.handle(site, src, false, (10 | u, 0x409))?);
+                let component = if halves { 0x405 } else { 0x409 };
+                args.push(self.handle(site, src, false, (10 | u, component))?);
                 args.extend([index.unwrap_or(self.s.m.i32(0)), iu]);
                 for x in vals {
-                    args.push(self.as_float(x));
+                    args.push(if halves { x } else { self.as_float(x) });
                 }
-                (69, "bufferStore.f32")
+                (
+                    69,
+                    if halves {
+                        "bufferStore.i32"
+                    } else {
+                        "bufferStore.f32"
+                    },
+                )
             } else {
                 match index {
                     // A raw buffer (stride 1) written by index: the index is the byte.
@@ -14455,16 +14563,30 @@ impl<'a> Lower<'a> {
             if uav {
                 self.s.flags |= flags::TYPED_UAV_LOADS;
             }
-            let h = self.handle(site, src, false, (10 | u, 0x409))?;
             let index = index.unwrap_or(self.s.m.i32(0));
-            self.s.op(
-                c,
-                "bufferLoad.f32",
-                Attr::ReadOnly,
-                self.s.t.res_ret,
-                68,
-                &[h, index, iu],
-            )
+            if halves {
+                let h = self.handle(site, src, false, (10 | u, 0x405))?;
+                let i32t = self.s.t.i32;
+                let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
+                self.s.op(
+                    c,
+                    "bufferLoad.i32",
+                    Attr::ReadOnly,
+                    ret,
+                    68,
+                    &[h, index, iu],
+                )
+            } else {
+                let h = self.handle(site, src, false, (10 | u, 0x409))?;
+                self.s.op(
+                    c,
+                    "bufferLoad.f32",
+                    Attr::ReadOnly,
+                    self.s.t.res_ret,
+                    68,
+                    &[h, index, iu],
+                )
+            }
         } else {
             let mask = self.s.m.i8((1u8 << count) - 1);
             let align = self.s.m.i32(4);
@@ -14514,7 +14636,7 @@ impl<'a> Lower<'a> {
             return Err("a buffer result");
         };
         if d16 {
-            if self.native_16bit && !f16_nearest_on() {
+            if self.native_16bit && !f16_nearest_on() && !halves {
                 let half = self.s.m.half();
                 let i32t = self.s.t.i32;
                 let k16 = self.s.m.i32(16);
@@ -14527,7 +14649,8 @@ impl<'a> Lower<'a> {
                         let lo = self.s.m.cast(c, Cast::FpTrunc, f0, half);
                         let hi = if 2 * k + 1 < count {
                             let f1 = self.s.m.extract(c, r, 2 * k + 1);
-                            self.s.m.cast(c, Cast::FpTrunc, f1, half)
+                            let hi = self.s.m.cast(c, Cast::FpTrunc, f1, half);
+                            hi
                         } else {
                             self.s.m.f16(0)
                         };
@@ -14552,16 +14675,21 @@ impl<'a> Lower<'a> {
                 }
                 return Ok(());
             }
-            // Two f16 channels per VGPR (an odd last high half 0).
+            // Two f16 channels per VGPR (an odd last high half 0); through
+            // a view of a table (`halves`), the 16 bits of each as they are.
             let k16 = self.s.m.i32(16);
             let i32t = self.s.t.i32;
             for k in 0..count.div_ceil(2) {
                 let mut x = None;
                 for ch in (2 * k..(2 * k + 2).min(count)).rev() {
                     let f = self.s.m.extract(c, r, ch);
-                    let h = self
-                        .s
-                        .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f]);
+                    let h = if halves {
+                        let low = self.s.m.i32(0xffff);
+                        self.s.m.bin(c, Bin::And, f, low)
+                    } else {
+                        self.s
+                            .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f])
+                    };
                     x = Some(match x {
                         Some(hi) => {
                             let hi = self.s.m.bin(c, Bin::Shl, hi, k16);
@@ -14576,7 +14704,8 @@ impl<'a> Lower<'a> {
         }
         for k in 0..count {
             let x = self.s.m.extract(c, r, k);
-            let x = self.as_int(x);
+            // (Integers already where the load moved halves.)
+            let x = if halves { x } else { self.as_int(x) };
             self.write(inst, Reg::V(reg + k as u8), x, guard);
         }
         Ok(())
@@ -16820,5 +16949,215 @@ mod tests {
         //    budget fallback succeeds cleanly without overflowing 8192 dwords.
         let near_full = lower_w64(&split_prog, 63, 1);
         assert!(!near_full.dxil.is_empty());
+    }
+
+    #[test]
+    fn sdwa_sext_sign_extends_word0_and_rejects_reserved_dst_unused() {
+        assert!(
+            env!("VICTORY_SHADER_SWITCHES")
+                .split(',')
+                .any(|s| s == "VICTORY_SDWA_SEXT"),
+            "VICTORY_SDWA_SEXT must be in VICTORY_SHADER_SWITCHES"
+        );
+        // Pure decoder checks: off preserves legacy zero-pad and ignores reserved 3.
+        assert_eq!(super::Lower::decode_half_sdwa(4, 1, false, false), Ok((false, false, false)));
+        assert_eq!(super::Lower::decode_half_sdwa(4, 3, false, false), Ok((false, false, false)));
+        // On: WORD_0 + UNUSED_SEXT sign-extends; reserved dst_unused=3 is rejected.
+        assert_eq!(super::Lower::decode_half_sdwa(4, 1, false, true), Ok((false, false, true)));
+        assert_eq!(super::Lower::decode_half_sdwa(4, 0, false, true), Ok((false, false, false)));
+        assert_eq!(super::Lower::decode_half_sdwa(4, 2, false, true), Ok((false, true, false)));
+        assert_eq!(super::Lower::decode_half_sdwa(5, 1, false, true), Ok((true, false, false)));
+        assert_eq!(super::Lower::decode_half_sdwa(6, 2, false, true), Ok((false, false, false)));
+        assert!(super::Lower::decode_half_sdwa(4, 3, false, true).is_err());
+        assert!(super::Lower::decode_half_sdwa(5, 3, false, true).is_err());
+        assert!(super::Lower::decode_half_sdwa(6, 3, false, true).is_err());
+
+        // Fingerprint changes when VICTORY_SDWA_SEXT toggles.
+        let fp_off = super::super::with_sdwa_sext(false, super::super::translation_fingerprint);
+        let fp_on = super::super::with_sdwa_sext(true, super::super::translation_fingerprint);
+        assert_ne!(fp_off, fp_on);
+
+        // End-to-end lowering of VOP2 `v_add_f16 v1, v0, v0` with SDWA dst_sel=4.
+        let lower_sdwa = |dst_unused: u32, sext_on: bool| {
+            let word0 = (0x32u32 << 25) | (1 << 17) | 0xF9;
+            let word1 = (4 << 8) | (dst_unused << 11) | (4 << 16) | (4 << 24);
+            // Export v1 to LDS so optimization does not DCE it.
+            let prog = [
+                word0,
+                word1,
+                0xD834_0000,
+                0x0000_0100, // ds_write_b32 v0, v1
+                0xBF81_0000, // s_endpgm
+            ];
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64: false,
+                vgprs: 4,
+                layout: vec![],
+                used: vec![],
+                io: StageIo::Cs(ComputeIo {
+                    rsrc2: 1 << 15,
+                    threads: [32, 1, 1],
+                }),
+                code: prog.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let p = ir::build(&native.code, false, 4).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+            let io = io::raise(&p, &native).unwrap();
+            super::super::with_sdwa_sext(sext_on, || {
+                lower(&Parts {
+                    native: &native,
+                    p: &p,
+                    st: &st,
+                    io: &io,
+                    res: &res,
+                    inputs: vec![],
+                    outputs: vec![],
+                    prims: vec![],
+                    mesh_stride: 0,
+                    ieee_mode: false,
+                })
+            })
+        };
+
+        let off_sext = lower_sdwa(1, false).expect("legacy lowers dst_unused=1");
+        let on_sext = lower_sdwa(1, true).expect("VICTORY_SDWA_SEXT lowers dst_unused=1");
+        assert_ne!(
+            off_sext.dxil, on_sext.dxil,
+            "VICTORY_SDWA_SEXT=1 must change DXIL emitted for dst_sel=WORD_0 dst_unused=SEXT"
+        );
+        assert!(
+            lower_sdwa(3, false).is_ok(),
+            "legacy accepts reserved dst_unused=3"
+        );
+        assert!(
+            lower_sdwa(3, true).is_err(),
+            "VICTORY_SDWA_SEXT=1 must reject reserved dst_unused=3"
+        );
+    }
+
+    #[test]
+    fn half_views_opt_in_handles_d16_and_half_read_format_loads() {
+        use crate::native::{ResourceType, RootParam, RootType, UsedResource};
+        assert!(
+            env!("VICTORY_SHADER_SWITCHES")
+                .split(',')
+                .any(|s| s == "VICTORY_HALF_VIEWS"),
+            "VICTORY_HALF_VIEWS must be in VICTORY_SHADER_SWITCHES"
+        );
+        let fp_off = super::super::with_half_views(false, super::super::translation_fingerprint);
+        let fp_on = super::super::with_half_views(true, super::super::translation_fingerprint);
+        assert_ne!(fp_off, fp_on);
+
+        const fn s_load_dwordx4(dst: u8, sbase: u8, off: u32) -> [u32; 2] {
+            [
+                (0x3Du32 << 26) | (0x02 << 18) | ((dst as u32) << 6) | ((sbase as u32) >> 1),
+                (125 << 25) | off,
+            ]
+        }
+        const fn mubuf_idxen(op: u32, vdata: u8, vaddr: u8, srsrc: u8) -> [u32; 2] {
+            [
+                (0x38u32 << 26) | (op << 18) | (1 << 13),
+                (0x80 << 24)
+                    | (((srsrc as u32) >> 2) & 0x1F) << 16
+                    | ((vdata as u32) << 8)
+                    | (vaddr as u32),
+            ]
+        }
+        let lower_prog = |words: &[u32], on: bool| {
+            let view = |kind: ResourceType, table_offset_dwords: u32| UsedResource {
+                kind,
+                root: RootType::Table,
+                table_offset_dwords,
+                lower_bound: table_offset_dwords / 8,
+                stride: 4,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            };
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64: false,
+                vgprs: 8,
+                layout: vec![
+                    RootParam {
+                        root: RootType::Constants,
+                        table_offset_dwords: 0,
+                        sgprs: 4,
+                        base_register: 0,
+                        user_data: 0,
+                        slot: 0,
+                    },
+                    RootParam {
+                        root: RootType::Table,
+                        table_offset_dwords: 0,
+                        sgprs: 1,
+                        base_register: 0,
+                        user_data: 4,
+                        slot: 1,
+                    },
+                ],
+                used: vec![view(ResourceType::Srv, 0), view(ResourceType::Uav, 8)],
+                io: StageIo::Cs(ComputeIo {
+                    rsrc2: (5 << 1) | (1 << 15),
+                    threads: [32, 1, 1],
+                }),
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let p = ir::build(&native.code, false, 8).expect("ir::build");
+            let st = structure::structure(&p).expect("structure");
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+                .expect("resource::track");
+            let io = io::raise(&p, &native).expect("io::raise");
+            super::super::with_half_views(on, || {
+                lower(&Parts {
+                    native: &native,
+                    p: &p,
+                    st: &st,
+                    io: &io,
+                    res: &res,
+                    inputs: Vec::new(),
+                    outputs: Vec::new(),
+                    prims: Vec::new(),
+                    mesh_stride: 0,
+                    ieee_mode: false,
+                })
+                .expect("lower")
+            })
+        };
+
+        // 1) d16 load from (1, 0) + d16 store to (1, 8).
+        let mut d16_words = vec![0xBE85_0380u32]; // s_mov_b32 s5, 0
+        d16_words.extend_from_slice(&s_load_dwordx4(8, 4, 0));
+        d16_words.extend_from_slice(&s_load_dwordx4(12, 4, 0x20));
+        d16_words.extend_from_slice(&mubuf_idxen(0x83, 1, 0, 8)); // buffer_load_format_d16_xyzw
+        d16_words.extend_from_slice(&mubuf_idxen(0x87, 1, 0, 12)); // buffer_store_format_d16_xyzw
+        d16_words.push(0xBF81_0000); // s_endpgm
+        let off = lower_prog(&d16_words, false);
+        let on = lower_prog(&d16_words, true);
+        assert!(off.half_views.is_empty(), "default-off must emit no half_views");
+        assert_eq!(on.half_views, vec![(1, 0), (1, 8)]);
+        assert_ne!(off.dxil, on.dxil);
+
+        // 2) Whole-dword buffer_load_format_x consumed only by v_cvt_f32_f16 -> half view.
+        let mut cvt_words = vec![0xBE85_0380u32];
+        cvt_words.extend_from_slice(&s_load_dwordx4(8, 4, 0));
+        cvt_words.extend_from_slice(&mubuf_idxen(0x00, 1, 0, 8)); // buffer_load_format_x v1, v0, s[8:11]
+        cvt_words.push(0x7E04_1701); // v_cvt_f32_f16 v2, v1
+        cvt_words.extend_from_slice(&[0xD834_0000, 0x0000_0200]); // ds_write_b32 v0, v2
+        cvt_words.push(0xBF81_0000);
+        let cvt_on = lower_prog(&cvt_words, true);
+        assert_eq!(cvt_on.half_views, vec![(1, 0)]);
+
+        // 3) Whole-dword buffer_load_format_x consumed as a plain float -> NOT a half view.
+        let mut float_words = vec![0xBE85_0380u32];
+        float_words.extend_from_slice(&s_load_dwordx4(8, 4, 0));
+        float_words.extend_from_slice(&mubuf_idxen(0x00, 1, 0, 8));
+        float_words.push(0x0604_0301); // v_add_f32 v2, v1, v1
+        float_words.extend_from_slice(&[0xD834_0000, 0x0000_0200]);
+        float_words.push(0xBF81_0000);
+        let float_on = lower_prog(&float_words, true);
+        assert!(float_on.half_views.is_empty());
     }
 }

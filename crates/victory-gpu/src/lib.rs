@@ -56,6 +56,8 @@ mod over;
 mod indirect;
 #[cfg(windows)]
 mod inplace;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod launch;
 pub mod list;
 pub mod object;
 #[cfg_attr(not(windows), allow(dead_code))]

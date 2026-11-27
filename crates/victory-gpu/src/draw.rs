@@ -1284,7 +1284,14 @@ impl State {
             let t = stage.translated();
             let uav_bindings = page_writes.then(|| stage.shader.uav_writes());
             STORES.set(t.stores);
-            let made = self.tables(list, &t.used, &t.host.root_indexed_views, compute, uav_bindings);
+            let made = self.tables(
+                list,
+                &t.used,
+                &t.host.root_indexed_views,
+                &t.host.half_views,
+                compute,
+                uav_bindings,
+            );
             STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!("a draw whose descriptor table found no free slots is dropped");
@@ -2813,6 +2820,12 @@ impl State {
             crate::pipeline::note_why("a walk of ray-tracing structures that are not built (VICTORY_BVH_HOLD=1)".to_owned());
             return;
         }
+        // Dead RT skinning pass (`CSComputeSkinning*`) with BVH builder off.
+        if crate::pipeline::skips_rt_skin(self.pipeline as This) {
+            #[cfg(feature = "diagnostics")]
+            crate::pipeline::note_why("RT skinning without BVH (VICTORY_SKIP_RT_SKIN=1)".to_owned());
+            return;
+        }
         // The ray-tracing structure builder's stages run all or none.
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -3344,26 +3357,58 @@ impl State {
                 Ok(l6) => {
                     #[cfg(feature = "diagnostics")]
                     list.note_op(|| self.op_text(format!("mesh {x}"), false));
-                    self.mesh_scissor(list, true);
-                    // SAFETY: an open list with everything set.
-                    unsafe { l6.DispatchMesh(x, 1, 1) };
-                    self.mesh_scissor(list, false);
                     let hp = crate::pipeline::host_pipeline_peek(self.pipeline as This);
-                    if crate::drawdebug::recording()
-                        && let Some(p) = hp
-                    {
-                        self.capture_draw(
-                            list,
-                            p,
-                            "dispatch_mesh",
-                            Some(crate::drawdebug::DirectArgs::DispatchMesh { groups_x: x }),
-                            None,
-                        );
+                    let launch = hp.and_then(|p| p.launch.as_ref());
+                    self.mesh_scissor(list, true);
+                    // With the launch stage the count goes to it as a root
+                    // constant (`crate::launch`).
+                    let executed = match launch {
+                        Some(launch) if crate::launch::now() => {
+                            crate::launch::record(list, launch.roots, crate::launch::Launch::Direct(x))
+                        }
+                        // The off phase (`VICTORY_MESH_LAUNCH=alt`): the same
+                        // pipeline without the amplification stage.
+                        Some(launch) => {
+                            if let Some(plain) = launch.plain() {
+                                // SAFETY: an open list and a live pipeline of
+                                // the same root signature; everything set.
+                                unsafe {
+                                    list.list.SetPipelineState(plain);
+                                    l6.DispatchMesh(x, 1, 1);
+                                }
+                                self.host_pipeline = windows::core::Interface::as_raw(plain) as usize;
+                                list.keep(plain);
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        // SAFETY: an open list with everything set.
+                        None => {
+                            unsafe { l6.DispatchMesh(x, 1, 1) };
+                            true
+                        }
+                    };
+                    self.mesh_scissor(list, false);
+                    if !executed {
+                        false
+                    } else {
+                        if crate::drawdebug::recording()
+                            && let Some(p) = hp
+                        {
+                            self.capture_draw(
+                                list,
+                                p,
+                                "dispatch_mesh",
+                                Some(crate::drawdebug::DirectArgs::DispatchMesh { groups_x: x }),
+                                None,
+                            );
+                        }
+                        Self::note_executed_write(list, hp, false);
+                        self.mark_targets_drawn();
+                        DRAWN.fetch_add(1, Ordering::Relaxed);
+                        true
                     }
-                    Self::note_executed_write(list, hp, false);
-                    self.mark_targets_drawn();
-                    DRAWN.fetch_add(1, Ordering::Relaxed);
-                    true
                 }
                 Err(_) => false,
             };
@@ -3487,11 +3532,18 @@ impl State {
     /// once: its constant data is copied at submission either way, and the
     /// big tables the world binds would otherwise take hundreds of slots per
     /// draw, wrapping the dynamic slots onto lists not yet submitted.
+    ///
+    /// `half`: the table descriptors the shader moves sixteen bits a channel
+    /// as unsigned integers (`HostShader::half_views`, under
+    /// `VICTORY_HALF_VIEWS=1`). A table with a 16-bit float or signed buffer
+    /// view at one of them is made afresh with that view in the unsigned format
+    /// of the same layout (`descriptor::host::half_view`).
     pub(crate) fn tables(
         &mut self,
         list: &HostList,
         used: &[UsedResource],
         indexed: &[RootIndexedView],
+        half: &[(u8, u32)],
         compute: bool,
         uav_bindings: Option<&crate::page_writes::BufferWriteBindings>,
     ) -> Vec<(u8, u32)> {
@@ -3502,6 +3554,33 @@ impl State {
             .filter(|u| u.kind == ResourceType::Cbv)
             .map(|u| u.slot)
             .collect();
+        let halved = |state: &Self, slot: u8, at: u32| -> Option<View> {
+            if !half.contains(&(slot, at)) {
+                return None;
+            }
+            let Some(&Root::Table(table)) = state.roots_ref(compute).get(usize::from(slot)) else {
+                return None;
+            };
+            crate::descriptor::host::half_view(&crate::descriptor::view(table + u64::from(at) * 4)?)
+        };
+        for &(slot, at) in half {
+            let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
+                continue;
+            };
+            let Some(view) = crate::descriptor::view(table + u64::from(at) * 4) else {
+                continue;
+            };
+            if crate::descriptor::host::half_view(&view).is_some() {
+                if !fresh.contains(&slot) {
+                    fresh.push(slot);
+                }
+            } else if let Some(format) = crate::descriptor::host::half_inexact(&view) {
+                once!(
+                    format,
+                    "a shader moves a buffer's 16-bit channels as integers through a view whose values the console converts: they are read and written unconverted"
+                );
+            }
+        }
         // Tables reaching past a host heap smaller than the title's (the
         // host's limit, 1,000,000 views on NVIDIA) are made afresh too: the
         // title's slots there have no host slot of their own.
@@ -3563,6 +3642,13 @@ impl State {
                     index.byte_offset.wrapping_add(constant << index.shift) / 32
                 })
                 .collect();
+            // The descriptors the shader moves halves through are made too,
+            // and the table reaches them even past the range starts in `used`.
+            selected.extend(
+                half.iter()
+                    .filter(|&&(s, _)| s == slot)
+                    .map(|&(_, at)| at / 8),
+            );
             selected.sort_unstable();
             selected.dedup();
             let n = entries
@@ -3587,6 +3673,7 @@ impl State {
                     let at = table + u64::from(k) * 32;
                     // SAFETY: a descriptor slot in title memory.
                     unsafe { (at as *const [u32; 3]).read_unaligned() }.hash(&mut h);
+                    half.contains(&(slot, k * 8)).hash(&mut h);
                 }
                 (table, n, h.finish())
             };
@@ -3689,7 +3776,10 @@ impl State {
                         }
                     }
                     Some(view) => {
-                        host.make_at(index, &view);
+                        match halved(self, slot, k * 8) {
+                            Some(shown) => host.make_at(index, &shown),
+                            None => host.make_at(index, &view),
+                        }
                         let kind = used.map(|u| u.kind).or_else(|| {
                             selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
                         });
@@ -4053,6 +4143,11 @@ impl State {
             crate::pipeline::note_why("a walk of ray-tracing structures that are not built (VICTORY_BVH_HOLD=1)".to_owned());
             return false;
         }
+        if crate::pipeline::skips_rt_skin(self.pipeline as This) {
+            #[cfg(feature = "diagnostics")]
+            crate::pipeline::note_why("RT skinning without BVH (VICTORY_SKIP_RT_SKIN=1)".to_owned());
+            return false;
+        }
         const DRAW: u32 = 0;
         const INDEXED: u32 = 1;
         const DISPATCH: u32 = 2;
@@ -4138,6 +4233,69 @@ impl State {
         if kind == MESH && (mesh_test() == 1 || !mesh_kept(self.pipeline)) {
             why("mesh draws are switched off (VICTORY_MESH_TEST=skip)");
             return false;
+        }
+        // One mesh record of a pipeline with the amplification launch stage:
+        // the draw reads and clamps the record itself in GPU pipeline order
+        // (`crate::launch`), without a clamp compute pass or UAV drains.
+        if kind == MESH
+            && max == 1
+            && count.is_none()
+            && let Some(launch) = &p.launch
+            && crate::launch::now()
+        {
+            let offset = args.offset(arguments);
+            if !offset.is_multiple_of(4) {
+                why("a mesh record not 4-byte aligned");
+                return false;
+            }
+            self.window = None;
+            if p.stages.iter().any(|stage| stage.translated().stores) {
+                list.gather_close_reason(crate::segment_hazard::CloseReason::StoreDraw);
+            }
+            args.refresh(list, arguments, len);
+            if !self.prepare_for(list, false, true) {
+                why("prepare failed");
+                return false;
+            }
+            #[cfg(feature = "diagnostics")]
+            list.note_op(|| {
+                self.op_text(
+                    format!("indirect kind {kind} max {max} at {arguments:#x} launched"),
+                    false,
+                )
+            });
+            // SAFETY: a live buffer.
+            let record = unsafe { args.buffer.GetGPUVirtualAddress() } + offset;
+            list.keep(&args.buffer);
+            self.mesh_scissor(list, true);
+            let launched = crate::launch::record(list, launch.roots, crate::launch::Launch::Record(record));
+            self.mesh_scissor(list, false);
+            if !launched {
+                why("no budget for the launch");
+                return false;
+            }
+            if crate::drawdebug::recording() {
+                self.capture_draw(
+                    list,
+                    p,
+                    "indirect_mesh",
+                    None,
+                    Some(crate::drawdebug::IndirectCapture {
+                        kind,
+                        stride,
+                        max,
+                        args_va: arguments,
+                        count_va: count,
+                        bounded: &args.buffer,
+                        offset,
+                        is_spread,
+                    }),
+                );
+            }
+            Self::note_executed_write(list, Some(p), false);
+            self.mark_targets_drawn();
+            DRAWN.fetch_add(1, Ordering::Relaxed);
+            return true;
         }
         // A window of records clamped in one pass (`windows`): for single
         // records without a count buffer, drawn by shaders that store to no
@@ -4465,6 +4623,22 @@ impl State {
         if !ran {
             why("prepare failed");
             return false;
+        }
+        // A mesh call the launch stage does not take (a count buffer, more
+        // than one record, or the off phase of `VICTORY_MESH_LAUNCH=alt`):
+        // the same pipeline without the amplification stage.
+        if kind == MESH
+            && let Some(launch) = &p.launch
+        {
+            let Some(plain) = launch.plain() else {
+                why("no host pipeline without the launch stage");
+                return false;
+            };
+            // SAFETY: an open list and a live pipeline of the same root
+            // signature.
+            unsafe { list.list.SetPipelineState(plain) };
+            self.host_pipeline = windows::core::Interface::as_raw(plain) as usize;
+            list.keep(plain);
         }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
