@@ -361,9 +361,9 @@ impl Module {
         }
         let V::Inst(i) = v else { return 0 };
         match self.insts[i as usize].op {
-            Op::Bin(Bin::Shl, a, b) => match self.int_value(b) {
-                Some(sh) if (0..32).contains(&sh) => {
-                    (self.low_zero_bits_depth(a, depth - 1) + sh as u32).min(32)
+            Op::Bin(Bin::Shl, a, b) => match self.const_u32_expr(b, 3) {
+                Some(sh) if sh < 32 => {
+                    (self.low_zero_bits_depth(a, depth - 1) + sh).min(32)
                 }
                 _ => 0,
             },
@@ -404,48 +404,6 @@ impl Module {
             }
         }
         (Some(v), 0)
-    }
-
-    /// Returns true if `v` is provably an integer multiple of `m` (`m > 0`).
-    pub fn is_multiple_of(&self, v: V, m: u32) -> bool {
-        m != 0 && self.is_multiple_of_depth(v, m, 6)
-    }
-
-    fn is_multiple_of_depth(&self, v: V, m: u32, depth: u8) -> bool {
-        if let Some(k) = self.int_value(v) {
-            return (k as u32).is_multiple_of(m);
-        }
-        if depth == 0 {
-            return false;
-        }
-        let V::Inst(i) = v else { return false };
-        match self.insts[i as usize].op {
-            Op::Bin(Bin::Mul, a, b) => {
-                self.is_multiple_of_depth(a, m, depth - 1)
-                    || self.is_multiple_of_depth(b, m, depth - 1)
-            }
-            Op::Bin(Bin::Add | Bin::Sub, a, b) => {
-                self.is_multiple_of_depth(a, m, depth - 1)
-                    && self.is_multiple_of_depth(b, m, depth - 1)
-            }
-            Op::Bin(Bin::Shl, a, b) => {
-                if self.is_multiple_of_depth(a, m, depth - 1) {
-                    return true;
-                }
-                if let Some(sh) = self.int_value(b)
-                    && (0..32).contains(&sh)
-                {
-                    let factor = 1u32 << sh as u32;
-                    return factor.is_multiple_of(m);
-                }
-                false
-            }
-            Op::Select(_, t, f) => {
-                self.is_multiple_of_depth(t, m, depth - 1)
-                    && self.is_multiple_of_depth(f, m, depth - 1)
-            }
-            _ => false,
-        }
     }
 
     /// The value of an integer constant; `None` for anything else.

@@ -372,16 +372,18 @@ pub(crate) fn with_native_16bit<R>(host: bool, switch: bool, f: impl FnOnce() ->
     r
 }
 
-/// Vectorize multi-dword uniform `s_buffer_load_dwordx2..x16` (and multi-dword
-/// root-SRV `global_load_dwordx2..x4`) into up to 4-dword `rawBufferLoad` /
-/// aligned `cbufferLoadLegacy` calls, and narrow unread trailing components in
-/// `opt::DEAD` (`VICTORY_SHADER_WIDE_SBUF`, default `0` = off):
+/// Vectorize uniform multi-dword buffer loads and narrow unread raw-load
+/// components in `opt::DEAD` (`VICTORY_SHADER_WIDE_SBUF`, default `0` = off):
 /// - `0` / unset: legacy per-dword loads (unchanged).
-/// - `1`: branchless exact vectorization on unbounded root SRVs (`Source::Built`),
-///   structured heap SRVs whose chunks provably cannot straddle the view's
-///   `stride`-aligned end, 16-byte-aligned dynamic CBVs, plus `narrow_raw_loads`.
-/// - `2`: `1` plus a single uniform `getDimensions` bounds-check diamond on
-///   unproven / raw (`stride == 0`) / dynamically-picked heap SRVs.
+/// - `1`: branchless, unconditionally exact vectorization: 16-byte-aligned
+///   dynamic CBV loads (`cbufferLoadLegacy` rows when `low_zero_bits(addr) >= 4`)
+///   plus `opt::narrow_raw_loads` (shrinks `rawBufferLoad` masks to the highest
+///   extracted component). Never emits unguarded wide `rawBufferLoad` because
+///   both heap SRVs and `victory-gpu` root SRVs (`bounded_root_srvs() = true`)
+///   are bounded raw views where a straddling wide load zeroes all channels on
+///   NVIDIA (`fxceless` b1d777a8).
+/// - `2`: `1` plus `getDimensions`-guarded (`bounded = true`) wide
+///   `rawBufferLoad` on multi-dword SRV loads in `smem()` and `flat()`.
 ///
 /// Part of the translation: `build.rs` hashes `VICTORY_SHADER_WIDE_SBUF` into
 /// [`translation_fingerprint`].

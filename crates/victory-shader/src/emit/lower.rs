@@ -2047,6 +2047,7 @@ fn find_bounded_loops(
                     let trips: Option<u64> = if step > 0 {
                         let s = step as u64;
                         let init_u_min = *inits.iter().min().unwrap();
+                        let init_u_max = *inits.iter().max().unwrap();
                         let init_s_min = inits.iter().map(|&x| x as i32).min().unwrap();
                         let init_s_max = inits.iter().map(|&x| x as i32).max().unwrap();
                         match op {
@@ -2054,7 +2055,7 @@ fn find_bounded_loops(
                                 max_u32(p, &def_inst, bound, 5).and_then(|mb| {
                                     let no_wrap = u64::from(mb) + s <= u64::from(u32::MAX)
                                         && (!is_post
-                                            || u64::from(init_u_min) + s <= u64::from(u32::MAX));
+                                            || u64::from(init_u_max) + s <= u64::from(u32::MAX));
                                     if !no_wrap {
                                         return None;
                                     }
@@ -3326,12 +3327,12 @@ impl<'a> Lower<'a> {
                 }
             }
         };
-        if super::shader_wide_sbuf() != 0
+        if super::shader_wide_sbuf() >= 2
             && sub.is_none()
             && n > 1
             && let Some(h) = h
         {
-            for (k, x) in self.raw_dwords_wide(h, off, n, false).into_iter().enumerate() {
+            for (k, x) in self.raw_dwords_wide(h, off, n, true).into_iter().enumerate() {
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
             return Ok(());
@@ -7838,33 +7839,20 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
-        if let Some(u) = kind.filter(|u| u.kind == ResourceType::Srv) {
+        if kind.is_some_and(|u| u.kind == ResourceType::Srv) {
             let h = self.handle(site, src, false, (11, 0))?;
-            if wide_mode != 0 && count > 1 {
-                let unbounded = matches!(src, Source::Built { .. });
-                let stride_safe = !unbounded
-                    && u.stride > 0
-                    && self.all_chunks_within_stride(addr, count, u.stride);
-                if unbounded || stride_safe {
-                    for (k, x) in self
-                        .raw_dwords_wide(h, addr, count, false)
-                        .into_iter()
-                        .enumerate()
-                    {
-                        self.write(inst, Reg::S(code + k as u8), x, None);
-                    }
-                    return Ok(());
+            if wide_mode >= 2 && count > 1 {
+                // Both heap SRVs and `victory-gpu` root SRVs (`bounded_root_srvs() = true`)
+                // are bounded raw views on the host; always guard wide raw loads with
+                // `getDimensions` so a straddling load never zeroes all channels on NVIDIA.
+                for (k, x) in self
+                    .raw_dwords_wide(h, addr, count, true)
+                    .into_iter()
+                    .enumerate()
+                {
+                    self.write(inst, Reg::S(code + k as u8), x, None);
                 }
-                if wide_mode >= 2 {
-                    for (k, x) in self
-                        .raw_dwords_wide(h, addr, count, true)
-                        .into_iter()
-                        .enumerate()
-                    {
-                        self.write(inst, Reg::S(code + k as u8), x, None);
-                    }
-                    return Ok(());
-                }
+                return Ok(());
             }
             for k in 0..count {
                 let off = self.s.m.i32(4 * k);
@@ -7981,45 +7969,17 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    /// The dword at a computed byte address of a constant buffer.
-    /// Returns true if every 4-dword chunk of a `count`-dword load from `addr`
-    /// on a structured view of element `stride` bytes (`size = K * stride`)
-    /// provably lies inside a single aligned block dividing `size`, so no chunk
-    /// can ever straddle the view's end (making branchless wide `rawBufferLoad`
-    /// bit-identical to per-dword bounds checking).
-    fn all_chunks_within_stride(&self, addr: V, count: u32, stride: u32) -> bool {
-        if stride == 0 {
-            return false;
-        }
-        let (base, const_add) = self.s.m.split_const_add(addr);
-        let stride_align = stride & stride.wrapping_neg();
-        let base_is_mult = base.is_none_or(|b| self.s.m.is_multiple_of(b, stride));
-        let base_align = match base {
-            None => 1u32 << 31,
-            Some(b) => 1u32 << self.s.m.low_zero_bits(b).min(31),
-        };
-        let block = stride_align.min(base_align);
-        for first in (0..count).step_by(4) {
-            let chunk_bytes = 4 * (count - first).min(4);
-            let off = const_add.wrapping_add(4 * first);
-            let ok_pow2 = block >= chunk_bytes && (off & (block - 1)) + chunk_bytes <= block;
-            let ok_stride = base_is_mult && (off % stride) + chunk_bytes <= stride;
-            if !(ok_pow2 || ok_stride) {
-                return false;
-            }
-        }
-        true
-    }
-
     /// `count` dwords from byte `addr` on of the raw view `h`, read by one
-    /// `rawBufferLoad` call per four dwords (`VICTORY_SHADER_WIDE_SBUF=1`).
+    /// `rawBufferLoad` call per four dwords (`VICTORY_SHADER_WIDE_SBUF=2`).
     ///
-    /// On a `bounded` heap view, RDNA2 §12.6 `S_BUFFER_LOAD_DWORD*` bounds-checks
-    /// each dword independently while a host GPU may zero the whole wide call if
-    /// the last dword crosses the view's byte length (`fxceless` b1d777a8). A
-    /// single uniform `if (addr + 4*count <= size && addr + 4*count >= addr)`
-    /// diamond runs the vectorized loads on the in-bounds fast path and falls back
-    /// to per-dword loads only on partial OOB or 32-bit wrap.
+    /// On a `bounded` raw view (both heap SRVs and `victory-gpu` root SRVs when
+    /// `bounded_root_srvs()` is enabled), RDNA2 §12.6 `S_BUFFER_LOAD_DWORD*`
+    /// bounds-checks each dword independently while a host GPU may zero the
+    /// whole wide call if the last dword crosses the view's byte length
+    /// (`fxceless` b1d777a8). A single uniform
+    /// `if (addr + 4*count <= size && addr + 4*count >= addr)` diamond runs the
+    /// vectorized loads on the in-bounds fast path and falls back to per-dword
+    /// loads only on partial OOB or 32-bit wrap.
     fn raw_dwords_wide(&mut self, h: V, addr: V, count: u32, bounded: bool) -> Vec<V> {
         let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
         let emit_wide = |l: &mut Self| -> Vec<V> {
@@ -15135,17 +15095,12 @@ mod tests {
     }
 
     #[test]
-    fn wide_sbuf_vectorizes_aligned_dynamic_cbv_and_root_srv() {
-        // Root CBV at param 0 (s[0:1]), dynamic 16-byte-aligned offset from s2 (group id x):
-        //   s3 = s_lshl_b32 s2, 4
-        //   s_buffer_load_dwordx4 s[4:7], s[0:3] ... wait: build descriptor around root SRV!
-        // Simpler: global_load_dwordx4 from root SRV (param 0, s[0:1]) + s_buffer_load_dwordx4
-        // on a built descriptor around root SRV (s[0:1], stride 0, num_records 0x1000, rsrc3 0x00020000):
-        //   s_mov_b32 s2, 0x1000   (lit)
-        //   s_mov_b32 s3, 0x00020000 (lit)
-        //   s_buffer_load_dwordx4 s[4:7], s[0:3], 0x0 (SMEM op 0x0a: 0xF428_0100, 0xFA00_0000)
-        //   v1 = s4 + s5 + s6 + s7 -> ds_write_b32 lds[0], v1
-        let words = [
+    fn wide_sbuf_vectorizes_aligned_dynamic_cbv_and_guards_raw_srvs() {
+        // 1) Root SRV (Source::Built, param 0): `victory-gpu` binds root SRVs as
+        // bounded raw views (`bounded_root_srvs() = true`), so mode 1 must leave
+        // multi-dword raw loads untouched (no unguarded wide load) and mode 2
+        // must guard them with `getDimensions`.
+        let srv_words = [
             0xBE82_03FFu32,
             0x0000_1000, // s_mov_b32 s2, 0x1000
             0xBE83_03FF,
@@ -15161,7 +15116,7 @@ mod tests {
             0x0000_0102, // ds_write_b32 v2, v1
             S_ENDPGM,
         ];
-        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let code: Vec<u8> = srv_words.iter().flat_map(|w| w.to_le_bytes()).collect();
         let native = NativeProgram {
             stage: HwStage::Cs,
             wave64: false,
@@ -15207,12 +15162,168 @@ mod tests {
             ieee_mode: false,
         };
         let base = crate::emit::with_shader_wide_sbuf(0, || lower(&parts).unwrap());
-        let wide = crate::emit::with_shader_wide_sbuf(1, || lower(&parts).unwrap());
+        let mode1 = crate::emit::with_shader_wide_sbuf(1, || lower(&parts).unwrap());
+        let mode2 = crate::emit::with_shader_wide_sbuf(2, || lower(&parts).unwrap());
+        assert_eq!(
+            mode1.dxil, base.dxil,
+            "mode 1 must never emit unguarded wide rawBufferLoad on bounded root SRV"
+        );
         assert!(
-            wide.dxil.len() < base.dxil.len(),
-            "vectorized root s_buffer_load_dwordx4 should shrink ({} -> {} bytes)",
+            mode2.dxil.len() > base.dxil.len(),
+            "mode 2 must guard wide root-SRV load with getDimensions diamond ({} -> {} bytes)",
             base.dxil.len(),
-            wide.dxil.len()
+            mode2.dxil.len()
+        );
+
+        // 2) Structured heap SRV (stride = 68): mode 1 must NOT emit an
+        // unguarded wide rawBufferLoad (runtime D3D12 view length is not
+        // guaranteed to be a multiple of FSSM's UsedResource::stride).
+        let heap_srv_words = [
+            0xBE81_0380u32, // s_mov_b32 s1, 0 (high half of table address)
+            0xF408_0100,
+            0xFA00_0000, // s_load_dwordx4 s[4:7], s[0:1], 0x0 (descriptor from table at s0)
+            0xF428_0202,
+            0xFA00_0000, // s_buffer_load_dwordx4 s[8:11], s[4:7], 0x0
+            0x8008_0908, // s_add_u32 s8, s8, s9
+            0x8008_0A08, // s_add_u32 s8, s8, s10
+            0x8008_0B08, // s_add_u32 s8, s8, s11
+            0x7E02_0208, // v_mov_b32 v1, s8
+            0x7E04_0280, // v_mov_b32 v2, 0
+            0xD834_0000,
+            0x0000_0102, // ds_write_b32 v2, v1
+            S_ENDPGM,
+        ];
+        let heap_code: Vec<u8> = heap_srv_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let heap_native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 256,
+            layout: vec![crate::native::RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            used: vec![UsedResource {
+                kind: ResourceType::Srv,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 68,
+                dwords: 4,
+                user_data: 0,
+                slot: 0,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: (1 << 15) | (1 << 1),
+                threads: [64, 1, 1],
+            }),
+            code: heap_code,
+        };
+        let hp = ir::build(&heap_native.code, false, 256).unwrap();
+        let hst = structure::structure(&hp).unwrap();
+        let hres = resource::track(&hp, &heap_native.layout, heap_native.stage, Some(&hst)).unwrap();
+        let hio = io::raise(&hp, &heap_native).unwrap();
+        let hparts = Parts {
+            native: &heap_native,
+            p: &hp,
+            st: &hst,
+            io: &hio,
+            res: &hres,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+            ieee_mode: false,
+        };
+        let hbase = crate::emit::with_shader_wide_sbuf(0, || lower(&hparts).unwrap());
+        let hmode1 = crate::emit::with_shader_wide_sbuf(1, || lower(&hparts).unwrap());
+        let hmode2 = crate::emit::with_shader_wide_sbuf(2, || lower(&hparts).unwrap());
+        assert_eq!(
+            hmode1.dxil, hbase.dxil,
+            "mode 1 must never emit unguarded wide rawBufferLoad on heap SRV"
+        );
+        assert!(
+            hmode2.dxil.len() > hbase.dxil.len(),
+            "mode 2 must guard wide heap-SRV load with getDimensions diamond ({} -> {} bytes)",
+            hbase.dxil.len(),
+            hmode2.dxil.len()
+        );
+
+        // 3) 16-byte-aligned dynamic CBV load (`soffset = group_id_x << 4`):
+        // mode 1 must vectorize 4 per-dword cbuffer loads into 1 aligned row load
+        // with zero extra blocks.
+        let cbv_words = [
+            0xBE82_03FFu32,
+            0x0000_1000, // s_mov_b32 s2, 0x1000
+            0xBE83_03FF,
+            0x0002_0000, // s_mov_b32 s3, 0x00020000
+            0x8F0C_8404, // s_lshl_b32 s12, s4, 4  (s4 = group_id_x, 4-sgpr user data)
+            0xF428_0200,
+            0x1800_0000, // s_buffer_load_dwordx4 s[8:11], s[0:3], s12 (soffset=12 -> 12<<25 = 0x1800_0000)
+            0x8008_0908, // s_add_u32 s8, s8, s9
+            0x8008_0A08, // s_add_u32 s8, s8, s10
+            0x8008_0B08, // s_add_u32 s8, s8, s11
+            0x7E02_0208, // v_mov_b32 v1, s8
+            0x7E04_0280, // v_mov_b32 v2, 0
+            0xD834_0000,
+            0x0000_0102, // ds_write_b32 v2, v1
+            S_ENDPGM,
+        ];
+        let cbv_code: Vec<u8> = cbv_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let cbv_native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 256,
+            layout: vec![crate::native::RootParam {
+                root: RootType::Descriptor,
+                table_offset_dwords: 0,
+                sgprs: 2,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            used: vec![UsedResource {
+                kind: ResourceType::Cbv,
+                root: RootType::Descriptor,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 0,
+                slot: 0,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: (1 << 15) | (4 << 1) | (1 << 7),
+                threads: [64, 1, 1],
+            }),
+            code: cbv_code,
+        };
+        let cp = ir::build(&cbv_native.code, false, 256).unwrap();
+        let cst = structure::structure(&cp).unwrap();
+        let cres = resource::track(&cp, &cbv_native.layout, cbv_native.stage, Some(&cst)).unwrap();
+        let cio = io::raise(&cp, &cbv_native).unwrap();
+        let cparts = Parts {
+            native: &cbv_native,
+            p: &cp,
+            st: &cst,
+            io: &cio,
+            res: &cres,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+            ieee_mode: false,
+        };
+        let cbase = crate::emit::with_shader_wide_sbuf(0, || lower(&cparts).unwrap());
+        let cmode1 = crate::emit::with_shader_wide_sbuf(1, || lower(&cparts).unwrap());
+        assert!(
+            cmode1.dxil.len() < cbase.dxil.len(),
+            "mode 1 must vectorize 16-byte-aligned dynamic CBV load ({} -> {} bytes)",
+            cbase.dxil.len(),
+            cmode1.dxil.len()
         );
     }
 
@@ -15395,6 +15506,33 @@ mod tests {
         assert_eq!(
             opt_b.dxil, base_b.dxil,
             "non-divisible != loop that could wrap must keep its counter"
+        );
+
+        // 5) Post-checked unsigned loop with two pre-loop initializers [0, 0xFFFF_FFFF]:
+        //    `0xFFFF_FFFF + 1` wraps to 0 before the first test, so `init_u_max + step`
+        //    overflows u32::MAX and the loop MUST keep its counter.
+        let wrap_init = [
+            0x7E02_0280u32, // v_mov_b32 v1, 0
+            0xBF06_8000,    // s_cmp_eq_u32 s0, 0 (s0 = group id x)
+            0xBF84_0002,    // s_cbranch_scc0 +2 (to s_mov_b32 s1, -1)
+            0xBE81_0380,    // s_mov_b32 s1, 0
+            0xBF82_0001,    // s_branch +1 (to loop header)
+            0xBE81_03C1,    // s_mov_b32 s1, -1 (0xFFFF_FFFF)
+            // loop header (two pre-loop edges: s1=0 and s1=0xFFFF_FFFF):
+            0x4A02_0281,    // v_add_nc_u32 v1, 1, v1
+            0x8001_8101,    // s_add_u32 s1, s1, 1
+            0xBF0A_9001,    // s_cmp_lt_u32 s1, 16
+            0xBF85_FFFC,    // s_cbranch_scc1 -4
+            0x7E04_0280,    // v_mov_b32 v2, 0
+            0xD834_0000,
+            0x0000_0102,    // ds_write_b32 v2, v1
+            S_ENDPGM,
+        ];
+        let base_w = crate::emit::with_shader_bounded_loops(false, || lower_gid(&wrap_init));
+        let opt_w = crate::emit::with_shader_bounded_loops(true, || lower_gid(&wrap_init));
+        assert_eq!(
+            opt_w.dxil, base_w.dxil,
+            "post-checked unsigned loop with wrapping upper initializer must keep its counter"
         );
     }
 
