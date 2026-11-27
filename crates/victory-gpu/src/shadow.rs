@@ -16,12 +16,13 @@
 //! indexed heaps keep what their first use copied.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use crate::host::{HostList, host};
+use crate::mask_patch::{PatchWord, folded, parse_mode as parse_masked_patch_mode, patch_words};
 use crate::watch::PAGE;
 
 thread_local! {
@@ -113,10 +114,20 @@ struct Card {
     /// ([`card_dirty`]), kept until a fetch sent after it has been merged.
     /// Locked inside `dirty`'s lock.
     sent: Mutex<Vec<(usize, usize, u64)>>,
+    /// With [`masked_patch_now`]: the title's changed bytes under flights'
+    /// shader writes that go to the card's side as a masked patch (a
+    /// dword at a time, only the changed bytes stored) rather than as
+    /// copies of their runs ([`Shadow::merge_under_writes`]). Locked inside
+    /// `dirty`'s lock, `sent` inside it.
+    patch: Mutex<Patch>,
     /// Whether the copy is in [`CARD_QUEUE`]: set when `dirty` takes its
     /// first range, cleared when [`card_dirty`] takes them. Written under
     /// `dirty`'s lock.
-    queued: std::sync::atomic::AtomicBool,
+    queued: AtomicBool,
+    /// Whether the copy is in [`CARD_PATCH_QUEUE`]: set when `patch` takes
+    /// its first words, cleared when [`card_patches`] takes them. Written
+    /// under `patch`'s lock (inside `dirty`'s lock).
+    patch_queued: AtomicBool,
     /// The buffers' bytes (the title buffer's, rounded up to 64 KiB).
     size: u64,
 }
@@ -249,6 +260,10 @@ static CARDED: Mutex<std::collections::BTreeMap<usize, std::sync::Weak<Shadow>>>
 /// buffers were on the card (3,540 copies, 29 submissions a frame; run
 /// int-m-kb).
 static CARD_QUEUE: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+/// Of [`CARDED`], the copies with a masked patch not yet taken
+/// ([`card_patches`]), by address.
+static CARD_PATCH_QUEUE: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
 /// Notes a new copy in the card's memory. The entries of copies that are
 /// gone are dropped when they may be half of the entries.
@@ -444,6 +459,100 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
         if !ranges.is_empty() {
             out.push((shadow, joined(ranges)));
         }
+    }
+    out
+}
+
+/// A copy's masked patch not yet sent ([`Card::patch`]): its words in the
+/// order they were made, and the byte runs they set.
+#[derive(Default)]
+struct Patch {
+    words: Vec<PatchWord>,
+    ranges: Vec<(usize, usize)>,
+}
+
+/// `VICTORY_MASKED_PATCH`: 0 off (the default), 1 on, 2 in turn (`alt`).
+pub(crate) fn masked_patch_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| parse_masked_patch_mode(std::env::var("VICTORY_MASKED_PATCH").ok().as_deref()))
+}
+
+/// Set by `crate::host` once the patch's pipeline is made: without it
+/// nothing is patched (the merge gives up and the flights are settled, as
+/// without the switch).
+pub(crate) static PATCH_READY: AtomicBool = AtomicBool::new(false);
+
+/// Whether a page of a copy in the card's memory whose changed runs under
+/// flights' shader writes are more than `VICTORY_MERGE_RUNS` leaves goes up
+/// as a masked patch instead of the merge giving up and the flights being
+/// settled (`VICTORY_MASKED_PATCH=1`; `alt`: twenty seconds with, twenty
+/// without, in turn, each change said in the log; off by default).
+pub(crate) fn masked_patch_now() -> bool {
+    if !PATCH_READY.load(Ordering::Acquire) {
+        return false;
+    }
+    match masked_patch_mode() {
+        0 => false,
+        1 => true,
+        _ => {
+            static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+            let on = (EPOCH.get_or_init(std::time::Instant::now).elapsed().as_secs() / 20) % 2 == 1;
+            static LAST: AtomicU8 = AtomicU8::new(2);
+            if LAST.swap(u8::from(on), Ordering::Relaxed) != u8::from(on) {
+                tracing::info!(
+                    "title bytes under flights' shader writes past the merge's cap, from now (VICTORY_MASKED_PATCH=alt): {}",
+                    if on { "ON, sent as a masked patch" } else { "off, the flights are settled" }
+                );
+            }
+            on
+        }
+    }
+}
+
+/// Since the last frame line, of the masked patch: pages patched (each a
+/// give-up of the merge, and a settle, before), dwords, dispatches, and
+/// submissions that sent one.
+pub(crate) static PATCHED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// The masked patches of the copies in the card's memory, taken for the
+/// send numbered `sent_as` ([`card_dirty`]'s): per copy its words, folded
+/// ([`folded`]), and the byte runs they set, joined. With [`relay`] the runs
+/// are noted as sent, as the changed ranges are.
+pub(crate) fn card_patches(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<PatchWord>, Vec<(usize, usize)>)> {
+    if masked_patch_mode() == 0 {
+        return Vec::new();
+    }
+    let queued = std::mem::take(&mut *CARD_PATCH_QUEUE.lock().unwrap_or_else(|e| e.into_inner()));
+    if queued.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(queued.len());
+    let fetched = RELAY_FETCHED.load(Ordering::Acquire);
+    for at in queued {
+        let shadow = CARDED.lock().unwrap_or_else(|e| e.into_inner()).get(&at).and_then(std::sync::Weak::upgrade);
+        let Some(shadow) = shadow else {
+            continue;
+        };
+        let Some(c) = shadow.card.as_ref() else {
+            continue;
+        };
+        let taken = {
+            let _dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
+            let mut patch = c.patch.lock().unwrap_or_else(|e| e.into_inner());
+            // Under `patch`'s lock (inside `dirty`'s lock): a patch after this queues the copy again.
+            c.patch_queued.store(false, Ordering::Release);
+            if patch.words.is_empty() {
+                continue;
+            }
+            let taken = std::mem::take(&mut *patch);
+            if relay() {
+                let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
+                sent.retain(|s| s.2 > fetched);
+                sent.extend(taken.ranges.iter().map(|&(a, b)| (a, b, sent_as)));
+            }
+            taken
+        };
+        out.push((shadow, folded(taken.words), joined(taken.ranges)));
     }
     out
 }
@@ -3425,17 +3534,32 @@ impl Shadow {
                     // SAFETY: inside the mapping of the copy's CPU side,
                     // which only the submitting thread writes.
                     let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) };
-                    let runs = joined_over(changed_runs(title, held), merge_gap());
+                    let gap = merge_gap();
+                    let raw = changed_runs(title, held);
+                    let runs = if gap == 0 { raw } else { joined_over(raw, gap) };
                     if runs.len() > *runs_left {
-                        MERGE_WHY[2].fetch_add(1, Ordering::Relaxed);
-                        return true;
-                    }
-                    *runs_left -= runs.len();
-                    for (r, m) in runs {
-                        held[r..r + m].copy_from_slice(&title[r..r + m]);
-                        self.card_changed(at + r, at + r + m);
-                        MERGED[1].fetch_add(1, Ordering::Relaxed);
-                        MERGED[2].fetch_add(m as u64, Ordering::Relaxed);
+                        // Past the cap: the page's exact changed bytes as a
+                        // masked patch ([`masked_patch_now`]), no settle.
+                        if masked_patch_now() && at + n <= u32::MAX as usize {
+                            let exact = if gap == 0 { runs } else { changed_runs(title, held) };
+                            self.card_patched(at, title, &exact);
+                            for &(r, m) in &exact {
+                                held[r..r + m].copy_from_slice(&title[r..r + m]);
+                                MERGED[1].fetch_add(1, Ordering::Relaxed);
+                                MERGED[2].fetch_add(m as u64, Ordering::Relaxed);
+                            }
+                        } else {
+                            MERGE_WHY[2].fetch_add(1, Ordering::Relaxed);
+                            return true;
+                        }
+                    } else {
+                        *runs_left -= runs.len();
+                        for (r, m) in runs {
+                            held[r..r + m].copy_from_slice(&title[r..r + m]);
+                            self.card_changed(at + r, at + r + m);
+                            MERGED[1].fetch_add(1, Ordering::Relaxed);
+                            MERGED[2].fetch_add(m as u64, Ordering::Relaxed);
+                        }
                     }
                 } else {
                     let Some(snapshot) = before.as_mut() else {
@@ -3811,6 +3935,30 @@ impl Shadow {
         }
     }
 
+    /// The page at offset `at` of a copy in the card's memory takes the
+    /// title's bytes `title` at the changed runs `runs` (offsets in `title`)
+    /// as a masked patch ([`masked_patch_now`]), sent before the next
+    /// submission ([`card_patches`]).
+    fn card_patched(&self, at: usize, title: &[u8], runs: &[(usize, usize)]) {
+        let Some(card) = &self.card else {
+            return;
+        };
+        if runs.is_empty() {
+            return;
+        }
+        let mut words = Vec::new();
+        patch_words(at, title, runs, &mut words);
+        PATCHED[0].fetch_add(1, Ordering::Relaxed);
+        PATCHED[1].fetch_add(words.len() as u64, Ordering::Relaxed);
+        let _dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
+        let mut patch = card.patch.lock().unwrap_or_else(|e| e.into_inner());
+        patch.words.extend(words);
+        patch.ranges.extend(runs.iter().map(|&(r, m)| (at + r, at + r + m)));
+        if !card.patch_queued.swap(true, Ordering::AcqRel) {
+            CARD_PATCH_QUEUE.lock().unwrap_or_else(|e| e.into_inner()).push(std::ptr::from_ref(self) as usize);
+        }
+    }
+
     /// Of a copy in the card's memory: the CPU's side (PC memory), the
     /// card side's bytes from before if made yet, and their size.
     pub(crate) fn card_sides(&self) -> Option<(&ID3D12Resource, Option<ID3D12Resource>, u64)> {
@@ -3990,10 +4138,12 @@ impl Shadow {
         let (gpu, held) = (&gpu[first..=last], &mut held[first..=last]);
         let skip: Vec<(usize, usize)> = {
             let dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
+            let patch = card.patch.lock().unwrap_or_else(|e| e.into_inner());
             let sent = card.sent.lock().unwrap_or_else(|e| e.into_inner());
             dirty
                 .iter()
                 .copied()
+                .chain(patch.ranges.iter().copied())
                 .chain(sent.iter().filter(|s| s.2 > fetched_after).map(|s| (s.0, s.1)))
                 .filter(|&(a, b)| a < at + n && b > at)
                 .collect()
@@ -4265,7 +4415,9 @@ fn lookup(
                     before: Mutex::default(),
                     dirty: Mutex::default(),
                     sent: Mutex::default(),
-                    queued: std::sync::atomic::AtomicBool::new(false),
+                    patch: Mutex::default(),
+                    queued: AtomicBool::new(false),
+                    patch_queued: AtomicBool::new(false),
                     size,
                 };
                 (on_card, Some(card))
@@ -4522,7 +4674,9 @@ fn loose(
                 before: Mutex::default(),
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
-                queued: std::sync::atomic::AtomicBool::new(false),
+                patch: Mutex::default(),
+                queued: AtomicBool::new(false),
+                patch_queued: AtomicBool::new(false),
                 size: len,
             };
             (on_card, Some(card))
@@ -4802,7 +4956,9 @@ mod card_merge_tests {
                 before: Mutex::new(None),
                 dirty: Mutex::default(),
                 sent: Mutex::new(vec![(title_byte, title_byte + 1, 7)]),
-                queued: std::sync::atomic::AtomicBool::new(false),
+                patch: Mutex::default(),
+                queued: super::AtomicBool::new(false),
+                patch_queued: super::AtomicBool::new(false),
                 // 0: no card bytes counted (`Drop` takes them off again).
                 size: 0,
             });

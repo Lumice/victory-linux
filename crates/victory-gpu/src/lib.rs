@@ -39,6 +39,8 @@ pub mod fence;
 pub mod frame;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod heap_pass;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod mask_patch;
 #[cfg(windows)]
 pub mod framelog;
 #[cfg(windows)]
