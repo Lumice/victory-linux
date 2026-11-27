@@ -94,6 +94,24 @@ pub(crate) fn is_wc(start: u64) -> bool {
         .is_some_and(|(base, r)| *base + r.len > start as usize && r.protect & 0x400 != 0)
 }
 
+/// Whether the card copy `shadow`'s declared writes are left out of the
+/// compare by [`skip_wc_compare`]: a copy of a title buffer in memory the
+/// title reserved write-combining. Never a window
+/// (`crate::shadow::Shadow::is_window`, `VICTORY_CARD_WINDOWS_MB`): small
+/// title buffers fold into windows, and small results the title's CPU
+/// reads (counters, exposure) came back stale without the compare
+/// (upstream `VICTORY_WC_NO_BACK` without a lower size: near-black
+/// cutscenes).
+pub(crate) fn wc_uncompared(shadow: &crate::shadow::Shadow) -> bool {
+    shadow.carded() && !shadow.is_window() && skip_wc_compare() && is_wc(shadow.title_start())
+}
+
+/// [`skip_back`] for a piece of `bytes` of the card copy `shadow`: never
+/// for a window (see [`wc_uncompared`]).
+pub(crate) fn skip_back_of(shadow: &crate::shadow::Shadow, bytes: u64) -> bool {
+    !shadow.is_window() && skip_back(shadow.title_start(), bytes)
+}
+
 /// Declared ranges left out of the compare by [`skip_wc_compare`].
 pub(crate) static UNCOMPARED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 

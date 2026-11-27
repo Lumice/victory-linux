@@ -5787,10 +5787,10 @@ impl Host {
         // flights' own declared writes (`declared_writes`).
         if crate::census::skip_wc_compare() {
             let before = declared.len();
-            declared.retain(|(shadow, _)| !crate::census::is_wc(shadow.title_start()));
+            declared.retain(|(shadow, _)| !crate::census::wc_uncompared(shadow));
             crate::census::UNCOMPARED.fetch_add((before - declared.len()) as u64, Ordering::Relaxed);
             for (shadow, ranges) in gpu_copy_declared {
-                if crate::census::is_wc(shadow.title_start()) {
+                if crate::census::wc_uncompared(&shadow) {
                     match declared.iter_mut().find(|(s, _)| Arc::ptr_eq(s, &shadow)) {
                         Some((_, all)) => {
                             for r in ranges {
@@ -6378,7 +6378,7 @@ impl Host {
                         }
                         let (lo, hi) = r.shadow.card_piece(&r.span, p);
                         if lo < hi
-                            && !crate::census::skip_back(r.shadow.title_start(), (hi - lo) as u64)
+                            && !crate::census::skip_back_of(&r.shadow, (hi - lo) as u64)
                             && seen.insert((copy, lo, hi))
                         {
                             pieces.push((r.shadow.clone(), lo, hi, total));
@@ -6861,7 +6861,7 @@ impl Host {
                 }
                 let (lo, hi) = r.shadow.card_piece(&r.span, p);
                 if lo < hi
-                    && !crate::census::skip_back(r.shadow.title_start(), (hi - lo) as u64)
+                    && !crate::census::skip_back_of(&r.shadow, (hi - lo) as u64)
                     && seen.insert((std::sync::Arc::as_ptr(&r.shadow) as usize, lo, hi))
                 {
                     pieces.push((i, lo, hi, total));
@@ -9538,9 +9538,7 @@ impl HostList {
                 } else {
                     self.emit_mirror_updates(host, to_id, dst, len, &from.buffer, src_off);
                 }
-                let from_wc_uncompared = from.carded()
-                    && crate::census::skip_wc_compare()
-                    && crate::census::is_wc(from.title_start());
+                let from_wc_uncompared = crate::census::wc_uncompared(&from);
                 let to_raw = to.buffer.as_raw() as usize;
                 to.gpu_writes_sourced(self, dst as u64, len as u64, crate::page_writes::WriteSource::GpuCopy);
                 let mut deferred = self.deferred();
@@ -9787,9 +9785,7 @@ impl HostList {
         let host = host()?;
         let src_off = shadow.offset(address);
         let len_u64 = len as u64;
-        let shadow_wc_uncompared = shadow.carded()
-            && crate::census::skip_wc_compare()
-            && crate::census::is_wc(shadow.title_start());
+        let shadow_wc_uncompared = crate::census::wc_uncompared(&shadow);
         let cache_mode = crate::gpu_copy::cbv_cache_mode();
 
         // 1. Cross-list persistent 256-byte-aligned mirror hit (`VICTORY_GPU_COPIES_CBV_CACHE=1`).
@@ -11929,6 +11925,7 @@ impl Meter {
                     per_frame(5),
                     per_frame(6) / 1e3
                 );
+                crate::shadow::window_card_line();
             }
             let [raw_srv, raw_uav] = crate::descriptor::host::raw_view_counts();
             tracing::info!(
