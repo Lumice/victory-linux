@@ -7291,23 +7291,27 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         use crate::copystat::{C, add};
         for step in &self.deferred().copies {
-            let started = std::time::Instant::now();
-            let copied = match step {
+            let (us, copied) = match step {
                 &Step::Copy(dst, src, len) => {
                     #[cfg(feature = "diagnostics")]
                     {
                         add(C::Copies, 1);
                         add(C::CopyBytes, len as u64);
                     }
+                    // Flush pending refreshes and textures before timing this
+                    // copy: `flush()` already bills `Shadow::update` into
+                    // `PREPARING[0]` and `Staging::refresh` into `PREPARING[2]`.
                     batch.title_wrote(dst, len);
+                    let started = std::time::Instant::now();
                     #[cfg(feature = "diagnostics")]
                     fill_check::copy_runs(dst, src, len);
                     copy_mapped(dst as *mut u8, src as *const u8, len, true);
                     // With the submission's one asking: the journal learns it.
                     crate::watch::wrote(dst, len);
-                    len
+                    (started.elapsed().as_micros() as u64, len)
                 }
                 &Step::Fill(dst, src, len) => {
+                    let started = std::time::Instant::now();
                     #[cfg(feature = "diagnostics")]
                     {
                         add(C::Copies, 1);
@@ -7315,7 +7319,7 @@ impl HostList {
                         fill_check::runs(src, len);
                     }
                     copy_fill(dst as *mut u8, src as *const u8, len);
-                    len
+                    (started.elapsed().as_micros() as u64, len)
                 }
                 Step::Refresh(shadow, address, len) => {
                     #[cfg(feature = "diagnostics")]
@@ -7330,6 +7334,8 @@ impl HostList {
                     if matches!(step, Step::Run(_)) {
                         batch.title_written();
                     }
+                    #[cfg(feature = "diagnostics")]
+                    let started = std::time::Instant::now();
                     work();
                     // It wrote title memory, where is not known here: the
                     // submission's one asking ends, later refreshes ask anew.
@@ -7380,7 +7386,7 @@ impl HostList {
                     continue;
                 }
             };
-            preparing(0, started.elapsed().as_micros() as u64);
+            preparing(0, us);
             preparing(1, copied as u64);
         }
     }
