@@ -1212,6 +1212,7 @@ pub(crate) fn frame_log_counts() -> (u64, u64) {
 }
 #[cfg(windows)]
 mod make;
+pub(crate) mod samplers;
 #[cfg(windows)]
 mod warm_store;
 
@@ -1233,6 +1234,7 @@ pub(crate) fn library_removal_note() -> String {
 /// early, in `dir` (a folder of the cache) across runs.
 #[cfg(windows)]
 pub fn use_pipeline_cache(dir: std::path::PathBuf) {
+    samplers::use_folder(dir.clone());
     library::use_pipeline_cache(dir);
 }
 
