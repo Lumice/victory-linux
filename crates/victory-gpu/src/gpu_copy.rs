@@ -1009,16 +1009,41 @@ pub(crate) static FALLBACKS: [AtomicU64; FallbackReason::COUNT] =
 /// - 5: CPU-stale mismatches (`verify_dst != cpu_src` with no GPU write to `src`)
 pub(crate) static CHECK_STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
+/// Cumulative `VICTORY_GPU_COPIES_CHECK` counters for GPU-chained CBV copies:
+/// `[checked, exact, mismatches]`
+pub(crate) static CBV_CHECK_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
 /// Sequence counter for selecting every Nth GPU copy when checking.
 pub(crate) static CHECK_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Sequence counter for selecting every Nth GPU-chained CBV copy when checking.
+pub(crate) static CBV_CHECK_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Pure sampling predicate for `VICTORY_GPU_COPIES_CHECK=N`.
+pub(crate) fn should_sample(every: u64, seq: u64, len: usize, max_len: usize) -> bool {
+    every > 0 && len > 0 && len <= max_len && seq % every == 0
+}
+
 /// Returns true if the next GPU copy of `len` bytes should be verified.
+/// Zero atomic overhead when `VICTORY_GPU_COPIES_CHECK=0`.
 pub(crate) fn should_check(len: usize) -> bool {
     let every = check_every();
     if every == 0 || len == 0 || len > MAX_CHECK_COPY_BYTES {
         return false;
     }
-    CHECK_SEQ.fetch_add(1, Relaxed) % every == 0
+    let seq = CHECK_SEQ.fetch_add(1, Relaxed);
+    should_sample(every, seq, len, MAX_CHECK_COPY_BYTES)
+}
+
+/// Returns true if the next GPU-chained CBV copy of `len` bytes should be verified.
+/// Zero atomic overhead when `VICTORY_GPU_COPIES_CHECK=0`.
+pub(crate) fn should_check_cbv(len: usize) -> bool {
+    let every = check_every();
+    if every == 0 || len == 0 || len > 65_536 {
+        return false;
+    }
+    let seq = CBV_CHECK_SEQ.fetch_add(1, Relaxed);
+    should_sample(every, seq, len, 65_536)
 }
 
 pub(crate) fn note_fallback(reason: FallbackReason) {
@@ -1072,9 +1097,10 @@ pub(crate) fn log_frame_line(frames: f64) {
     let every = check_every();
     if every > 0 {
         let c: [u64; 6] = std::array::from_fn(|i| CHECK_STATS[i].load(Relaxed));
+        let cb: [u64; 3] = std::array::from_fn(|i| CBV_CHECK_STATS[i].load(Relaxed));
         tracing::info!(
             "GPU copy check since start (VICTORY_GPU_COPIES_CHECK={every}): {} checked, {} exact, {} gpu-fresher, \
-             {} mismatches (gpu-copy {}, upload {}, cpu-stale {})",
+             {} mismatches (gpu-copy {}, upload {}, cpu-stale {}); cbv-gpu: {} checked, {} exact, {} mismatches",
             c[0],
             c[1],
             c[2],
@@ -1082,6 +1108,9 @@ pub(crate) fn log_frame_line(frames: f64) {
             c[3],
             c[4],
             c[5],
+            cb[0],
+            cb[1],
+            cb[2],
         );
     }
     log_diag_lines();
@@ -2025,5 +2054,23 @@ mod tests {
         let p6 = batch.prepare_copy(Some((1, 0, 2048)), Some((2, 0, 2048)), Some(2), None);
         assert_eq!(p6.src_barrier, Some(PreBarrierKind::FromShadingRead));
         assert_eq!(p6.dst_barrier, Some(PreBarrierKind::FromReadersWrite));
+    }
+
+    #[test]
+    fn check_sampling_is_separable_and_periodic() {
+        // Perf mode (VICTORY_GPU_COPIES_CHECK=0) never samples any copy.
+        for seq in 0..128 {
+            assert!(!should_sample(0, seq, 2048, MAX_CHECK_COPY_BYTES));
+            assert!(!should_sample(0, seq, 2048, 65_536));
+        }
+        // Correctness mode (VICTORY_GPU_COPIES_CHECK=64) samples strictly 1-in-64 within bounds.
+        let sampled: Vec<u64> = (0..192)
+            .filter(|&seq| should_sample(64, seq, 2048, MAX_CHECK_COPY_BYTES))
+            .collect();
+        assert_eq!(sampled, vec![0, 64, 128]);
+        assert!(!should_sample(1, 0, 0, MAX_CHECK_COPY_BYTES));
+        assert!(!should_sample(1, 0, MAX_CHECK_COPY_BYTES + 1, MAX_CHECK_COPY_BYTES));
+        assert!(should_sample(1, 0, 65_536, 65_536));
+        assert!(!should_sample(1, 0, 65_537, 65_536));
     }
 }

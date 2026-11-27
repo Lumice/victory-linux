@@ -819,6 +819,9 @@ pub(crate) struct HostList {
     /// for GPU-chained unaligned constant buffer reads of GPU-copied bytes
     /// (`VICTORY_GPU_COPIES=1`), allocated lazily and pooled on reset.
     cbv_scratch: Mutex<GpuScratch>,
+    /// Persistently-mapped readback scratch for `VICTORY_GPU_COPIES_CHECK=N`,
+    /// lazily empty (zero allocation/lock cost) when `CHECK=0` and pooled on reset.
+    readback_scratch: Mutex<ReadbackScratch>,
     /// Exact `(shadow_id, dst, dst_end)` ranges written by `HostList::gpu_copy`
     /// in this recording so later unaligned CBVs in the same list chain on GPU.
     gpu_copy_dsts: Mutex<Vec<(u64, usize, usize)>>,
@@ -1615,6 +1618,68 @@ fn give_gpu_chunks(chunks: Vec<(GpuChunk, u64)>) {
     }
 }
 
+/// A persistently-mapped readback buffer chunk for `VICTORY_GPU_COPIES_CHECK=N`,
+/// pooled across command-list resets to avoid per-copy `CreateCommittedResource`
+/// and `Map`/`Unmap` overhead.
+struct ReadbackChunk {
+    buffer: ID3D12Resource,
+    data: usize,
+}
+
+// SAFETY: a free-threaded D3D12 readback buffer and its persistent CPU mapping;
+// written by GPU commands of the owning list and read only after its fence completes.
+unsafe impl Send for ReadbackChunk {}
+
+#[derive(Default)]
+struct ReadbackScratch {
+    chunks: Vec<(ReadbackChunk, u64)>,
+    current: usize,
+    used: u64,
+}
+
+impl Drop for ReadbackScratch {
+    fn drop(&mut self) {
+        give_readback_chunks(std::mem::take(&mut self.chunks));
+    }
+}
+
+const READBACK_SCRATCH_CHUNK: u64 = 256 << 10;
+const READBACK_SCRATCH_SPARE_MOST: u64 = 16 << 20;
+
+static READBACK_SCRATCH_SPARE: Mutex<Spare<ReadbackChunk>> = Mutex::new(Spare::new());
+
+fn take_readback_chunk(host: &Host, size: u64) -> Option<ReadbackChunk> {
+    if let Some(chunk) = READBACK_SCRATCH_SPARE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take(size)
+    {
+        return Some(chunk);
+    }
+    let (buffer, data) = host.read_back_mapped(size)?;
+    name(&buffer, || format!("gpu copy check readback {size:#x}"));
+    Some(ReadbackChunk {
+        buffer,
+        data: data as usize,
+    })
+}
+
+fn give_readback_chunks(chunks: Vec<(ReadbackChunk, u64)>) {
+    if chunks.is_empty() {
+        return;
+    }
+    let mut freed = Vec::new();
+    {
+        let mut spare = READBACK_SCRATCH_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        for (chunk, size) in chunks {
+            if let Some(extra) = spare.give(chunk, size, READBACK_SCRATCH_SPARE_MOST) {
+                freed.push(extra);
+            }
+        }
+    }
+    drop(freed);
+}
+
 /// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
 fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
     if scratch_pool()
@@ -2077,15 +2142,32 @@ struct GpuCopyExpected {
 }
 
 /// Optional readback verification state for every Nth GPU copy
-/// (`VICTORY_GPU_COPIES_CHECK=N`).
+/// (`VICTORY_GPU_COPIES_CHECK=N`). Pointers reference persistently-mapped
+/// chunks owned by `HostList::readback_scratch` until `HostList::reset`.
 struct GpuCopyCheck {
-    verify_dst: ID3D12Resource,
-    verify_src: Option<ID3D12Resource>,
+    verify_dst_ptr: usize,
+    verify_src_ptr: Option<usize>,
     expected: Mutex<Option<GpuCopyExpected>>,
 }
 
-// SAFETY: D3D12 resources are free-threaded; `expected` is behind a Mutex.
+// SAFETY: pointers refer to persistently-mapped readback buffers owned by the
+// list and are read only after the list's GPU fence completes; `expected` is Mutex-guarded.
 unsafe impl Send for GpuCopyCheck {}
+
+/// Optional readback verification state for every Nth GPU-chained CBV copy
+/// (`VICTORY_GPU_COPIES_CHECK=N`).
+struct CbvCopyCheck {
+    address: usize,
+    len: usize,
+    source: crate::gpu_copy::FillSource,
+    verify_dst_ptr: usize,
+    verify_src_ptr: usize,
+    done: std::sync::atomic::AtomicBool,
+}
+
+// SAFETY: pointers refer to persistently-mapped readback buffers owned by the
+// list and are read only after the list's GPU fence completes.
+unsafe impl Send for CbvCopyCheck {}
 
 /// Submission-time bookkeeping for a title buffer copy executed on the GPU in
 /// command-list order (`VICTORY_GPU_COPIES=1`).
@@ -2429,6 +2511,9 @@ struct Deferred {
     /// memory they go to, the bytes of a row, the rows, the title's row
     /// pitch.
     backs: Vec<(ID3D12Resource, usize, [usize; 3])>,
+    /// Sampled readback verification records for `HostList::gpu_cbv_copy`
+    /// (`VICTORY_GPU_COPIES_CHECK=N`; always empty when `CHECK=0`).
+    cbv_checks: Vec<CbvCopyCheck>,
     /// Whether the indirect-work budget is zeroed for this recording (a
     /// step on the CPU, or in the list for the card's copy).
     budget_zeroed: bool,
@@ -4556,12 +4641,14 @@ fn read_backs(list: &HostList) {
 }
 
 /// Runs `VICTORY_GPU_COPIES_CHECK=N` readback comparisons for any checked
-/// `Step::GpuCopy` recorded on `list` (called after the GPU completed `list`).
+/// `Step::GpuCopy` and `CbvCopyCheck` recorded on `list` (called after the GPU
+/// completed `list` and strictly before `HostList::reset` returns readback chunks).
 fn verify_gpu_copies(list: &HostList) {
     if crate::gpu_copy::check_every() == 0 {
         return;
     }
-    for step in &list.deferred().copies {
+    let deferred = list.deferred();
+    for step in &deferred.copies {
         let Step::GpuCopy(g) = step else {
             continue;
         };
@@ -4571,36 +4658,21 @@ fn verify_gpu_copies(list: &HostList) {
         let Some(expected) = check.expected.lock().unwrap_or_else(|e| e.into_inner()).take() else {
             continue;
         };
-        let read_rb = |buf: &ID3D12Resource, len: usize| -> Option<Vec<u8>> {
-            let mut ptr = std::ptr::null_mut();
-            let range = D3D12_RANGE { Begin: 0, End: len };
-            let empty = D3D12_RANGE { Begin: 0, End: 0 };
-            // SAFETY: a completed readback buffer of at least `len` bytes.
-            unsafe {
-                buf.Map(0, Some(&range), Some(&mut ptr)).ok()?;
-                if ptr.is_null() {
-                    buf.Unmap(0, Some(&empty));
-                    return None;
-                }
-                let out = std::slice::from_raw_parts(ptr.cast::<u8>().cast_const(), len).to_vec();
-                buf.Unmap(0, Some(&empty));
-                Some(out)
-            }
-        };
-        let Some(gpu_dst) = read_rb(&check.verify_dst, g.len) else {
-            continue;
-        };
-        let gpu_src = match &check.verify_src {
-            Some(buf) => match read_rb(buf, g.len) {
-                Some(bytes) => Some(bytes),
-                None => continue,
-            },
-            None => None,
+        // SAFETY: pointers refer to persistently-mapped `HostList::readback_scratch`
+        // slices of at least `g.len` bytes; the GPU fence for `list` has completed
+        // and `readback_scratch` is not reset until after `read_backs` returns.
+        let (gpu_dst, gpu_src) = unsafe {
+            (
+                std::slice::from_raw_parts(check.verify_dst_ptr as *const u8, g.len),
+                check
+                    .verify_src_ptr
+                    .map(|p| std::slice::from_raw_parts(p as *const u8, g.len)),
+            )
         };
         let checked = crate::gpu_copy::CHECK_STATS[0].fetch_add(1, Ordering::Relaxed) + 1;
         let verdict = crate::gpu_copy::classify_check(
-            &gpu_dst,
-            gpu_src.as_deref(),
+            gpu_dst,
+            gpu_src,
             &expected.cpu_src,
             g.from_scratch.is_some(),
             expected.src_gpu_written || g.from_wc_uncompared,
@@ -4687,6 +4759,40 @@ fn verify_gpu_copies(list: &HostList) {
                     );
                 }
             }
+        }
+    }
+    for check in &deferred.cbv_checks {
+        if check.done.swap(true, Ordering::Relaxed) {
+            continue;
+        }
+        // SAFETY: persistently-mapped `HostList::readback_scratch` slices,
+        // populated by this completed command list and alive until reset.
+        let (gpu_dst, gpu_src) = unsafe {
+            (
+                std::slice::from_raw_parts(check.verify_dst_ptr as *const u8, check.len),
+                std::slice::from_raw_parts(check.verify_src_ptr as *const u8, check.len),
+            )
+        };
+        let checked = crate::gpu_copy::CBV_CHECK_STATS[0].fetch_add(1, Ordering::Relaxed) + 1;
+        if let Some((first_offset, got, expected, diff_bytes)) = crate::gpu_copy::diff_bytes(gpu_dst, gpu_src) {
+            let n = crate::gpu_copy::CBV_CHECK_STATS[2].fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 32 || n.is_power_of_two() {
+                tracing::warn!(
+                    checked,
+                    mismatches = n,
+                    frame = crate::frame::current(),
+                    source = check.source.as_str(),
+                    address = format_args!("{:#x}", check.address),
+                    len = check.len,
+                    first_offset = format_args!("{first_offset:#x}"),
+                    got = format_args!("{got:#04x}"),
+                    expected = format_args!("{expected:#04x}"),
+                    diff_bytes,
+                    "VICTORY_GPU_COPIES_CHECK MISMATCH (gpu_cbv_copy dst != shadow src)"
+                );
+            }
+        } else {
+            crate::gpu_copy::CBV_CHECK_STATS[1].fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -4885,6 +4991,7 @@ impl Host {
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
                 cbv_scratch: Mutex::default(),
+                readback_scratch: Mutex::default(),
                 gpu_copy_dsts: Mutex::default(),
                 copy_batch_open: std::sync::atomic::AtomicBool::new(false),
                 copy_barriers: Mutex::default(),
@@ -7267,6 +7374,13 @@ impl HostList {
             (cbv.current, cbv.used) = (0, 0);
             give_gpu_chunks(std::mem::take(&mut cbv.chunks));
         }
+        {
+            let mut rb = self.readback_scratch.lock().unwrap_or_else(|e| e.into_inner());
+            (rb.current, rb.used) = (0, 0);
+            if !rb.chunks.is_empty() {
+                give_readback_chunks(std::mem::take(&mut rb.chunks));
+            }
+        }
         self.gpu_copy_dsts
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -8115,7 +8229,8 @@ impl HostList {
                 && deferred.kept.is_empty()
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
-                && deferred.backs.is_empty())
+                && deferred.backs.is_empty()
+                && deferred.cbv_checks.is_empty())
             {
                 return false;
             }
@@ -8404,22 +8519,23 @@ impl HostList {
                 } else {
                     None
                 };
-                let check = should_check(len).then(|| {
-                    let verify_dst = host.read_back_buffer(len as u64)?;
-                    let verify_src = host.read_back_buffer(len as u64)?;
-                    Some(GpuCopyCheck {
-                        verify_dst,
-                        verify_src: Some(verify_src),
-                        expected: Mutex::new(None),
-                    })
+                let check_targets = should_check(len).then(|| {
+                    let dst_rb = self.readback_scratch(host, len as u64)?;
+                    let src_rb = self.readback_scratch(host, len as u64)?;
+                    Some((dst_rb, src_rb))
                 }).flatten();
+                let check = check_targets.as_ref().map(|((_, _, dst_ptr), (_, _, src_ptr))| GpuCopyCheck {
+                    verify_dst_ptr: *dst_ptr,
+                    verify_src_ptr: Some(*src_ptr),
+                    expected: Mutex::new(None),
+                });
                 let dst_off = to.offset(dst as u64);
                 let src_off = from.offset(src as u64);
                 let len_u64 = len as u64;
                 to.refresh(self, dst as u64, len_u64);
                 from.refresh(self, src as u64, len_u64);
                 // SAFETY: open command list; live D3D12 buffers kept by `to`, `from`,
-                // `between` (via `keep`), and `check` (held in `Deferred::copies`);
+                // `between` (via `keep`), and `readback_scratch` (kept until list reset);
                 // offsets and lengths verified in bounds by `info_of`.
                 unsafe {
                     if let Some(between) = &between {
@@ -8430,10 +8546,8 @@ impl HostList {
                             None,
                             None,
                         );
-                        if let Some(c) = &check
-                            && let Some(vs) = &c.verify_src
-                        {
-                            self.list.CopyBufferRegion(vs, 0, &from.buffer, src_off, len_u64);
+                        if let Some((_, (vs_buf, vs_off, _))) = &check_targets {
+                            self.list.CopyBufferRegion(vs_buf, *vs_off, &from.buffer, src_off, len_u64);
                         }
                         self.list.CopyBufferRegion(between, 0, &from.buffer, src_off, len_u64);
                         emit_copy_to_copy_read(host, &self.list, between, true);
@@ -8453,16 +8567,14 @@ impl HostList {
                             Some(&to.buffer),
                             None,
                         );
-                        if let Some(c) = &check
-                            && let Some(vs) = &c.verify_src
-                        {
-                            self.list.CopyBufferRegion(vs, 0, &from.buffer, src_off, len_u64);
+                        if let Some((_, (vs_buf, vs_off, _))) = &check_targets {
+                            self.list.CopyBufferRegion(vs_buf, *vs_off, &from.buffer, src_off, len_u64);
                         }
                         self.list.CopyBufferRegion(&to.buffer, dst_off, &from.buffer, src_off, len_u64);
                     }
-                    if let Some(c) = &check {
+                    if let Some(((vd_buf, vd_off, _), _)) = &check_targets {
                         emit_copy_to_copy_read(host, &self.list, &to.buffer, false);
-                        self.list.CopyBufferRegion(&c.verify_dst, 0, &to.buffer, dst_off, len_u64);
+                        self.list.CopyBufferRegion(vd_buf, *vd_off, &to.buffer, dst_off, len_u64);
                     }
                 }
                 let from_wc_uncompared = from.carded()
@@ -8511,19 +8623,19 @@ impl HostList {
                     note_fallback(FallbackReason::NoHostOrAlloc);
                     return false;
                 };
-                let check = should_check(len).then(|| {
-                    let verify_dst = host.read_back_buffer(len as u64)?;
-                    Some(GpuCopyCheck {
-                        verify_dst,
-                        verify_src: None,
-                        expected: Mutex::new(None),
-                    })
-                }).flatten();
+                let check_target = should_check(len)
+                    .then(|| self.readback_scratch(host, len as u64))
+                    .flatten();
+                let check = check_target.as_ref().map(|(_, _, dst_ptr)| GpuCopyCheck {
+                    verify_dst_ptr: *dst_ptr,
+                    verify_src_ptr: None,
+                    expected: Mutex::new(None),
+                });
                 let dst_off = to.offset(dst as u64);
                 let len_u64 = len as u64;
                 to.refresh(self, dst as u64, len_u64);
-                // SAFETY: open command list; live destination shadow and per-list
-                // upload scratch buffer (`scratch_buf` kept alive until list reset).
+                // SAFETY: open command list; live destination shadow, per-list upload
+                // scratch, and pooled `readback_scratch` kept alive until list reset.
                 unsafe {
                     self.begin_gpu_copy(
                         host,
@@ -8533,9 +8645,9 @@ impl HostList {
                         None,
                     );
                     self.list.CopyBufferRegion(&to.buffer, dst_off, &scratch_buf, scratch_off, len_u64);
-                    if let Some(c) = &check {
+                    if let Some((vd_buf, vd_off, _)) = &check_target {
                         emit_copy_to_copy_read(host, &self.list, &to.buffer, false);
-                        self.list.CopyBufferRegion(&c.verify_dst, 0, &to.buffer, dst_off, len_u64);
+                        self.list.CopyBufferRegion(vd_buf, *vd_off, &to.buffer, dst_off, len_u64);
                     }
                 }
                 let to_id = to.id();
@@ -8615,6 +8727,26 @@ impl HostList {
         Some(buffer)
     }
 
+    /// Allocates `len` bytes (256-byte aligned) in per-list persistently-mapped
+    /// readback scratch for `VICTORY_GPU_COPIES_CHECK=N`, pooled across resets.
+    fn readback_scratch(&self, host: &Host, len: u64) -> Option<(ID3D12Resource, u64, usize)> {
+        let aligned = len.max(1).next_multiple_of(256);
+        let mut s = self.readback_scratch.lock().unwrap_or_else(|e| e.into_inner());
+        while s.current < s.chunks.len() && s.used + aligned > s.chunks[s.current].1 {
+            (s.current, s.used) = (s.current + 1, 0);
+        }
+        if s.current == s.chunks.len() {
+            let size = aligned.max(READBACK_SCRATCH_CHUNK).next_multiple_of(1 << 16);
+            let chunk = take_readback_chunk(host, size)?;
+            s.chunks.push((chunk, size));
+            s.used = 0;
+        }
+        let (buffer, data) = (s.chunks[s.current].0.buffer.clone(), s.chunks[s.current].0.data);
+        let at = s.used;
+        s.used += aligned;
+        Some((buffer, at, data + at as usize))
+    }
+
     /// Allocates `len` bytes (256-byte aligned) in per-list device-local CBV
     /// scratch, pooled across list resets.
     fn gpu_cbv_scratch(&self, host: &Host, len: u64) -> Option<(ID3D12Resource, u64, u64)> {
@@ -8674,10 +8806,18 @@ impl HostList {
         let (cbv_buf, cbv_off, cbv_gpu) = self.gpu_cbv_scratch(host, len as u64)?;
         let src_off = shadow.offset(address);
         let len_u64 = len as u64;
+        let check_targets = crate::gpu_copy::should_check_cbv(len)
+            .then(|| {
+                let dst_rb = self.readback_scratch(host, len_u64)?;
+                let src_rb = self.readback_scratch(host, len_u64)?;
+                Some((dst_rb, src_rb))
+            })
+            .flatten();
         shadow.refresh(self, address, len_u64);
         self.keep(&shadow.buffer);
         // SAFETY: open command list; live buffers (`cbv_buf` held in
-        // `cbv_scratch` until reset, `shadow.buffer` kept via `keep`);
+        // `cbv_scratch` until reset, `shadow.buffer` kept via `keep`,
+        // optional `readback_scratch` chunks kept until reset);
         // source and destination offsets/lengths verified in bounds above.
         unsafe {
             self.begin_gpu_copy(
@@ -8687,6 +8827,10 @@ impl HostList {
                 None,
                 Some(&cbv_buf),
             );
+            if let Some((_, (vs_buf, vs_off, _))) = &check_targets {
+                self.list
+                    .CopyBufferRegion(vs_buf, *vs_off, &shadow.buffer, src_off, len_u64);
+            }
             self.list.CopyBufferRegion(
                 &cbv_buf,
                 cbv_off,
@@ -8694,6 +8838,21 @@ impl HostList {
                 src_off,
                 len_u64,
             );
+            if let Some(((vd_buf, vd_off, _), _)) = &check_targets {
+                emit_copy_to_copy_read(host, &self.list, &cbv_buf, false);
+                self.list
+                    .CopyBufferRegion(vd_buf, *vd_off, &cbv_buf, cbv_off, len_u64);
+            }
+        }
+        if let Some(((_, _, dst_ptr), (_, _, src_ptr))) = check_targets {
+            self.deferred().cbv_checks.push(CbvCopyCheck {
+                address: from,
+                len,
+                source,
+                verify_dst_ptr: dst_ptr,
+                verify_src_ptr: src_ptr,
+                done: std::sync::atomic::AtomicBool::new(false),
+            });
         }
         CBV_GPU_STATS[0].fetch_add(1, Ordering::Relaxed);
         CBV_GPU_STATS[1].fetch_add(len as u64, Ordering::Relaxed);
@@ -10027,6 +10186,26 @@ impl Host {
             Ok(()) => buffer,
             Err(e) => {
                 tracing::warn!(error = %e, size, "no read-back buffer");
+                None
+            }
+        }
+    }
+
+    /// A persistently-mapped readback buffer of `size` bytes (`D3D12_HEAP_TYPE_READBACK`,
+    /// `D3D12_RESOURCE_STATE_COPY_DEST`) for pooled `VICTORY_GPU_COPIES_CHECK=N`.
+    pub(crate) fn read_back_mapped(&self, size: u64) -> Option<(ID3D12Resource, *const u8)> {
+        let buffer = self.read_back_buffer(size)?;
+        let mut data = std::ptr::null_mut();
+        // SAFETY: newly created readback buffer of `size` bytes; persistent map
+        // stays valid for the lifetime of `buffer`.
+        match unsafe { buffer.Map(0, None, Some(&mut data)) } {
+            Ok(()) if !data.is_null() => Some((buffer, data.cast())),
+            Ok(()) => {
+                tracing::warn!(size, "read-back buffer mapped null");
+                None
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, size, "read-back buffer not mapped");
                 None
             }
         }
