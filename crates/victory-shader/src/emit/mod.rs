@@ -97,6 +97,8 @@ mod idiom;
 mod link;
 mod lower;
 mod own_bits;
+#[cfg(test)]
+mod paired_sync_tests;
 mod rect;
 mod sampler;
 mod shader;
@@ -1191,6 +1193,13 @@ fn emit_any(
     r.map(|(shader, _)| shader)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The `dx.op.barrier` modes of the program [`emit_program`] lowered last on this thread.
+    pub(crate) static LAST_BARRIER_MODES: std::cell::RefCell<Vec<u32>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Whether console wave64 compute programs may take the paired form ([`paired`]):
 /// `VICTORY_WAVE_PAIRS=0` turns it off (a test can choose for its own thread).
 fn pairs_on() -> bool {
@@ -1739,6 +1748,8 @@ fn emit_program(
     if let Some(n) = counted {
         EARLY_DEPTH_COUNTS[n].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
+    #[cfg(test)]
+    LAST_BARRIER_MODES.set(l.inspect.barrier_modes.clone());
     let wave_size = l.wave_size;
     let shader = HostShader {
         stage: native.stage,
