@@ -255,6 +255,34 @@ pub(crate) fn with_sdwa_sext<R>(on: bool, f: impl FnOnce() -> R) -> R {
     r
 }
 
+#[cfg(test)]
+thread_local! {
+    /// [`half_views`] for the tests of one thread.
+    static HALF_VIEWS_FOR_TESTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_HALF_VIEWS=1` (opt-in, off by default; fxceless 58de9bf4 / PR #927):
+/// typed buffer accesses that move 16-bit channels (`d16` or whole-dword format
+/// loads read only as halves) at fixed table slots use unsigned integer DXIL
+/// loads/stores and report those slots in [`HostShader::half_views`] so the host
+/// shows 16-bit float/signed buffer views as unsigned twins of the same layout.
+pub fn half_views() -> bool {
+    #[cfg(test)]
+    if let Some(on) = HALF_VIEWS_FOR_TESTS.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HALF_VIEWS").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+pub(crate) fn with_half_views<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let prev = HALF_VIEWS_FOR_TESTS.replace(Some(on));
+    let r = f();
+    HALF_VIEWS_FOR_TESTS.set(prev);
+    r
+}
+
 /// Which of a translated program's group barriers wait for the whole
 /// group (`GroupMemoryBarrierWithGroupSync`); the others keep their memory
 /// fence and lose the wait. A wait that some thread of the group never
@@ -704,6 +732,7 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out.extend_from_slice(&shader::mesh_payload_bytes().to_le_bytes());
     out.push(u8::from(early_depth()));
     out.push(u8::from(sdwa_sext()));
+    out.push(u8::from(half_views()));
     out
 }
 
@@ -758,6 +787,10 @@ pub struct HostShader {
     pub root_uavs: Vec<u8>,
     /// Heap descriptors that can be selected from root state at bind time.
     pub root_indexed_views: Vec<crate::resource::RootIndexedView>,
+    /// Table descriptors (root parameter, dword offset in the table) whose
+    /// buffer the shader reads or writes sixteen bits a channel as unsigned
+    /// integers (`VICTORY_HALF_VIEWS=1`; empty when off).
+    pub half_views: Vec<(u8, u32)>,
 }
 
 impl HostShader {
@@ -1525,6 +1558,7 @@ fn emit_program(
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
+        half_views: l.half_views,
     };
     Ok((shader, wave_size))
 }
@@ -2025,6 +2059,7 @@ mod tests {
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
@@ -2037,6 +2072,7 @@ mod tests {
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
                 root_indexed_views: Vec::new(),
+                half_views: Vec::new(),
             })
         };
         let ps = file("VICTORY_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
@@ -2327,6 +2363,7 @@ mod tests {
                 root_srvs: l.root_srvs,
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
+                half_views: l.half_views,
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let inputs: Vec<u32> = [
