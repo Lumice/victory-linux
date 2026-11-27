@@ -78,16 +78,16 @@ pub(crate) fn show_new_later() -> bool {
     *ON.get_or_init(|| parse_show_new_later(std::env::var("VICTORY_SHOW_NEW_LATER").ok().as_deref()))
 }
 
-/// Default frame interval between placement-failure retries when
-/// `VICTORY_KEEP_SHOWN > 0` (`VICTORY_PLACE_RETRY_FRAMES=0` disables throttling).
-pub(crate) const DEFAULT_PLACE_RETRY_FRAMES: u64 = 60;
+/// Default `VICTORY_PLACE_RETRY_FRAMES`: `0`, throttling off (opt-in, like
+/// every blackfix switch). `60` is the value the blackfix2 profile uses.
+pub(crate) const DEFAULT_PLACE_RETRY_FRAMES: u64 = 0;
 
 /// Maximum configurable `VICTORY_PLACE_RETRY_FRAMES`.
 pub(crate) const MAX_PLACE_RETRY_FRAMES: u64 = 3600;
 
-/// Parses `VICTORY_PLACE_RETRY_FRAMES`:
-/// - unset / empty / invalid -> [`DEFAULT_PLACE_RETRY_FRAMES`] (60 frames)
-/// - `"0"` -> `0` (disables throttling; legacy per-frame retry)
+/// Parses `VICTORY_PLACE_RETRY_FRAMES` (only read when `VICTORY_KEEP_SHOWN > 0`):
+/// - unset / empty / invalid -> [`DEFAULT_PLACE_RETRY_FRAMES`] (0: off)
+/// - `"0"` -> `0` (off; legacy per-use retry)
 /// - positive integer -> clamped to `1..=3600` frames
 pub(crate) fn parse_place_retry_frames(val: Option<&str>) -> u64 {
     let Some(raw) = val.map(str::trim).filter(|s| !s.is_empty()) else {
@@ -323,6 +323,18 @@ impl<H> DeferredQueue<H> {
 
     pub(crate) fn min_fence(&self) -> u64 {
         self.min_fence
+    }
+
+    /// Whether [`Self::schedule_publish`] of `key` at `(heap_id, index)` would
+    /// only queue into an idle slot or coalesce with a pending publish of the
+    /// same key: never supersede a pending publish of another key nor cancel a
+    /// pending unmake (residency republishes, `VICTORY_TEXTURE_PARTIAL_MINLOD=1`).
+    pub(crate) fn publish_would_coalesce_or_queue(&self, heap_id: u64, index: u32, key: u64) -> bool {
+        match self.slots.get(&(heap_id, index)).map(|op| op.kind) {
+            None => true,
+            Some(PendingSlotKind::Publish { key: old_key, .. }) => old_key == key,
+            Some(PendingSlotKind::Unmake { .. }) => false,
+        }
     }
 
     /// Schedules a deferred `Publish` for `(heap_id, index)` once the GPU fence
@@ -816,10 +828,29 @@ mod tests {
     }
 
     #[test]
+    fn residency_republish_never_supersedes_or_cancels() {
+        let mut q: DeferredQueue<()> = DeferredQueue::new();
+        // Idle slot: queues.
+        assert!(q.publish_would_coalesce_or_queue(1, 7, 0x10));
+        q.schedule_publish(1, (), 7, 0x1000, 0x20, 50, PublishSource::HeapWorker);
+        // Same key pending: coalesces (fence raised to max).
+        assert!(q.publish_would_coalesce_or_queue(1, 7, 0x20));
+        // Older key while a newer key's publish is pending: must not supersede it.
+        assert!(!q.publish_would_coalesce_or_queue(1, 7, 0x10));
+        // Pending unmake: must not cancel it.
+        q.schedule_unmake(1, (), 9, 0x30, false, 60);
+        assert!(!q.publish_would_coalesce_or_queue(1, 9, 0x30));
+        // Other heap, same index: independent.
+        assert!(q.publish_would_coalesce_or_queue(2, 7, 0x10));
+    }
+
+    #[test]
     fn place_retry_frames_parsing_and_throttling_policy() {
-        assert_eq!(parse_place_retry_frames(None), DEFAULT_PLACE_RETRY_FRAMES);
-        assert_eq!(parse_place_retry_frames(Some("")), DEFAULT_PLACE_RETRY_FRAMES);
-        assert_eq!(parse_place_retry_frames(Some("bad")), DEFAULT_PLACE_RETRY_FRAMES);
+        assert_eq!(DEFAULT_PLACE_RETRY_FRAMES, 0, "opt-in: off unless set");
+        assert_eq!(parse_place_retry_frames(None), 0);
+        assert_eq!(parse_place_retry_frames(Some("")), 0);
+        assert_eq!(parse_place_retry_frames(Some("bad")), 0);
+        assert_eq!(parse_place_retry_frames(Some("60")), 60);
         assert_eq!(parse_place_retry_frames(Some("0")), 0);
         assert_eq!(parse_place_retry_frames(Some("120")), 120);
         assert_eq!(parse_place_retry_frames(Some("99999")), MAX_PLACE_RETRY_FRAMES);

@@ -128,6 +128,7 @@ pub(crate) struct ClampState {
 
 impl ClampState {
     /// Returns the clamp safe to use in an SRV given `completed_fence`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn effective(&self, completed_fence: u64) -> MipClamp {
         if let Some((pending, fence)) = self.pending
             && completed_fence >= fence
@@ -425,7 +426,14 @@ pub(crate) fn analyze_residency(
 /// first_valid + valid_count)` when they overlap; if the title requested only
 /// unmapped mips (disjoint), falls back to the clamped valid range so the
 /// shader reads the finest resident mip instead of zero-filled unmapped tiles.
-/// Preserves the effective `ResourceMinLODClamp` when `MostDetailedMip` shifts.
+///
+/// `ResourceMinLODClamp` is absolute in the resource's mip chain (vkd3d-proton
+/// passes it through as `VkImageViewMinLodCreateInfoEXT::minLod`, which is
+/// absolute), so shifting `MostDetailedMip` leaves it as is: a clamp below the
+/// new first mip is a no-op, one above it still applies. It is capped at the
+/// view's last mip (Vulkan requires `minLod` within the view's levels), and
+/// dropped in the disjoint fallback, where the title's clamp names mips the
+/// fallback range does not hold.
 pub(crate) fn apply_clamp_fields(
     most_detailed_mip: &mut u32,
     mip_levels: &mut u32,
@@ -455,8 +463,9 @@ pub(crate) fn apply_clamp_fields(
     if i_first < i_end {
         *most_detailed_mip = i_first;
         *mip_levels = i_end - i_first;
-        if i_first > old_first && *min_lod_clamp > 0.0 {
-            *min_lod_clamp = (*min_lod_clamp - (i_first - old_first) as f32).max(0.0);
+        let last = (i_end - 1) as f32;
+        if *min_lod_clamp > last {
+            *min_lod_clamp = last;
         }
     } else {
         *most_detailed_mip = c_first;
@@ -635,7 +644,15 @@ pub(crate) fn apply_srv_clamp(
 /// - `[6]`: SRV descriptors created with an active mip clamp
 /// - `[7]`: live SRV slots remade on clamp change (widened or re-clamped)
 /// - `[8]`: live `HostTexture`s currently carrying an active/pending clamp
-pub(crate) static STATS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+/// - `[9]`: residency republishes skipped because the slot already had a
+///   pending publish of another key or a pending unmake
+pub(crate) static STATS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+
+/// Whether any live host texture holds an active or fence-pending clamp
+/// (cheap hot-path guard before per-slot clamp lookups).
+pub(crate) fn any_active() -> bool {
+    STATS[8].load(Ordering::Relaxed) > 0
+}
 
 /// Records a live SRV remake triggered by a clamp change.
 pub(crate) fn note_view_remade(applied: MipClamp) {
@@ -948,6 +965,47 @@ mod tests {
     }
 
     #[test]
+    fn cropped_drop_mips_layout_clamps_host_mip0_checkerboard() {
+        // `VICTORY_TEXTURE_DROP_MIPS=2` on a single-slice 2D texture: staging
+        // reads a cropped layout (`texture::staging_layout`): the two finest
+        // mips drained, size cut to where they began, `first_mip` 0.
+        let mut layout = make_2d_layout(2048, 2048, 12, 1, Swizzle::SW_64KB_S);
+        let drop = 2usize;
+        let bytes = layout.mips[drop - 1].offset;
+        layout.mips.drain(..drop);
+        layout.first_tail_mip = layout.first_tail_mip.saturating_sub(drop as u32);
+        layout.desc.mips -= drop as u32;
+        layout.size = bytes;
+        layout.slice_size = bytes;
+        let host_mips = layout.desc.mips;
+        let ranges = mip_slice_ranges(&layout, 0, host_mips);
+        // Host mip 0 (title mip 2) ends where the dropped mips began.
+        assert_eq!(ranges[0].1, bytes);
+        assert!(ranges.iter().all(|&(a, b)| b <= bytes && a <= b));
+        // Every other 64 KiB page of host mip 0 unmapped.
+        let (m0, m0_end) = ranges[0];
+        let mut missing = Vec::new();
+        let mut off = m0;
+        while off + (64 << 10) <= m0_end {
+            missing.push((off, off + (64 << 10)));
+            off += 128 << 10;
+        }
+        assert!(!missing.is_empty());
+        let a = analyze_residency(&ranges, layout.slices, layout.slice_size, &missing);
+        assert_eq!(a.half_mapped_mips, 1);
+        assert_eq!(
+            a.clamp,
+            MipClamp {
+                first_valid: 1,
+                valid_count: host_mips - 1,
+            }
+        );
+        // The pages arrive: back to no clamp.
+        let full = analyze_residency(&ranges, layout.slices, layout.slice_size, &[]);
+        assert_eq!(full.clamp, MipClamp::NONE);
+    }
+
+    #[test]
     fn clamp_state_narrows_immediately_and_gates_widening_by_fence() {
         let mut st = ClampState::default();
         let c2 = MipClamp {
@@ -988,11 +1046,23 @@ mod tests {
             valid_count: 6,
         };
 
-        // Full view [0, MAX) with MinLODClamp 3.5 -> [2, 6), MinLODClamp 1.5.
+        // Full view [0, MAX) with MinLODClamp 3.5 (absolute) -> [2, 6), still 3.5.
         let (mut first, mut levels, mut lod) = (0, u32::MAX, 3.5);
         assert!(apply_clamp_fields(&mut first, &mut levels, &mut lod, clamp, 8));
         assert_eq!((first, levels), (2, 6));
-        assert!((lod - 1.5).abs() < 1e-6);
+        assert!((lod - 3.5).abs() < 1e-6);
+
+        // MinLODClamp past the clamped view's last mip is capped to it (7).
+        let (mut first, mut levels, mut lod) = (0, u32::MAX, 9.0);
+        assert!(apply_clamp_fields(&mut first, &mut levels, &mut lod, clamp, 8));
+        assert_eq!((first, levels), (2, 6));
+        assert!((lod - 7.0).abs() < 1e-6);
+        // ... and to the tail-trimmed view's last mip.
+        let (mut first, mut levels, mut lod) = (0, u32::MAX, 5.5);
+        let trim = MipClamp { first_valid: 0, valid_count: 3 };
+        assert!(apply_clamp_fields(&mut first, &mut levels, &mut lod, trim, 8));
+        assert_eq!((first, levels), (0, 3));
+        assert!((lod - 2.0).abs() < 1e-6);
 
         // View already starting coarser [3, 4) -> stays [3, 4) (contained in [2..8)).
         let (mut first, mut levels, mut lod) = (3, 4, 0.5);

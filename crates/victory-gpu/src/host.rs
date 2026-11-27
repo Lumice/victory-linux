@@ -11786,7 +11786,7 @@ impl Meter {
                     "partial texture mip clamp (VICTORY_TEXTURE_PARTIAL_MINLOD=1), since the start: \
                      {} clamped refreshes ({} half-mapped checkerboard, {} no valid mip); \
                      {} narrowed, {} widened, {} active clamped now; \
-                     {} fenced residency publishes scheduled, {} clamped SRVs created, {} live slots remade",
+                     {} fenced residency publishes scheduled ({} skipped, slot busy), {} clamped SRVs created, {} live slots remade",
                     pm[0],
                     pm[1],
                     pm[2],
@@ -11794,6 +11794,7 @@ impl Meter {
                     pm[4],
                     pm[8],
                     pm[5],
+                    pm[9],
                     pm[6],
                     pm[7],
                 );

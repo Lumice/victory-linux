@@ -89,6 +89,10 @@ pub(crate) struct Staging {
     host_copy: std::sync::Weak<crate::resource::HostTexture>,
     /// Static texture dimensions/format/drop metadata for residency sample logs.
     meta: crate::partial_minlod::ResidencyMeta,
+    /// Residency mip clamp computed by the last refresh and not yet backed by
+    /// a recorded upload copy (`VICTORY_TEXTURE_PARTIAL_MINLOD=1`). Taken at
+    /// the submission whose copy carries those bytes ([`take_copied_clamps`]).
+    pending_clamp: Mutex<Option<crate::partial_minlod::MipClamp>>,
 }
 
 thread_local! {
@@ -172,6 +176,41 @@ unsafe impl Send for Staging {}
 unsafe impl Sync for Staging {}
 
 static STAGING: Mutex<Option<HashMap<usize, Arc<Staging>>>> = Mutex::new(None);
+
+/// Staging buffers whose upload copy was recorded in the submission being
+/// prepared (`VICTORY_TEXTURE_PARTIAL_MINLOD=1`); drained by
+/// [`take_copied_clamps`] right after that submission is signalled.
+static COPIED: Mutex<Vec<Arc<Staging>>> = Mutex::new(Vec::new());
+
+/// Notes that a list of the submission being prepared copies `staging`
+/// into its host texture.
+fn note_copied(staging: &Arc<Staging>) {
+    COPIED.lock().unwrap_or_else(|e| e.into_inner()).push(staging.clone());
+}
+
+/// The residency clamps backed by the copies of the submission just
+/// signalled: `(host texture, memory start, clamp)`. A staging buffer's copy
+/// runs after every refresh of its submission's preparation, so the clamp its
+/// last refresh computed describes exactly the bytes the copy uploads.
+/// Clamps of refreshes without a copy stay pending until a later copy.
+pub(crate) fn take_copied_clamps() -> Vec<(
+    Arc<crate::resource::HostTexture>,
+    u64,
+    crate::partial_minlod::MipClamp,
+)> {
+    let copied = std::mem::take(&mut *COPIED.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut out = Vec::new();
+    for staging in copied {
+        let Some(clamp) = staging.pending_clamp.lock().unwrap_or_else(|e| e.into_inner()).take()
+        else {
+            continue;
+        };
+        if let Some(copy) = staging.host_copy.upgrade() {
+            out.push((copy, staging.memory as u64, clamp));
+        }
+    }
+    out
+}
 
 /// The buffer a texture the host writes is copied through into the texture
 /// of a view the title placed in its memory in another format
@@ -853,6 +892,9 @@ pub(crate) fn upload(list: &HostList, resource: This, texture: &ID3D12Resource) 
         list.defer_host(move || {
             staging.uploaded.store(true, Relaxed);
             staging.dirty.store(false, Relaxed);
+            if crate::partial_minlod::enabled() {
+                note_copied(&staging);
+            }
         });
     }
     // Levels on demand (`crate::tiles`): after the check below, in the
@@ -1233,6 +1275,9 @@ impl Staging {
             .partial_clamp_active
             .load(std::sync::atomic::Ordering::Acquire);
         if missing.is_empty() && !was_clamped {
+            // Fully resident and nothing committed: drop any clamp an earlier
+            // refresh left waiting for a copy.
+            *self.pending_clamp.lock().unwrap_or_else(|e| e.into_inner()) = None;
             return;
         }
         let ranges =
@@ -1252,9 +1297,13 @@ impl Staging {
                 missing,
             );
         }
-        if analysis.clamp.is_clamped() || was_clamped {
-            crate::descriptor::host::queue_partial_clamp(copy, self.memory as u64, analysis.clamp);
-        }
+        // Committed only by a submission that records a copy of this
+        // staging buffer (`take_copied_clamps`): a refresh whose bytes are
+        // uploaded by a later list (the skip path in `upload`, or
+        // `VICTORY_WIDE_TEXTURES=1` ordering) must not widen the view before
+        // the copy that carries the newly mapped mips has run.
+        *self.pending_clamp.lock().unwrap_or_else(|e| e.into_inner()) =
+            (analysis.clamp.is_clamped() || was_clamped).then_some(analysis.clamp);
     }
 
     fn refresh_timed(&self) -> usize {
@@ -2003,6 +2052,7 @@ fn staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<Staging>> {
         exact: std::sync::atomic::AtomicBool::new(BAKING.get()),
         host_copy,
         meta,
+        pending_clamp: Mutex::new(None),
     });
     map.insert(resource as usize, s.clone());
     Some(s)

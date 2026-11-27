@@ -1312,38 +1312,16 @@ pub(crate) fn schedule_list_publishes(publishes: Vec<ListPublish>, ready_fence: 
 /// view updates from submission time (`VICTORY_TEXTURE_PARTIAL_MINLOD=1`).
 static VIEW_HEAPS: Mutex<Vec<std::sync::Weak<HostHeap>>> = Mutex::new(Vec::new());
 
-/// Pending residency clamp updates recorded during staging refreshes before the
-/// enclosing submission's direct-queue GPU fence is signalled.
-static PENDING_CLAMPS: Mutex<
-    Vec<(
-        std::sync::Arc<crate::resource::HostTexture>,
-        u64,
-        crate::partial_minlod::MipClamp,
-    )>,
-> = Mutex::new(Vec::new());
-
-/// Queues a residency clamp update computed during staging refresh; committed
-/// behind the submission's exact fence in [`commit_partial_clamps`].
-pub(crate) fn queue_partial_clamp(
-    copy: std::sync::Arc<crate::resource::HostTexture>,
-    memory_start: u64,
-    clamp: crate::partial_minlod::MipClamp,
-) {
-    PENDING_CLAMPS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push((copy, memory_start, clamp));
-}
-
-/// Commits all pending residency clamp changes behind `ready_fence` and
-/// schedules fenced `PublishSource::Residency` slot updates in `DEFERRED_SLOTS`
-/// for every live placed slot viewing an affected texture.
+/// Commits the residency clamps backed by the upload copies of the submission
+/// just signalled at `ready_fence` ([`crate::texture::take_copied_clamps`])
+/// and schedules fenced `PublishSource::Residency` slot updates in
+/// `DEFERRED_SLOTS` for every live placed slot viewing an affected texture.
 pub(crate) fn commit_partial_clamps(ready_fence: u64) {
     use crate::descriptor_fence::{PublishSource, SHOW_LATER, ScheduleOutcome};
     use crate::partial_minlod::{ClampUpdate, STATS};
     use std::sync::atomic::Ordering::Relaxed;
 
-    let pending = std::mem::take(&mut *PENDING_CLAMPS.lock().unwrap_or_else(|e| e.into_inner()));
+    let pending = crate::texture::take_copied_clamps();
     if pending.is_empty() {
         return;
     }
@@ -1407,6 +1385,7 @@ pub(crate) fn commit_partial_clamps(ready_fence: u64) {
     let mut queued = 0u64;
     let mut superseded = 0u64;
     let mut cancelled_unmake = 0u64;
+    let mut skipped_busy = 0u64;
     for heap in heaps {
         if heap.title_step == 0 {
             continue;
@@ -1431,6 +1410,13 @@ pub(crate) fn commit_partial_clamps(ready_fence: u64) {
             let Some(handle) = heap.title_handle(slot) else {
                 continue;
             };
+            // A pending publish of another key or a pending unmake already
+            // remakes (with the current clamp) or retires the slot: never
+            // supersede or cancel it with a republish of the old key.
+            if !q.publish_would_coalesce_or_queue(heap.id, slot, key) {
+                skipped_busy += 1;
+                continue;
+            }
             let outcome = q.schedule_publish(
                 heap.id,
                 DeferredHeapRef {
@@ -1460,6 +1446,9 @@ pub(crate) fn commit_partial_clamps(ready_fence: u64) {
     if queued > 0 {
         SHOW_LATER[8].fetch_add(queued, Relaxed);
         STATS[5].fetch_add(queued, Relaxed);
+    }
+    if skipped_busy > 0 {
+        STATS[9].fetch_add(skipped_busy, Relaxed);
     }
     if superseded > 0 {
         SHOW_LATER[4].fetch_add(superseded, Relaxed);
@@ -1802,11 +1791,12 @@ impl HostHeap {
             return;
         }
         if self.texture_slot_made_from(index, handle) {
+            let made_clamp = self.made.get_clamp(index);
             let needs_clamp_recheck = !self.sampler
                 && crate::partial_minlod::enabled()
-                && (self.made.get_clamp(index) != 0
-                    || view_at(i, generation)
-                        .is_some_and(|v| desired_view_clamp(&v).pack() != 0));
+                && (made_clamp != 0 || crate::partial_minlod::any_active())
+                && view_at(i, generation)
+                    .is_some_and(|v| desired_view_clamp(&v).pack() != made_clamp);
             if !needs_clamp_recheck {
                 return;
             }
@@ -4187,6 +4177,11 @@ fn twin_uav(
 /// Returns the currently effective residency mip clamp for `view` without
 /// allocating a host texture (`VICTORY_TEXTURE_PARTIAL_MINLOD=1`).
 fn desired_view_clamp(view: &View) -> crate::partial_minlod::MipClamp {
+    // No live texture holds a clamp: skip the placed-texture table lookup
+    // (a global lock) on the hot descriptor paths.
+    if !crate::partial_minlod::any_active() {
+        return crate::partial_minlod::MipClamp::NONE;
+    }
     match view {
         View::Shader(r, _) => crate::resource::partial_clamp(*r as crate::object::This),
         View::Placed(false, resource, desc) if resource[0] != 1 => {
