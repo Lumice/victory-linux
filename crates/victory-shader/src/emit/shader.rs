@@ -189,7 +189,7 @@ pub fn view_heap_limit() -> u32 {
 }
 
 #[cfg(test)]
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct TestInspect {
     pub quad_reads: u32,
     pub quad_op_calls: u32,
@@ -199,6 +199,8 @@ pub(crate) struct TestInspect {
     pub wave_get_lane_index_calls: u32,
     pub wave_active_ballot_calls: u32,
     pub is_helper_lane_calls: u32,
+    /// The mode of every `dx.op.barrier`, in block order.
+    pub barrier_modes: Vec<u32>,
 }
 
 pub(crate) struct Shader {
@@ -551,6 +553,7 @@ impl Shader {
             wave_get_lane_index_calls: this.m.count_calls("dx.op.waveGetLaneIndex"),
             wave_active_ballot_calls: this.m.count_calls("dx.op.waveActiveBallot"),
             is_helper_lane_calls: this.m.count_calls("dx.op.isHelperLane.i1"),
+            barrier_modes: this.m.call_modes("dx.op.barrier"),
         };
         (dxil, census, all_priv_unnamed, inspect)
     }

@@ -97,6 +97,8 @@ mod idiom;
 mod link;
 mod lower;
 mod own_bits;
+#[cfg(test)]
+mod paired_sync_tests;
 mod rect;
 mod sampler;
 mod shader;
@@ -886,6 +888,69 @@ pub(crate) fn with_shader_lds_flags<R>(on: bool, f: impl FnOnce() -> R) -> R {
     r
 }
 
+/// In the paired form ([`lower::with_paired_lanes`]) of a thread group that is one console
+/// wave, order the wave's LDS accesses with a group barrier (wait plus LDS fence,
+/// [`group_sync`]) instead of the LDS fence alone wherever the host threads may have gone
+/// apart since the last such barrier: after any branch the lowering made (a write under a
+/// lane guard is one), the threads that skipped it can run ahead to a read of what the
+/// others are still to write, which the console's lockstep wave never does (`hair-mosaic`
+/// triage: `CS_GenerateShadowMasks_HairOnly` `0a5ecfee6b79e13b`, `ds_write_b32` under
+/// `s_and_saveexec_b64`, then `ds_read_b32` of the same dword under a wider EXEC).
+/// `VICTORY_PAIRED_LDS_SYNC=1`: on; off by default so legacy output is unchanged.
+///
+/// Part of the translation: `build.rs` hashes `VICTORY_PAIRED_LDS_SYNC` into
+/// [`translation_fingerprint`].
+pub fn shader_paired_lds_sync() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_PAIRED_LDS_SYNC.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PAIRED_LDS_SYNC").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_PAIRED_LDS_SYNC: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_shader_paired_lds_sync<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let prev = TEST_PAIRED_LDS_SYNC.replace(Some(on));
+    let r = f();
+    TEST_PAIRED_LDS_SYNC.set(prev);
+    r
+}
+
+/// `v_writelane_b32` writes its lane whatever EXEC holds, as RDNA 2 ISA §12.12 (opcode 865)
+/// says ("Ignores exec mask"); without the switch the lowering keeps the lane's old value
+/// where the lane is outside EXEC. `VICTORY_WRITELANE_ALL=1`: on; off by default so legacy
+/// output is unchanged.
+///
+/// Part of the translation: `build.rs` hashes `VICTORY_WRITELANE_ALL` into
+/// [`translation_fingerprint`].
+pub fn shader_writelane_all() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_WRITELANE_ALL.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WRITELANE_ALL").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_WRITELANE_ALL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_shader_writelane_all<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let prev = TEST_WRITELANE_ALL.replace(Some(on));
+    let r = f();
+    TEST_WRITELANE_ALL.set(prev);
+    r
+}
+
 /// Everything a translation depends on besides the container: the
 /// translator's own source (hashed at build time), the value of every
 /// `VICTORY_*` switch it reads, the host facts the device hands it (widest
@@ -1168,6 +1233,13 @@ fn emit_any(
         }
     }
     r.map(|(shader, _)| shader)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The `dx.op.barrier` modes of the program [`emit_program`] lowered last on this thread.
+    pub(crate) static LAST_BARRIER_MODES: std::cell::RefCell<Vec<u32>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Whether console wave64 compute programs may take the paired form ([`paired`]):
@@ -1718,6 +1790,8 @@ fn emit_program(
     if let Some(n) = counted {
         EARLY_DEPTH_COUNTS[n].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
+    #[cfg(test)]
+    LAST_BARRIER_MODES.set(l.inspect.barrier_modes.clone());
     let wave_size = l.wave_size;
     let shader = HostShader {
         stage: native.stage,

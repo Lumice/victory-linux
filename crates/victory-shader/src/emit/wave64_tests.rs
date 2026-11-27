@@ -1164,3 +1164,36 @@ fn an_allocation_in_units_of_a_size_is_the_idiom() {
     assert_eq!(idiom(&program(5)), Ok(()));
     assert!(idiom(&program(2)).is_err(), "the count as the base");
 }
+
+// ---- VICTORY_PAIRED_LDS_SYNC and VICTORY_WRITELANE_ALL on the device ----
+// (the lowering checks themselves, which run on every host: `super::paired_sync_tests`)
+
+/// [`super::paired_sync_tests::hair_only_shape`] with the switch on, run: every lane reads
+/// the dword lanes 0-15 wrote under the lane guard, as on the console.
+#[test]
+fn paired_lds_sync_hair_only_shape_on_the_device() {
+    let native = native_with(&super::paired_sync_tests::hair_only_shape(), true, 64, 512);
+    let on = super::with_shader_paired_lds_sync(true, || paired(&native));
+    // the console: v3 = (n & 15) + 100, v6 = 100 + n below 16 and 7 above
+    let want: Vec<u32> = (0..64)
+        .flat_map(|n| [(n & 15) + 100, if n < 16 { 100 + n } else { 7 }, 4 * (n & 15), 100 + n])
+        .collect();
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(got) = run_paired(&on, [0; 4], 256) else { return };
+    same_as_console(&got, &want);
+    eprintln!("ran on the hardware device: LDS written under a lane guard, read by every lane");
+}
+
+/// [`super::paired_sync_tests::write_lane`] with the switch on, run with s0 = 16: lane 45
+/// takes s1 though it is outside EXEC.
+#[test]
+fn writelane_outside_exec_on_the_device() {
+    let native = native_with(&super::paired_sync_tests::write_lane(true), true, 64, 0);
+    let on = super::with_shader_writelane_all(true, || paired(&native));
+    let s1 = 0xABCD_1234;
+    let want: Vec<u32> = (0..64).flat_map(|n| [if n == 45 { s1 } else { n }; 4]).collect();
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(got) = run_paired(&on, [16, s1, 0, 0], 256) else { return };
+    same_as_console(&got, &want);
+    eprintln!("ran on the hardware device: v_writelane_b32 to a lane outside EXEC");
+}

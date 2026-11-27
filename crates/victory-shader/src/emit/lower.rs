@@ -371,6 +371,13 @@ struct Lower<'a> {
     /// The paired form: whether the last LDS access of the IR block being lowered wrote (none
     /// at its start), for the fences between accesses ([`Self::paired_inst`]).
     lds_last: Option<bool>,
+    /// The paired form of a group that is one console wave, under
+    /// `VICTORY_PAIRED_LDS_SYNC=1` ([`super::shader_paired_lds_sync`]): the accesses
+    /// [`Self::paired_inst`] orders get a group barrier where the threads may have gone apart.
+    paired_sync: bool,
+    /// With `paired_sync`: the DXIL block holding the last group barrier `paired_inst` made.
+    /// Code after it in that same block is straight-line, so the threads have not gone apart.
+    lds_synced_at: Option<usize>,
     /// The paired form: scalars each lane has its own of (a waterfall loop's first-lane reads
     /// and what is computed from them), on which no branch takes both lanes of a thread.
     lane_scalars: HashSet<Value>,
@@ -4202,6 +4209,10 @@ impl<'a> Lower<'a> {
             twin: paired.then(Box::default),
             upper: false,
             lds_last: None,
+            // (one console wave per group: every thread of the group is one host wave's, and
+            // the paired form makes each branch the wave's, so all of them reach each block)
+            paired_sync: paired && halves.is_none() && super::shader_paired_lds_sync(),
+            lds_synced_at: None,
             lane_scalars: if paired { lane_scalars(p, x.res) } else { HashSet::new() },
             drop_in,
             drop_out,
@@ -8613,7 +8624,18 @@ impl<'a> Lower<'a> {
         {
             let write = !name.starts_with("ds_read");
             if write || self.lds_last != Some(false) {
-                let (mode, void) = (self.s.m.i32(8), self.s.t.void);
+                // The fence keeps one thread's accesses in order; it does not wait for the
+                // others. They run in step only while nothing has taken them apart: past a
+                // branch (a guarded write is one: the threads outside its guard skip it), a
+                // thread may reach this access before another has made its earlier one, which
+                // the console's wave never does. Then the group meets (it is one host wave
+                // whose threads all come here: `paired_sync`).
+                let meet = self.paired_sync && self.lds_synced_at != Some(self.cur);
+                let mode = if meet { meeting_mode() } else { 8 };
+                if meet && mode & 1 != 0 {
+                    self.lds_synced_at = Some(self.cur);
+                }
+                let (mode, void) = (self.s.m.i32(mode), self.s.t.void);
                 self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
             }
             self.lds_last = Some(write);
@@ -11459,7 +11481,10 @@ impl<'a> Lower<'a> {
                 };
                 let is = self.s.m.cmp(c, pred::EQ, me, lane);
                 let r = self.s.m.select(c, is, a, old);
-                int(self, r)
+                // RDNA 2 ISA §12.12, opcode 865: "Ignores exec mask" (VICTORY_WRITELANE_ALL=1;
+                // the lane outside EXEC kept its old value before).
+                let g = if super::shader_writelane_all() { None } else { guard };
+                self.write_i(inst, r, g)
             }
             "v_readfirstlane_b32"
                 if inst
