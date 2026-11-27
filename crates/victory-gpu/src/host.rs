@@ -11237,6 +11237,9 @@ impl Meter {
         crate::shadow::exact_line(frames);
         crate::descriptor::sync_line(frames);
         late_line(frames);
+        if let Some(line) = crate::pipeline::wait_stats_line(frames) {
+            tracing::info!("{line}");
+        }
         card_clock_line(frames, ms);
         crate::queue2::line(frames);
         crate::plaincopy::line(frames);

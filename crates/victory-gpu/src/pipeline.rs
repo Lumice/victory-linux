@@ -70,6 +70,9 @@ pub(crate) struct Shader {
     /// ([`Shader::walks`]).
     #[cfg(windows)]
     walks: OnceLock<bool>,
+    /// Static memory/UAV write flags extracted directly from the console
+    /// shader container before DXIL translation (`pipeline_wait`).
+    static_writes: OnceLock<crate::segment_hazard::WriteFlags>,
 }
 
 impl Shader {
@@ -77,6 +80,15 @@ impl Shader {
     /// skipping `SV_*` system-value semantics (Flamingo 03479ddf).
     pub(crate) fn program_name(&self) -> Option<&str> {
         crate::drawdebug::program_name(&self.container)
+    }
+
+    /// Static memory/UAV write flags for cold-start wait classification,
+    /// computed lazily from the console shader container without waiting for
+    /// DXIL translation.
+    pub(crate) fn static_writes(&self) -> crate::segment_hazard::WriteFlags {
+        *self
+            .static_writes
+            .get_or_init(|| crate::pipeline_wait::classify_shader_container_writes(&self.container))
     }
 }
 
@@ -136,6 +148,7 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 translated: OnceLock::new(),
                 #[cfg(windows)]
                 walks: OnceLock::new(),
+                static_writes: OnceLock::new(),
             })
         })
         .clone()
@@ -586,10 +599,31 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     make::ready(&pipeline(this).host)
 }
 
+/// Returns the already-built host pipeline without queueing, bumping priority,
+/// or waiting. Used by non-execution state probes (`may_store`,
+/// `draw_ends_window`, diagnostics, post-draw capture).
+#[cfg(windows)]
+pub(crate) fn host_pipeline_peek<'a>(this: This) -> Option<&'a host::HostPipeline> {
+    if this.is_null() {
+        return None;
+    }
+    pipeline(this).host.peek()
+}
+
 /// Host pipelines queued and not made yet.
 #[cfg(windows)]
 pub(crate) fn making() -> u64 {
     make::waiting()
+}
+
+/// Per-frame cold-start pipeline wait/drop summary line, if any wait or
+/// `being_made` drop occurred since the previous call.
+#[cfg(windows)]
+pub(crate) fn wait_stats_line(frames: f64) -> Option<String> {
+    let interval = crate::pipeline_wait::take_interval();
+    let totals = crate::pipeline_wait::totals();
+    let policy_ms = crate::pipeline_wait::compute_wait_budget().map(|d| d.as_millis() as u64);
+    crate::pipeline_wait::format_interval_line(&interval, &totals, frames, policy_ms)
 }
 
 /// Draws and dispatches dropped since the last [`take_drops`], by reason
@@ -616,12 +650,20 @@ pub(crate) fn check_skip(this: This, frame: u64) -> Option<String> {
 /// for want of a host pipeline.
 #[cfg(windows)]
 pub(crate) fn note_drop(this: This) {
-    let why = if this.is_null() {
-        Some("no pipeline set".to_owned())
+    let (why, class, being_made) = if this.is_null() {
+        (
+            Some("no pipeline set".to_owned()),
+            crate::pipeline_wait::PipelineClass::GraphicsPlain,
+            false,
+        )
     } else {
-        make::missing(&pipeline(this).host)
+        let host = &pipeline(this).host;
+        let why = make::missing(host);
+        let being_made = why.as_deref() == Some("being made");
+        (why, host.class(), being_made)
     };
     if let Some(why) = why {
+        crate::pipeline_wait::record_drop(class, being_made);
         note_why(why);
     }
 }

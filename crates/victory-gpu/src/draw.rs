@@ -95,12 +95,9 @@ fn early_budgets() -> (u64, u64) {
     })
 }
 
-/// The pixel shaders of the title's decoration bake (the title:
-/// `PS_BakeDecorations_*`), by the first 16 hex digits of their hash as the
-/// frame listings print it. They draw into a 256x256 corner of 2048x2048
-/// targets and name no texture in a table.
-const BAKE_PIXEL_SHADERS: [&str; 4] =
-    ["c0a7fe77b1862e10", "0d1575a396dfe513", "b7cfd8dda91ebb6b", "280967ad158cee0b"];
+/// The pixel shaders of the title's decoration bake (shared with
+/// `crate::pipeline_wait::BAKE_PIXEL_SHADERS`).
+use crate::pipeline_wait::BAKE_PIXEL_SHADERS;
 
 /// Since the start: early runs of the texture pass, and those of them
 /// made for a bake draw.
@@ -522,7 +519,7 @@ fn mesh_kept(pipeline: usize) -> bool {
     }) else {
         return true;
     };
-    let Some(p) = crate::pipeline::host_pipeline(pipeline as This) else {
+    let Some(p) = crate::pipeline::host_pipeline_peek(pipeline as This) else {
         return true;
     };
     let Some(at) = p.name.find("mesh ") else {
@@ -2535,7 +2532,8 @@ impl State {
     /// (`crate::indirect::gather`). The same test keeps such a draw out of
     /// a window ([`windows`]).
     fn may_store(&self) -> bool {
-        crate::pipeline::host_pipeline(self.pipeline as This).is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores))
+        crate::pipeline::host_pipeline_peek(self.pipeline as This)
+            .is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores))
     }
 
     /// Records per-list write flags after an executed draw or dispatch when
@@ -2882,7 +2880,7 @@ impl State {
     #[cfg(feature = "diagnostics")]
     fn op_text(&self, kind: String, compute: bool) -> String {
         use std::fmt::Write;
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let Some(p) = crate::pipeline::host_pipeline_peek(self.pipeline as This) else {
             return kind;
         };
         let mut text = format!("{kind} {}", p.name);
@@ -2966,7 +2964,7 @@ impl State {
         const GLOBAL: u32 = 688;
         const DRAW_CONSTANTS: u32 = 56;
         let wanted = list_slots();
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let Some(p) = crate::pipeline::host_pipeline_peek(self.pipeline as This) else {
             return String::new();
         };
         let Some(stage) = p.stages.iter().find(|s| wanted.iter().any(|w| s.shader.hash.starts_with(w.as_str())))
@@ -3259,7 +3257,7 @@ impl State {
                     // SAFETY: an open list with everything set.
                     unsafe { l6.DispatchMesh(x, 1, 1) };
                     self.mesh_scissor(list, false);
-                    let hp = crate::pipeline::host_pipeline(self.pipeline as This);
+                    let hp = crate::pipeline::host_pipeline_peek(self.pipeline as This);
                     if crate::drawdebug::recording()
                         && let Some(p) = hp
                     {
@@ -3664,7 +3662,7 @@ impl State {
     /// builds).
     #[cfg(feature = "diagnostics")]
     fn reads(&self, compute: bool) -> Vec<String> {
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let Some(p) = crate::pipeline::host_pipeline_peek(self.pipeline as This) else {
             return vec!["no host pipeline".into()];
         };
         let mut out = Vec::new();
@@ -3727,7 +3725,7 @@ impl State {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
-            let hp = crate::pipeline::host_pipeline(self.pipeline as This);
+            let hp = crate::pipeline::host_pipeline_peek(self.pipeline as This);
             if crate::drawdebug::recording()
                 && let Some(p) = hp
             {
@@ -3762,7 +3760,7 @@ impl State {
     /// Binds vertex buffers holding the rectangles of vertices `first..first
     /// + count` as triangles, made when the list is submitted.
     fn rectangles(&self, list: &HostList, count: u32, first: u32) -> bool {
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let Some(p) = crate::pipeline::host_pipeline_peek(self.pipeline as This) else {
             return false;
         };
         let rects = u64::from(count / 3);
@@ -3855,7 +3853,7 @@ impl State {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
-            let hp = crate::pipeline::host_pipeline(self.pipeline as This);
+            let hp = crate::pipeline::host_pipeline_peek(self.pipeline as This);
             if crate::drawdebug::recording()
                 && let Some(p) = hp
             {
@@ -3896,7 +3894,7 @@ impl State {
         }
         let over = *OVER.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_WINDOW_DRAWS").is_some_and(|v| v == "1"));
         let stores = || {
-            crate::pipeline::host_pipeline(self.pipeline as This)
+            crate::pipeline::host_pipeline_peek(self.pipeline as This)
                 .is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores))
         };
         if !over || stores() {

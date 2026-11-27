@@ -59,6 +59,8 @@ mod inplace;
 pub mod list;
 pub mod object;
 pub mod pipeline;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod pipeline_wait;
 #[cfg(windows)]
 mod plaincopy;
 #[cfg(windows)]

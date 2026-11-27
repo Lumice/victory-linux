@@ -273,6 +273,9 @@ pub(crate) struct Pending {
     /// whether a draw or dispatch has requested it yet.
     key: String,
     used: AtomicBool,
+    /// Cached static cold-start wait class (`Compute`, `GraphicsWrite`,
+    /// `GraphicsBake`, or `GraphicsPlain`), computed lazily before translation.
+    class: OnceLock<crate::pipeline_wait::PipelineClass>,
     #[cfg(test)]
     test_attempts: AtomicU8,
     #[cfg(test)]
@@ -392,6 +395,7 @@ impl Pending {
             waited_us: AtomicU64::new(0),
             key,
             used: AtomicBool::new(false),
+            class: OnceLock::new(),
             #[cfg(test)]
             test_attempts: AtomicU8::new(0),
             #[cfg(test)]
@@ -403,6 +407,27 @@ impl Pending {
 
     pub(crate) fn key(&self) -> &str {
         &self.key
+    }
+
+    /// Returns the already-built host pipeline without queueing or waiting.
+    pub(crate) fn peek(&self) -> Option<&HostPipeline> {
+        self.made.get()?.as_ref()
+    }
+
+    /// Returns this pipeline's static cold-start wait class without waiting
+    /// for DXIL translation or host PSO compilation.
+    pub(crate) fn class(&self) -> crate::pipeline_wait::PipelineClass {
+        *self.class.get_or_init(|| {
+            if self.shaders.iter().any(|s| s.stage == "compute") {
+                return crate::pipeline_wait::PipelineClass::Compute;
+            }
+            let stages: Vec<(&str, &str, crate::segment_hazard::WriteFlags)> = self
+                .shaders
+                .iter()
+                .map(|s| (s.stage, s.hash.as_str(), s.static_writes()))
+                .collect();
+            crate::pipeline_wait::classify_pipeline_stages(&stages)
+        })
     }
 
     #[cfg(test)]
@@ -719,8 +744,9 @@ fn fail_queued_if_pool_exhausted() -> usize {
         if LIVE_WORKERS.load(Ordering::Acquire) > 0 || !queue.in_flight.is_empty() {
             return 0;
         }
-        for cand in std::mem::take(&mut queue.requested)
+        for cand in std::mem::take(&mut queue.urgent)
             .into_iter()
+            .chain(std::mem::take(&mut queue.requested))
             .chain(std::mem::take(&mut queue.early))
         {
             {
@@ -913,8 +939,18 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     if p.made.get().is_none() {
-        start(p, REQUESTED);
-        wait(p, crate::frame::current());
+        let class = p.class();
+        let plan = crate::pipeline_wait::decide_wait_plan(
+            class,
+            crate::pipeline_wait::compute_wait_budget(),
+        );
+        let priority = if plan.priority_bump { URGENT } else { REQUESTED };
+        start(p, priority);
+        if let Some(budget) = plan.per_pipeline_wait {
+            wait_critical(p, class, budget);
+        } else {
+            wait(p, crate::frame::current(), class);
+        }
     }
     // Recover stalled workers (either this pipeline's own claim or other active
     // claims occupying the worker pool) so unrelated work still drains.
@@ -1380,8 +1416,95 @@ fn wait_once() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT_ONCE").is_none_or(|v| v != "0"))
 }
 
+/// Bounded per-pipeline wait for critical pipelines (`Compute`, `GraphicsWrite`,
+/// `GraphicsBake`) under `VICTORY_PIPELINE_WAIT_COMPUTE=<ms>`, preventing
+/// cold-start drops of one-time or stateful GPU passes while keeping genuinely
+/// hung compiles bounded and allowing abandoned worker recovery to make progress.
+fn wait_critical(p: &Arc<Pending>, class: crate::pipeline_wait::PipelineClass, budget: Duration) {
+    if p.made.get().is_some() {
+        return;
+    }
+    let left = crate::pipeline_wait::remaining_per_pipeline_wait(
+        budget,
+        p.waited_us.load(Ordering::Relaxed),
+        wait_once(),
+    );
+    if left.is_zero() {
+        return;
+    }
+    let started = Instant::now();
+    let mut last_sweep = started;
+    let sweep_every = Duration::from_millis(500);
+    loop {
+        if p.made.get().is_some() {
+            break;
+        }
+        let rest = left.saturating_sub(started.elapsed());
+        if rest.is_zero() {
+            break;
+        }
+        if last_sweep.elapsed() >= sweep_every {
+            last_sweep = Instant::now();
+            let now_us = crate::host::now_us();
+            if p.abandoned_at(now_us).is_some() {
+                recover_abandoned(p, now_us);
+            }
+            sweep_abandoned(now_us);
+            if p.made.get().is_some() {
+                break;
+            }
+        }
+        let slice = rest.min(sweep_every).max(Duration::from_millis(1));
+        let (lock, done) = &DONE;
+        let held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if p.made.get().is_none() {
+            let _ = done
+                .wait_timeout(held, slice)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+    }
+    let elapsed = started.elapsed();
+    let waited = elapsed.min(left);
+    let outcome = match p.made.get() {
+        Some(Some(_)) => crate::pipeline_wait::WaitOutcome::Hit,
+        Some(None) => crate::pipeline_wait::WaitOutcome::ResolvedNone,
+        None => {
+            if wait_once() {
+                p.waited_us
+                    .fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
+            }
+            static NAMED: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+            let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
+            let named = named.get_or_insert_with(Default::default);
+            if named.len() < 64 && named.insert(Arc::as_ptr(p) as usize) {
+                let stages: Vec<String> = p
+                    .shaders
+                    .iter()
+                    .map(|s| format!("{} {} {}", s.stage, s.hash, s.program_name().unwrap_or("?")))
+                    .collect();
+                tracing::warn!(
+                    ?stages,
+                    class = class.label(),
+                    graphics = p.graphics.is_some(),
+                    waited = format_args!("{waited:?}"),
+                    "a critical pipeline timed out waiting under VICTORY_PIPELINE_WAIT_COMPUTE"
+                );
+            }
+            crate::pipeline_wait::WaitOutcome::TimedOut
+        }
+    };
+    let elapsed_us = elapsed.as_micros() as u64;
+    crate::pipeline_wait::record_wait(class, elapsed_us, outcome);
+    crate::framelog::add(crate::framelog::T::PipelineWaitUs, elapsed_us);
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::add(crate::copystat::C::PipelineWaitUs, elapsed_us);
+}
+
 /// Waits for `p` while frame `frame` has budget left.
-fn wait(p: &Pending, frame: u64) {
+fn wait(p: &Pending, frame: u64, class: crate::pipeline_wait::PipelineClass) {
+    if p.made.get().is_some() {
+        return;
+    }
     let budget = wait_budget();
     if budget.is_zero() {
         return;
@@ -1425,7 +1548,13 @@ fn wait(p: &Pending, frame: u64) {
         held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
     }
     drop(held);
-    let waited = started.elapsed().min(left);
+    let elapsed = started.elapsed();
+    let waited = elapsed.min(left);
+    let outcome = match p.made.get() {
+        Some(Some(_)) => crate::pipeline_wait::WaitOutcome::Hit,
+        Some(None) => crate::pipeline_wait::WaitOutcome::ResolvedNone,
+        None => crate::pipeline_wait::WaitOutcome::TimedOut,
+    };
     if wait_once() && p.made.get().is_none() {
         p.waited_us
             .fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
@@ -1461,18 +1590,18 @@ fn wait(p: &Pending, frame: u64) {
             }
         }
     }
-    crate::framelog::add(crate::framelog::T::PipelineWaitUs, started.elapsed().as_micros() as u64);
+    let elapsed_us = elapsed.as_micros() as u64;
+    crate::pipeline_wait::record_wait(class, elapsed_us, outcome);
+    crate::framelog::add(crate::framelog::T::PipelineWaitUs, elapsed_us);
     #[cfg(feature = "diagnostics")]
-    crate::copystat::add(
-        crate::copystat::C::PipelineWaitUs,
-        started.elapsed().as_micros() as u64,
-    );
+    crate::copystat::add(crate::copystat::C::PipelineWaitUs, elapsed_us);
 }
 
 const NOT_QUEUED: u8 = 0;
 const EARLY: u8 = 1;
 const REQUESTED: u8 = 2;
-const MAKING: u8 = 3;
+const URGENT: u8 = 3;
+const MAKING: u8 = 4;
 
 #[derive(Clone, Copy)]
 struct EarlyCap {
@@ -1489,6 +1618,7 @@ enum PopResult {
 struct Queue {
     early: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
+    urgent: VecDeque<Arc<Pending>>,
     /// `(pending, claim_seq, claimed_us, is_early)`
     in_flight: Vec<(Arc<Pending>, u64, u64, bool)>,
     early_cap: Option<EarlyCap>,
@@ -1499,12 +1629,13 @@ impl Queue {
         Self {
             early: VecDeque::new(),
             requested: VecDeque::new(),
+            urgent: VecDeque::new(),
             in_flight: Vec::new(),
             early_cap: None,
         }
     }
 
-    /// Queues an unrequested pipeline or promotes one queued at creation.
+    /// Queues an unrequested pipeline or promotes one queued at lower priority.
     /// Returns whether it is new to the queue, or `None` if nothing changed.
     fn push(&mut self, p: &Arc<Pending>, priority: u8) -> Option<bool> {
         let prev = p.queue_state.load(Ordering::Relaxed);
@@ -1512,10 +1643,10 @@ impl Queue {
             return None;
         }
         p.queue_state.store(priority, Ordering::Relaxed);
-        if priority == REQUESTED {
-            self.requested.push_back(p.clone());
-        } else {
-            self.early.push_back(p.clone());
+        match priority {
+            URGENT => self.urgent.push_back(p.clone()),
+            REQUESTED => self.requested.push_back(p.clone()),
+            _ => self.early.push_back(p.clone()),
         }
         Some(prev == NOT_QUEUED)
     }
@@ -1534,6 +1665,24 @@ impl Queue {
     }
 
     fn pop_at(&mut self, now: Instant) -> PopResult {
+        while self
+            .urgent
+            .front()
+            .is_some_and(|p| p.queue_state.load(Ordering::Relaxed) != URGENT)
+        {
+            self.urgent.pop_front();
+        }
+        if let Some(p) = self.urgent.pop_front() {
+            let (p, seq) = self.claim(p, false);
+            return PopResult::Job(p, seq);
+        }
+        while self
+            .requested
+            .front()
+            .is_some_and(|p| p.queue_state.load(Ordering::Relaxed) != REQUESTED)
+        {
+            self.requested.pop_front();
+        }
         if let Some(p) = self.requested.pop_front() {
             let (p, seq) = self.claim(p, false);
             return PopResult::Job(p, seq);
@@ -1619,6 +1768,9 @@ fn start(p: &Arc<Pending>, priority: u8) {
             true
         } else {
             if let Some(new) = queue.push(p, priority) {
+                if priority == URGENT {
+                    crate::pipeline_wait::record_priority_bump();
+                }
                 if new && !p.in_waiting.swap(true, Ordering::Relaxed) {
                     PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
                 }
@@ -1840,6 +1992,15 @@ fn drained() {
             started_early = EARLY.load(Ordering::Relaxed),
             "host pipelines all made"
         );
+        let totals = crate::pipeline_wait::totals();
+        if totals.any_cold_activity() {
+            let policy_ms =
+                crate::pipeline_wait::compute_wait_budget().map(|d| d.as_millis() as u64);
+            tracing::info!(
+                "{}",
+                crate::pipeline_wait::format_totals_line(&totals, policy_ms)
+            );
+        }
     }
     super::warm_store::flush(true);
     super::library::save(false);
@@ -2534,5 +2695,39 @@ mod tests {
         }
         assert_eq!(early_job.test_attempts.load(Ordering::Acquire), 1);
         assert!(matches!(early_job.made.get(), Some(None)));
+    }
+
+    #[test]
+    fn urgent_pipelines_preempt_requested_and_early_without_double_claim() {
+        let early_only = Arc::new(Pending::new(Vec::new(), None));
+        let early_bumped = Arc::new(Pending::new(Vec::new(), None));
+        let req_only = Arc::new(Pending::new(Vec::new(), None));
+        let req_bumped = Arc::new(Pending::new(Vec::new(), None));
+        let urgent_direct = Arc::new(Pending::new(Vec::new(), None));
+        let mut queue = Queue::new();
+
+        assert_eq!(queue.push(&early_only, EARLY), Some(true));
+        assert_eq!(queue.push(&early_bumped, EARLY), Some(true));
+        assert_eq!(queue.push(&req_only, REQUESTED), Some(true));
+        assert_eq!(queue.push(&req_bumped, REQUESTED), Some(true));
+
+        // Promote one EARLY and one REQUESTED to URGENT, plus a direct URGENT.
+        assert_eq!(queue.push(&early_bumped, URGENT), Some(false));
+        assert_eq!(queue.push(&req_bumped, URGENT), Some(false));
+        assert_eq!(queue.push(&urgent_direct, URGENT), Some(true));
+        // Duplicate URGENT or lower-priority pushes are no-ops.
+        assert_eq!(queue.push(&req_bumped, URGENT), None);
+        assert_eq!(queue.push(&req_bumped, REQUESTED), None);
+
+        // Pop order: all URGENT first (FIFO), then remaining REQUESTED, then remaining EARLY.
+        assert!(Arc::ptr_eq(&queue.pop().unwrap().0, &early_bumped));
+        assert!(Arc::ptr_eq(&queue.pop().unwrap().0, &req_bumped));
+        assert!(Arc::ptr_eq(&queue.pop().unwrap().0, &urgent_direct));
+        // Promoting an already-MAKING job must be a no-op.
+        assert_eq!(queue.push(&req_bumped, URGENT), None);
+        assert!(Arc::ptr_eq(&queue.pop().unwrap().0, &req_only));
+        assert!(Arc::ptr_eq(&queue.pop().unwrap().0, &early_only));
+        // Stale entries in requested/early must have been discarded (no double claim).
+        assert!(queue.pop().is_none());
     }
 }
