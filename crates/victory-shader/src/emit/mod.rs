@@ -679,6 +679,37 @@ pub(crate) fn with_shader_helper_own<R>(on: bool, f: impl FnOnce() -> R) -> R {
     r
 }
 
+/// Allow a wave64 compute lane-branch region that both reads and writes LDS to
+/// run as two 32-lane host waves when the region only raises a single constant
+/// LDS flag with no other side effects or live-out registers
+/// (`VICTORY_LDS_FLAGS=1`, off by default so legacy output is unchanged; ported
+/// from `fxceless` c005a245 / DrTardis1963 1b5c3a1e for `CS_Tiling_Generate_Opaque`
+/// `2cc4c197ee29e291`).
+///
+/// Part of the translation: `build.rs` hashes `VICTORY_LDS_FLAGS` into
+/// [`translation_fingerprint`].
+pub fn shader_lds_flags() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LDS_FLAGS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LDS_FLAGS").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_LDS_FLAGS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_shader_lds_flags<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let prev = TEST_LDS_FLAGS.replace(Some(on));
+    let r = f();
+    TEST_LDS_FLAGS.set(prev);
+    r
+}
+
 /// Everything a translation depends on besides the container: the
 /// translator's own source (hashed at build time), the value of every
 /// `VICTORY_*` switch it reads, the host facts the device hands it (widest
