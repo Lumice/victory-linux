@@ -85,6 +85,8 @@ pub mod signature;
 mod texture;
 #[cfg(windows)]
 mod watch;
+#[cfg(windows)]
+mod texback;
 
 pub use queue::remap_coalesce;
 #[cfg(windows)]
