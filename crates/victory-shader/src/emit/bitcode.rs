@@ -417,6 +417,25 @@ impl Module {
         }
     }
 
+    /// Counts live calls in block bodies to the declared function `name` (tests only).
+    #[cfg(test)]
+    pub(crate) fn count_calls(&self, name: &str) -> u32 {
+        let Some(&fid) = self.func_ids.get(name) else {
+            return 0;
+        };
+        let mut n = 0u32;
+        for b in &self.blocks {
+            for &id in &b.body {
+                if let Op::Call(f, _) = self.insts[id as usize].op
+                    && f == fid
+                {
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
     /// Constant-evaluates a tiny integer bit expression (`Const::Int`, `And`, `LShr`)
     /// as emitted by `half_src` for inline/literal f16 constants.
     fn const_u32_expr(&self, v: V, depth: u8) -> Option<u32> {

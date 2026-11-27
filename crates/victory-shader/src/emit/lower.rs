@@ -81,6 +81,9 @@ pub(crate) struct Lowered {
     /// Whether every address-space-0 global carries `unnamed_addr` (tests only).
     #[cfg(test)]
     pub all_priv_unnamed: bool,
+    /// Post-optimisation intrinsic call counts (tests only).
+    #[cfg(test)]
+    pub inspect: super::shader::TestInspect,
 }
 
 pub(crate) struct Parts<'a> {
@@ -3450,12 +3453,14 @@ impl<'a> Lower<'a> {
             // masks), nor when LDS may be shared within the console wave without barriers (a
             // group over 32 threads with LDS): those still need 64-lane waves.
             if wave == 64 && host_max_wave() == 32 && (console_lanes || one_wave && s.lds_dwords > 0) {
+                let bpermute_half = super::shader_bpermute_half();
                 let crosses = insts().any(|i| {
                     let n = i.name();
                     n.starts_with("v_mbcnt")
                         || matches!(n, "v_readlane_b32" | "v_writelane_b32")
                         || n.starts_with("ds_permute")
-                        || n.starts_with("ds_bpermute")
+                        // RDNA 2 ISA §10.4.4: wave64 `ds_bpermute_b32` stays inside each 32-lane half.
+                        || (!bpermute_half && n.starts_with("ds_bpermute"))
                         || reads_mask_as_data(x.st, i)
                 }) || lane_constant_masks(x.st)
                     || !x.st.wide.is_empty();
@@ -3529,8 +3534,14 @@ impl<'a> Lower<'a> {
                             "v_readlane"
                         } else if n == "v_writelane_b32" {
                             "v_writelane"
-                        } else if n.starts_with("ds_permute") || n.starts_with("ds_bpermute") {
-                            "ds_(b)permute"
+                        } else if n.starts_with("ds_permute")
+                            || (!bpermute_half && n.starts_with("ds_bpermute"))
+                        {
+                            if bpermute_half {
+                                "ds_permute"
+                            } else {
+                                "ds_(b)permute"
+                            }
                         } else if reads_mask_as_data(x.st, i) {
                             "mask as data"
                         } else {
@@ -4997,7 +5008,7 @@ impl<'a> Lower<'a> {
         #[cfg(test)]
         let wave_ops = self.s.flags & flags::WAVE_OPS != 0;
         #[cfg(test)]
-        let (dxil, census, all_priv_unnamed) = self.s.finish_with_census();
+        let (dxil, census, all_priv_unnamed, inspect) = self.s.finish_with_census();
         #[cfg(not(test))]
         let dxil = self.s.finish();
         Ok(Lowered {
@@ -5014,6 +5025,8 @@ impl<'a> Lower<'a> {
             census,
             #[cfg(test)]
             all_priv_unnamed,
+            #[cfg(test)]
+            inspect,
             dxil,
             user_data,
             samplers: self.samplers,
@@ -7414,7 +7427,7 @@ impl<'a> Lower<'a> {
     /// matches in the first pass and leaves; what it computes only feeds
     /// derivatives, and its stores are dropped.
     fn helper_reads_own(&mut self, own: V, first: V) -> V {
-        if !self.s.pixel {
+        if !self.s.pixel || !super::shader_helper_own() {
             return first;
         }
         let c = self.cur;
@@ -7422,6 +7435,42 @@ impl<'a> Lower<'a> {
             .s
             .op(c, "isHelperLane.i1", Attr::ReadOnly, self.s.t.i1, 221, &[]);
         self.s.m.select(c, helper, own, first)
+    }
+
+    /// `x` of the quad lane named by `pattern[q]` for quad lane `q in 0..4`,
+    /// using DXIL SM 6.6 quad operations so pixel-shader helper lanes participate
+    /// (RDNA 2 ISA §6.9 / §12.4 / §12.13.1 / §13.3.9; Belobug 03629f3f).
+    /// Computes `src` lazily only for general patterns that fall back to [`Self::quad_pick`].
+    fn quad_read(&mut self, x: V, src: impl FnOnce(&mut Self) -> V, pattern: [u32; 4]) -> V {
+        #[cfg(test)]
+        {
+            self.s.quad_reads += 1;
+        }
+        let p = pattern.map(|k| k & 3);
+        if p == [0, 1, 2, 3] {
+            return x;
+        }
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        if p.iter().all(|&k| k == p[0]) {
+            self.s.flags |= flags::WAVE_OPS;
+            let k = self.s.m.i32(p[0]);
+            return self
+                .s
+                .op(c, "quadReadLaneAt.i32", Attr::NoUnwind, i32t, 122, &[x, k]);
+        }
+        // QuadOpKind: 0 ReadAcrossX (lane ^ 1), 1 ReadAcrossY (^ 2), 2 ReadAcrossDiagonal (^ 3).
+        for (kind, flip) in [(0u8, 1u32), (1, 2), (2, 3)] {
+            if (0..4).all(|q| p[q as usize] == q ^ flip) {
+                self.s.flags |= flags::WAVE_OPS;
+                let k = self.s.m.i8(kind);
+                return self
+                    .s
+                    .op(c, "quadOp.i32", Attr::NoUnwind, i32t, 123, &[x, k]);
+            }
+        }
+        let src = src(self);
+        self.quad_pick(x, src)
     }
 
     fn quad_pick(&mut self, x: V, src: V) -> V {
@@ -7534,10 +7583,20 @@ impl<'a> Lower<'a> {
             _ => None,
         };
         if name == "ds_swizzle_b32" {
-            // Bit 15 set: each lane of a quad picks a lane of it; else lanes
-            // of each group of 32 combine their index with and/or/xor masks.
-            let quad = offset & 0x8000 != 0
-                || offset & 0x1C == 0x1C && offset & 0x380 == 0 && offset >> 10 & 0x1F < 4;
+            // RDNA 2 ISA §12.13.1: `0x8000 <= offset < 0xC000` is quad permute mode;
+            // `offset < 0x8000` is 32-lane bitmask mode (quad-local when bits 4:2 are
+            // preserved); `>= 0xC000` are 32-lane rotate/FFT modes.
+            let quad_read_on = super::shader_quad_read();
+            let quad_mode = if quad_read_on {
+                offset & 0xC000 == 0x8000
+            } else {
+                offset & 0x8000 != 0
+            };
+            let quad = quad_mode
+                || (offset & 0x8000 == 0
+                    && offset & 0x1C == 0x1C
+                    && offset & 0x380 == 0
+                    && offset >> 10 & 0x1F < 4);
             // Mesh: host quads are threads 4n..4n+3 of a 1D group, as the
             // console's, so quad-local swizzles read through quad operations.
             let mesh_quad = self.s.mesh.is_some() && quad;
@@ -7546,29 +7605,41 @@ impl<'a> Lower<'a> {
             }
             // The source sits in the address field.
             let x = self.vgprs(inst, addr.as_ref().ok_or("a swizzle source")?, 1)?[0];
-            let lane = self.lane_index();
-            let k = |l: &mut Self, v: u32| l.s.m.i32(v);
-            let src = if offset & 0x8000 != 0 {
-                let (three, one) = (k(self, 3), k(self, 1));
-                let sel = self.s.m.bin(c, Bin::And, lane, three);
-                let sh = self.s.m.bin(c, Bin::Shl, sel, one);
-                let pattern = k(self, offset & 0xFF);
-                let pick = self.s.m.bin(c, Bin::LShr, pattern, sh);
-                let pick = self.s.m.bin(c, Bin::And, pick, three);
-                let not3 = k(self, !3);
-                let base = self.s.m.bin(c, Bin::And, lane, not3);
-                self.s.m.bin(c, Bin::Or, base, pick)
-            } else {
-                let and = k(self, offset & 0x1F | !0x1F);
-                let or = k(self, offset >> 5 & 0x1F);
-                let xor = k(self, offset >> 10 & 0x1F);
-                let t = self.s.m.bin(c, Bin::And, lane, and);
-                let t = self.s.m.bin(c, Bin::Or, t, or);
-                self.s.m.bin(c, Bin::Xor, t, xor)
+            let swizzle_src = |l: &mut Self| -> V {
+                let lane = l.lane_index();
+                let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+                if offset & 0x8000 != 0 {
+                    let (three, one) = (k(l, 3), k(l, 1));
+                    let sel = l.s.m.bin(c, Bin::And, lane, three);
+                    let sh = l.s.m.bin(c, Bin::Shl, sel, one);
+                    let pattern = k(l, offset & 0xFF);
+                    let pick = l.s.m.bin(c, Bin::LShr, pattern, sh);
+                    let pick = l.s.m.bin(c, Bin::And, pick, three);
+                    let not3 = k(l, !3);
+                    let base = l.s.m.bin(c, Bin::And, lane, not3);
+                    l.s.m.bin(c, Bin::Or, base, pick)
+                } else {
+                    let and = k(l, offset & 0x1F | !0x1F);
+                    let or = k(l, offset >> 5 & 0x1F);
+                    let xor = k(l, offset >> 10 & 0x1F);
+                    let t = l.s.m.bin(c, Bin::And, lane, and);
+                    let t = l.s.m.bin(c, Bin::Or, t, or);
+                    l.s.m.bin(c, Bin::Xor, t, xor)
+                }
             };
-            let r = if mesh_quad || self.helpers_read(quad) {
+            let r = if (mesh_quad || self.helpers_read(quad)) && quad_read_on {
+                let pattern = if quad_mode {
+                    [0, 1, 2, 3].map(|q| (offset >> (2 * q)) & 3)
+                } else {
+                    let (and, or, xor) = (offset & 0x1F, (offset >> 5) & 0x1F, (offset >> 10) & 0x1F);
+                    [0, 1, 2, 3].map(|q| ((q & and) | or) ^ xor)
+                };
+                self.quad_read(x, swizzle_src, pattern)
+            } else if mesh_quad || self.helpers_read(quad) {
+                let src = swizzle_src(self);
                 self.quad_pick(x, src)
             } else {
+                let src = swizzle_src(self);
                 self.read_lane(x, src)
             };
             let reg = dst_reg.ok_or("a swizzle result")?;
@@ -7577,16 +7648,13 @@ impl<'a> Lower<'a> {
         }
         if name == "ds_bpermute_b32" {
             // Backward permute: no LDS is touched. Each lane takes the data
-            // register of the lane its address names, (address + offset) / 4
-            // within the wave; a source lane outside EXEC gives 0. (
-            // the title's checkerboard shadow-mask generators read their
-            // neighbours' samples with it; without them every shadowed light
-            // was multiplied by an empty mask.)
-            // shortcut: a source lane that is not at this instruction on the
-            // host (it left through a branch, not a guard) is read as the
-            // host gives it; the console reads 0.
+            // register of the lane its address names, (address + offset) / 4;
+            // a source lane outside EXEC gives 0. (The title's checkerboard
+            // shadow-mask generators read their neighbours' samples with it;
+            // without them every shadowed light was multiplied by an empty mask.)
             self.cross_lane(false)?;
-            if self.exchange.as_ref().is_some_and(|e| !e.1) {
+            let bpermute_half = super::shader_bpermute_half();
+            if !bpermute_half && self.exchange.as_ref().is_some_and(|e| !e.1) {
                 // a console wave of 64 run as two host waves: the lane named
                 // may be in the other one
                 return Err("a lane permute across two host waves");
@@ -7597,16 +7665,58 @@ impl<'a> Lower<'a> {
             let at = self.s.m.bin(c, Bin::Add, at, o);
             let two = self.s.m.i32(2);
             let src = self.s.m.bin(c, Bin::LShr, at, two);
-            let last = self.s.m.i32(self.wave() - 1);
-            let src = self.s.m.bin(c, Bin::And, src, last);
-            let x = match guard {
-                Some(g) => {
+            let r = if bpermute_half {
+                // RDNA 2 ISA §10.4.4 ("LDS Lane-permute Ops", pp. 96-97): wave64
+                // permutes each 32-lane half independently (bits [6:2] select
+                // lane 0..31 within the caller's own half); reading a disabled
+                // lane (by guard or divergent branch) returns 0. On a 32-lane
+                // host wave (wave32, wave64-on-warp32 two-wave, or paired),
+                // `s.wave_size == Some(32)` and each host wave is already one half.
+                let k31 = self.s.m.i32(31);
+                let within_half = self.s.m.bin(c, Bin::And, src, k31);
+                let host_wave64 = self.s.wave_size.unwrap_or_else(|| self.wave()) == 64;
+                let (src_lane, half_hi) = if host_wave64 {
+                    let me = self.lane_index();
+                    let k32 = self.s.m.i32(32);
+                    let half = self.s.m.bin(c, Bin::And, me, k32);
                     let z = self.s.m.i32(0);
-                    self.s.m.select(c, g, x, z)
-                }
-                None => x,
+                    let hi = self.s.m.cmp(c, pred::NE, half, z);
+                    (self.s.m.bin(c, Bin::Or, half, within_half), Some(hi))
+                } else {
+                    (within_half, None)
+                };
+                let read = self.read_lane(x, src_lane);
+                let on = guard.unwrap_or_else(|| self.s.m.bool(true));
+                let i32t = self.s.t.i32;
+                let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+                let ballot = self
+                    .s
+                    .op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[on]);
+                let mask = if let Some(hi) = half_hi {
+                    let lo_m = self.s.m.extract(c, ballot, 0);
+                    let hi_m = self.s.m.extract(c, ballot, 1);
+                    self.s.m.select(c, hi, hi_m, lo_m)
+                } else {
+                    self.s.m.extract(c, ballot, 0)
+                };
+                let shifted = self.s.m.bin(c, Bin::LShr, mask, within_half);
+                let one = self.s.m.i32(1);
+                let bit = self.s.m.bin(c, Bin::And, shifted, one);
+                let z = self.s.m.i32(0);
+                let active = self.s.m.cmp(c, pred::NE, bit, z);
+                self.s.m.select(c, active, read, z)
+            } else {
+                let last = self.s.m.i32(self.wave() - 1);
+                let src = self.s.m.bin(c, Bin::And, src, last);
+                let x = match guard {
+                    Some(g) => {
+                        let z = self.s.m.i32(0);
+                        self.s.m.select(c, g, x, z)
+                    }
+                    None => x,
+                };
+                self.read_lane(x, src)
             };
-            let r = self.read_lane(x, src);
             let reg = dst_reg.ok_or("a permute result")?;
             self.write(inst, Reg::V(reg), r, guard);
             return Ok(());
@@ -8051,7 +8161,10 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         let cross = match name {
-            "v_readlane_b32" | "ds_bpermute_b32" => true,
+            "v_readlane_b32" => true,
+            // Under RDNA 2 §10.4.4 half-wave semantics, `ds_bpermute_b32` stays inside
+            // each 32-lane half, so paired mode runs `self.inst` per half independently.
+            "ds_bpermute_b32" => !super::shader_bpermute_half(),
             // (not a waterfall loop's read, the lane's own dword: `Self::valu`)
             "v_readfirstlane_b32" => {
                 !inst.writes.first().is_some_and(|w| self.x.res.waterfall.reads.contains(&w.1))
@@ -9817,84 +9930,116 @@ impl<'a> Lower<'a> {
             self.cross_lane(quad)?;
         }
         let c = self.cur;
-        let lane = self.lane_index();
         let k = |l: &mut Self, n: u32| l.s.m.i32(n);
-        let (sixteen_mask, low) = (k(self, !15), k(self, 15));
-        let row = self.s.m.bin(c, Bin::And, lane, sixteen_mask);
-        let pos = self.s.m.bin(c, Bin::And, lane, low);
-        // Source lane, and whether it lies in the row.
-        let (src, inside, masks, zero) = match dpp {
-            Dpp::Lanes { sel, .. } => {
-                let (seven, not7, three) = (k(self, 7), k(self, !7), k(self, 3));
-                let p = self.s.m.bin(c, Bin::And, lane, seven);
-                let sh = self.s.m.bin(c, Bin::Mul, p, three);
-                let sel = k(self, sel);
-                let pick = self.s.m.bin(c, Bin::LShr, sel, sh);
-                let pick = self.s.m.bin(c, Bin::And, pick, seven);
-                let base = self.s.m.bin(c, Bin::And, lane, not7);
-                (self.s.m.bin(c, Bin::Or, base, pick), None, None, false)
-            }
-            Dpp::Row {
-                ctrl,
-                row_mask,
-                bank_mask,
-                bound_ctrl,
-                ..
-            } => {
-                let n = u32::from(ctrl & 15);
-                let (src, inside) = match ctrl {
-                    0..=0xFF => {
-                        let (three, one, not3) = (k(self, 3), k(self, 1), k(self, !3));
-                        let p = self.s.m.bin(c, Bin::And, lane, three);
-                        let sh = self.s.m.bin(c, Bin::Shl, p, one);
-                        let perm = k(self, u32::from(ctrl));
-                        let pick = self.s.m.bin(c, Bin::LShr, perm, sh);
-                        let pick = self.s.m.bin(c, Bin::And, pick, three);
-                        let base = self.s.m.bin(c, Bin::And, lane, not3);
-                        (self.s.m.bin(c, Bin::Or, base, pick), None)
-                    }
-                    0x101..=0x10F | 0x111..=0x11F => {
-                        let nn = k(self, n);
-                        let left = ctrl < 0x110;
-                        let (op, p) = if left {
-                            (Bin::Add, pred::IULT)
-                        } else {
-                            (Bin::Sub, pred::IUGE)
-                        };
-                        let s = self.s.m.bin(c, op, lane, nn);
-                        // Left: pos + n < 16; right: pos >= n.
-                        let bound = if left { k(self, 16 - n) } else { nn };
-                        (s, Some(self.s.m.cmp(c, p, pos, bound)))
-                    }
-                    0x121..=0x12F => {
-                        let nn = k(self, n);
-                        let t = self.s.m.bin(c, Bin::Sub, pos, nn);
-                        let t = self.s.m.bin(c, Bin::And, t, low);
-                        (self.s.m.bin(c, Bin::Or, row, t), None)
-                    }
-                    0x140 | 0x141 => {
-                        let m = k(self, if ctrl == 0x140 { 15 } else { 7 });
-                        let t = self.s.m.bin(c, Bin::Xor, lane, m);
-                        (t, None)
-                    }
-                    0x150..=0x15F => {
-                        let nn = k(self, n);
-                        (self.s.m.bin(c, Bin::Or, row, nn), None)
-                    }
-                    0x160..=0x16F => {
-                        let nn = k(self, n);
-                        (self.s.m.bin(c, Bin::Xor, lane, nn), None)
-                    }
-                    _ => return Err("a DPP lane pattern"),
-                };
-                let masks = (row_mask != 0xF || bank_mask != 0xF).then_some((row_mask, bank_mask));
-                (src, inside, masks, bound_ctrl)
-            }
-        };
-        let mut r = if mesh_quad || self.helpers_read(quad) {
-            self.quad_pick(x, src)
+        let (mut r, inside, masks, zero, lane_opt) = if let Dpp::Row {
+            ctrl: ctrl @ 0..=0xFF,
+            row_mask,
+            bank_mask,
+            ..
+        } = dpp
+            && (mesh_quad || self.helpers_read(quad))
+            && super::shader_quad_read()
+        {
+            let ctrl = u32::from(ctrl);
+            let pattern = [0, 1, 2, 3].map(|q| (ctrl >> (2 * q)) & 3);
+            let r = self.quad_read(
+                x,
+                |l| {
+                    let lane = l.lane_index();
+                    let (three, one, not3) = (k(l, 3), k(l, 1), k(l, !3));
+                    let p = l.s.m.bin(c, Bin::And, lane, three);
+                    let sh = l.s.m.bin(c, Bin::Shl, p, one);
+                    let perm = k(l, ctrl);
+                    let pick = l.s.m.bin(c, Bin::LShr, perm, sh);
+                    let pick = l.s.m.bin(c, Bin::And, pick, three);
+                    let base = l.s.m.bin(c, Bin::And, lane, not3);
+                    l.s.m.bin(c, Bin::Or, base, pick)
+                },
+                pattern,
+            );
+            let masks = (row_mask != 0xF || bank_mask != 0xF).then_some((row_mask, bank_mask));
+            (r, None, masks, false, None)
         } else {
-            self.read_lane(x, src)
+            let lane = self.lane_index();
+            let (sixteen_mask, low) = (k(self, !15), k(self, 15));
+            let row = self.s.m.bin(c, Bin::And, lane, sixteen_mask);
+            let pos = self.s.m.bin(c, Bin::And, lane, low);
+            // Source lane, and whether it lies in the row.
+            let (src, inside, masks, zero) = match dpp {
+                Dpp::Lanes { sel, .. } => {
+                    let (seven, not7, three) = (k(self, 7), k(self, !7), k(self, 3));
+                    let p = self.s.m.bin(c, Bin::And, lane, seven);
+                    let sh = self.s.m.bin(c, Bin::Mul, p, three);
+                    let sel = k(self, sel);
+                    let pick = self.s.m.bin(c, Bin::LShr, sel, sh);
+                    let pick = self.s.m.bin(c, Bin::And, pick, seven);
+                    let base = self.s.m.bin(c, Bin::And, lane, not7);
+                    (self.s.m.bin(c, Bin::Or, base, pick), None, None, false)
+                }
+                Dpp::Row {
+                    ctrl,
+                    row_mask,
+                    bank_mask,
+                    bound_ctrl,
+                    ..
+                } => {
+                    let n = u32::from(ctrl & 15);
+                    let (src, inside) = match ctrl {
+                        0..=0xFF => {
+                            let (three, one, not3) = (k(self, 3), k(self, 1), k(self, !3));
+                            let p = self.s.m.bin(c, Bin::And, lane, three);
+                            let sh = self.s.m.bin(c, Bin::Shl, p, one);
+                            let perm = k(self, u32::from(ctrl));
+                            let pick = self.s.m.bin(c, Bin::LShr, perm, sh);
+                            let pick = self.s.m.bin(c, Bin::And, pick, three);
+                            let base = self.s.m.bin(c, Bin::And, lane, not3);
+                            (self.s.m.bin(c, Bin::Or, base, pick), None)
+                        }
+                        0x101..=0x10F | 0x111..=0x11F => {
+                            let nn = k(self, n);
+                            let left = ctrl < 0x110;
+                            let (op, p) = if left {
+                                (Bin::Add, pred::IULT)
+                            } else {
+                                (Bin::Sub, pred::IUGE)
+                            };
+                            let s = self.s.m.bin(c, op, lane, nn);
+                            // Left: pos + n < 16; right: pos >= n.
+                            let bound = if left { k(self, 16 - n) } else { nn };
+                            (s, Some(self.s.m.cmp(c, p, pos, bound)))
+                        }
+                        0x121..=0x12F => {
+                            let nn = k(self, n);
+                            let t = self.s.m.bin(c, Bin::Sub, pos, nn);
+                            let t = self.s.m.bin(c, Bin::And, t, low);
+                            (self.s.m.bin(c, Bin::Or, row, t), None)
+                        }
+                        0x140 | 0x141 => {
+                            let m = k(self, if ctrl == 0x140 { 15 } else { 7 });
+                            let t = self.s.m.bin(c, Bin::Xor, lane, m);
+                            (t, None)
+                        }
+                        0x150..=0x15F => {
+                            let nn = k(self, n);
+                            (self.s.m.bin(c, Bin::Or, row, nn), None)
+                        }
+                        0x160..=0x16F => {
+                            let nn = k(self, n);
+                            (self.s.m.bin(c, Bin::Xor, lane, nn), None)
+                        }
+                        _ => return Err("a DPP lane pattern"),
+                    };
+                    let masks =
+                        (row_mask != 0xF || bank_mask != 0xF).then_some((row_mask, bank_mask));
+                    (src, inside, masks, bound_ctrl)
+                }
+            };
+            let r = if mesh_quad || self.helpers_read(quad) {
+                self.quad_pick(x, src)
+            } else {
+                self.read_lane(x, src)
+            };
+            (r, inside, masks, zero, Some(lane))
         };
         let mut enable = None;
         if let Some(inside) = inside {
@@ -9907,6 +10052,7 @@ impl<'a> Lower<'a> {
         }
         if let Some((rows, banks)) = masks {
             // Row (16 lanes) and bank (4 lanes of a row) write masks.
+            let lane = lane_opt.unwrap_or_else(|| self.lane_index());
             let (four, two, three) = (k(self, 4), k(self, 2), k(self, 3));
             // (in the paired form rows 2 and 3 are the upper lanes')
             let row_lane = if self.twin.is_some() { self.console_lane() } else { lane };
@@ -16820,5 +16966,570 @@ mod tests {
         //    budget fallback succeeds cleanly without overflowing 8192 dwords.
         let near_full = lower_w64(&split_prog, 63, 1);
         assert!(!near_full.dxil.is_empty());
+    }
+
+    #[test]
+    fn b1d777a8_switches_are_hashed_into_fingerprint() {
+        for sw in [
+            "VICTORY_SHADER_BPERMUTE_HALF",
+            "VICTORY_SHADER_QUAD_READ",
+            "VICTORY_HELPER_OWN",
+        ] {
+            assert!(
+                env!("VICTORY_SHADER_SWITCHES").split(',').any(|s| s == sw),
+                "{sw} must be in VICTORY_SHADER_SWITCHES"
+            );
+        }
+    }
+
+    #[test]
+    fn ds_bpermute_half_wave_across_host_modes() {
+        let lower_cs = |words: &[u32], wave64: bool, host_wave: u32, paired: bool, on: bool| {
+            let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64,
+                vgprs: 8,
+                layout: vec![],
+                used: vec![],
+                io: StageIo::Cs(ComputeIo {
+                    rsrc2: 0,
+                    threads: [if wave64 { 64 } else { 32 }, 1, 1],
+                }),
+                code,
+            };
+            let p = ir::build(&native.code, wave64, native.vgprs).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+            let io = io::raise(&p, &native).unwrap();
+            let prev = super::TEST_HOST_WAVE.replace(Some(host_wave));
+            let r = crate::emit::with_shader_bpermute_half(on, || {
+                let run = || {
+                    lower(&Parts {
+                        native: &native,
+                        p: &p,
+                        st: &st,
+                        io: &io,
+                        res: &res,
+                        inputs: vec![],
+                        outputs: vec![],
+                        prims: vec![],
+                        mesh_stride: 0,
+                        ieee_mode: false,
+                    })
+                };
+                if paired {
+                    super::with_paired_lanes(run)
+                } else {
+                    run()
+                }
+            });
+            super::TEST_HOST_WAVE.set(prev);
+            r
+        };
+
+        // 1) Pure ds_bpermute_b32 in wave64 (no v0 read): on a 32-lane host,
+        //    OFF keeps wave_size=64 (classified as half-crossing); ON lowers to
+        //    two exact 32-lane waves without needing waveGetLaneIndex.
+        //    On a 64-lane host, ON emits waveGetLaneIndex (for `lane & 32`) + ballot.
+        let basic = [
+            0x7E02_02FFu32,
+            0x0000_0104, // v_mov_b32 v1, 0x104
+            0x7E04_0285, // v_mov_b32 v2, 5
+            0xDACC_000C,
+            0x0300_0201, // ds_bpermute_b32 v3, v1, v2 offset:12
+            0x7E00_0503, // v_readfirstlane_b32 s0, v3
+            0xBF07_8000, // s_cmp_lg_u32 s0, 0
+            0xBF85_0001, // s_cbranch_scc1 -> s_endpgm
+            0xBE83_0380, // s_mov_b32 s3, 0
+            S_ENDPGM,
+        ];
+        assert!(
+            matches!(
+                lower_cs(&basic, true, 32, false, false),
+                Err(crate::ShaderError::Unsupported {
+                    what: "a lane permute across two host waves",
+                    ..
+                })
+            ),
+            "legacy treats ds_bpermute as crossing halves and refuses two-wave exchange"
+        );
+        let on32 = lower_cs(&basic, true, 32, false, true).unwrap();
+        assert_eq!(on32.wave_size, Some(32), "RDNA2 §10.4.4 ds_bpermute stays in 32-lane halves");
+        assert_eq!(on32.inspect.wave_read_lane_at_calls, 1);
+        assert_eq!(on32.inspect.wave_active_ballot_calls, 1);
+        assert_eq!(on32.inspect.wave_get_lane_index_calls, 0);
+
+        let off64 = lower_cs(&basic, true, 64, false, false).unwrap();
+        let on64 = lower_cs(&basic, true, 64, false, true).unwrap();
+        assert_eq!(off64.wave_size, Some(64));
+        assert_eq!(on64.wave_size, Some(64));
+        assert_eq!(off64.inspect.wave_get_lane_index_calls, 0);
+        assert_eq!(on64.inspect.wave_get_lane_index_calls, 1, "wave64 host adds `lane & 32` half base");
+        assert_eq!(on64.inspect.wave_active_ballot_calls, 1);
+        assert_ne!(off64.dxil, on64.dxil);
+
+        // 2) Paired wave64 on 32-lane host with distinct lo/hi source indices and data
+        //    both kept live via ds_write_b32: OFF routes ds_bpermute through paired_cross
+        //    (4 waveReadLaneAt crossing lo/hi halves); ON runs each 32-lane half
+        //    independently (2 waveReadLaneAt + waveActiveBallot).
+        let varying = [
+            0x4A04_00FFu32,
+            0x0000_4000, // v_add_nc_u32 v2, 0x4000, v0 (distinct lo vs hi data)
+            0x2C08_0085, // v_lshrrev_b32 v4, 5, v0 (0 for lo, 1 for hi)
+            0x4A02_0104, // v_add_nc_u32 v1, v4, v0 (distinct lo vs hi lane&31)
+            0x3402_0282, // v_lshlrev_b32 v1, 2, v1
+            0xDACC_000C,
+            0x0300_0201, // ds_bpermute_b32 v3, v1, v2 offset:12
+            0x340A_0082, // v_lshlrev_b32 v5, 2, v0
+            0xD834_0000,
+            0x0000_0305, // ds_write_b32 v5, v3 (keeps both lo & hi live)
+            S_ENDPGM,
+        ];
+        let lower_cs_lds = |words: &[u32], paired: bool, on: bool| {
+            let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64: true,
+                vgprs: 8,
+                layout: vec![],
+                used: vec![],
+                io: StageIo::Cs(ComputeIo {
+                    rsrc2: 1 << 15,
+                    threads: [64, 1, 1],
+                }),
+                code,
+            };
+            let p = ir::build(&native.code, true, native.vgprs).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+            let io = io::raise(&p, &native).unwrap();
+            let prev = super::TEST_HOST_WAVE.replace(Some(32));
+            let r = crate::emit::with_shader_bpermute_half(on, || {
+                let run = || {
+                    lower(&Parts {
+                        native: &native,
+                        p: &p,
+                        st: &st,
+                        io: &io,
+                        res: &res,
+                        inputs: vec![],
+                        outputs: vec![],
+                        prims: vec![],
+                        mesh_stride: 0,
+                        ieee_mode: false,
+                    })
+                };
+                if paired {
+                    super::with_paired_lanes(run)
+                } else {
+                    run()
+                }
+            });
+            super::TEST_HOST_WAVE.set(prev);
+            r.unwrap()
+        };
+        let pair_off = lower_cs_lds(&varying, true, false);
+        let pair_on = lower_cs_lds(&varying, true, true);
+        assert_eq!(pair_off.inspect.wave_read_lane_at_calls, 4);
+        assert_eq!(pair_on.inspect.wave_read_lane_at_calls, 2);
+        assert!(pair_on.inspect.wave_active_ballot_calls >= 1);
+        assert_ne!(pair_off.dxil, pair_on.dxil);
+
+        // 3) Wave64 with another half-crossing op (`v_readlane_b32`) + `ds_bpermute_b32`
+        //    in two-wave-32 `exchange` mode: OFF fails with "a lane permute across two
+        //    host waves"; ON succeeds because ds_bpermute stays within each host wave.
+        let with_exchange = [
+            0x7E02_02FFu32,
+            0x0000_0104, // v_mov_b32 v1, 0x104
+            0x7E04_0285, // v_mov_b32 v2, 5
+            0xD760_0001,
+            0x0001_0102, // v_readlane_b32 s1, v2, 0 (forces two-wave exchange)
+            0xDACC_000C,
+            0x0300_0201, // ds_bpermute_b32 v3, v1, v2 offset:12
+            0x4A06_0601, // v_add_nc_u32 v3, s1, v3
+            0x7E00_0503, // v_readfirstlane_b32 s0, v3
+            0xBF07_8000, // s_cmp_lg_u32 s0, 0
+            0xBF85_0001,
+            0xBE83_0380,
+            S_ENDPGM,
+        ];
+        assert!(
+            matches!(
+                lower_cs(&with_exchange, true, 32, false, false),
+                Err(crate::ShaderError::Unsupported {
+                    what: "a lane permute across two host waves",
+                    ..
+                })
+            ),
+            "legacy refuses ds_bpermute in two-wave exchange mode"
+        );
+        let ex_on = lower_cs(&with_exchange, true, 32, false, true).unwrap();
+        assert_eq!(ex_on.wave_size, Some(32));
+        assert_eq!(ex_on.inspect.wave_active_ballot_calls, 1);
+
+        // 4) Wave32 divergent branch (`s_cbranch_execz`): ON checks source-lane
+        //    EXEC via `waveActiveBallot` so reads from inactive lanes yield 0.
+        let divergent = [
+            0x4A04_00FFu32,
+            0x0000_3000, // v_add_nc_u32 v2, 0x3000, v0
+            0x4A02_0088, // v_add_nc_u32 v1, 8, v0
+            0x3402_0282, // v_lshlrev_b32 v1, 2, v1
+            0x7D88_0090, // v_cmp_gt_u32 vcc_lo, 16, v0
+            0xBE94_3C6A, // s_and_saveexec_b32 s20, vcc_lo
+            0xBF88_0002, // s_cbranch_execz +2
+            0xDACC_0000,
+            0x0300_0201, // ds_bpermute_b32 v3, v1, v2
+            0xBEFE_0314, // s_mov_b32 exec_lo, s20
+            0x7E00_0503, // v_readfirstlane_b32 s0, v3
+            0xBF07_8000,
+            0xBF85_0001,
+            0xBE83_0380,
+            S_ENDPGM,
+        ];
+        let div_off = lower_cs(&divergent, false, 32, false, false).unwrap();
+        let div_on = lower_cs(&divergent, false, 32, false, true).unwrap();
+        assert_eq!(div_off.inspect.wave_active_ballot_calls, 0);
+        assert_eq!(div_on.inspect.wave_active_ballot_calls, 1);
+    }
+
+    #[test]
+    fn pixel_quad_read_lowers_swaps_broadcast_identity_and_general() {
+        let lower_ps = |words: &[u32], on: bool| {
+            let native = NativeProgram {
+                stage: HwStage::Ps,
+                wave64: false,
+                vgprs: 8,
+                layout: vec![],
+                used: vec![],
+                io: StageIo::Ps {
+                    inputs: vec![],
+                    input_addr: 0,
+                    db_shader_control: 0,
+                    patches: vec![],
+                },
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let target = super::SigElement {
+                name: "SV_Target".into(),
+                index: 0,
+                kind: 16,
+                comp: 9,
+                interp: 0,
+                row: Some(0),
+                col: 0,
+                cols: 4,
+                usage: 15,
+                half: false,
+            };
+            let p = ir::build(&native.code, false, native.vgprs).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+            let io = io::raise(&p, &native).unwrap();
+            crate::emit::with_shader_quad_read(on, || {
+                lower(&Parts {
+                    native: &native,
+                    p: &p,
+                    st: &st,
+                    io: &io,
+                    res: &res,
+                    inputs: vec![],
+                    outputs: vec![target],
+                    prims: vec![],
+                    mesh_stride: 0,
+                    ieee_mode: false,
+                })
+                .unwrap()
+            })
+        };
+
+        // Six chained quad-local reads in a pixel shader (distinct source VGPR each
+        // so opt::REUSE cannot CSE across sites):
+        //   v1: DPP quad_perm:[1,0,3,2] on v0 (X swap -> quadOp 0)
+        //   v2: ds_swizzle QUAD_PERM [2,3,0,1] on v1 (Y swap -> quadOp 1)
+        //   v3: ds_swizzle BITMASK_PERM xor=3 and=0x1f on v2 (diagonal -> quadOp 2)
+        //   v4: DPP quad_perm:[0,0,0,0] on v3 (broadcast -> 1 quadReadLaneAt)
+        //   v5: DPP quad_perm:[0,1,2,3] on v4 (identity -> 0 quad ops)
+        //   v6: DPP quad_perm:[0,0,3,1] on v5 (general -> 4 quadReadLaneAt via quad_pick)
+        let all_patterns = [
+            0x7E00_02F2u32, // v_mov_b32 v0, 1.0
+            0x7E02_02FA,
+            0xFF00_B100, // v1 = quad_perm:[1,0,3,2] of v0
+            0xD8D4_804E,
+            0x0200_0001, // v2 = ds_swizzle QUAD_PERM [2,3,0,1] of v1
+            0xD8D4_0C1F,
+            0x0300_0002, // v3 = ds_swizzle BITMASK xor=3 and=0x1f ([3,2,1,0]) of v2
+            0x7E08_02FA,
+            0xFF00_0003, // v4 = quad_perm:[0,0,0,0] of v3
+            0x7E0A_02FA,
+            0xFF00_E404, // v5 = quad_perm:[0,1,2,3] of v4
+            0x7E0C_02FA,
+            0xFF00_7005, // v6 = quad_perm:[0,0,3,1] of v5
+            0x0602_0501, // v_add_f32 v1, v1, v2
+            0x0604_0903, // v_add_f32 v2, v3, v4
+            0x0606_0D05, // v_add_f32 v3, v5, v6
+            0xF800_180F,
+            0x0003_0201, // exp mrt0 v1, v2, v3, v0 done vm
+            S_ENDPGM,
+        ];
+        let off = lower_ps(&all_patterns, false);
+        let on = lower_ps(&all_patterns, true);
+        assert_eq!(off.inspect.quad_reads, 0);
+        assert_eq!(off.inspect.quad_op_calls, 0);
+        assert_eq!(off.inspect.quad_read_lane_at_calls, 24);
+        assert_eq!(on.inspect.quad_reads, 6);
+        assert_eq!(on.inspect.quad_op_calls, 3, "X, Y, diagonal swaps each take one quadOp");
+        assert_eq!(
+            on.inspect.quad_read_lane_at_calls, 5,
+            "1 broadcast + 4 general fallback; 0 for identity"
+        );
+        assert!(on.wave_ops);
+        assert!(
+            on.dxil.len() < off.dxil.len(),
+            "quad_read should shrink DXIL ({} -> {} bytes)",
+            off.dxil.len(),
+            on.dxil.len()
+        );
+
+        // Pure X/Y swap + broadcast PS must not even emit waveGetLaneIndex.
+        let pure_swaps = [
+            0x7E00_02F2u32, // v_mov_b32 v0, 1.0
+            0x7E02_02FA,
+            0xFF00_B100, // v1 = quad_perm:[1,0,3,2]
+            0xD8D4_804E,
+            0x0200_0000, // v2 = ds_swizzle [2,3,0,1]
+            0x7E06_02FA,
+            0xFF00_0000, // v3 = quad_perm:[0,0,0,0]
+            0xF800_180F,
+            0x0003_0201, // exp mrt0 v1, v2, v3, v0 done vm
+            S_ENDPGM,
+        ];
+        let pure_on = lower_ps(&pure_swaps, true);
+        assert_eq!(pure_on.inspect.quad_reads, 3);
+        assert_eq!(pure_on.inspect.quad_op_calls, 2);
+        assert_eq!(pure_on.inspect.quad_read_lane_at_calls, 1);
+        assert_eq!(
+            pure_on.inspect.wave_get_lane_index_calls, 0,
+            "pure quad swaps/broadcasts need no waveGetLaneIndex"
+        );
+
+        // Compute shaders keep waveReadLaneAt even with VICTORY_SHADER_QUAD_READ=1.
+        let cs_quad = [
+            0x7E02_02FAu32,
+            0xFF00_B100, // v_mov_b32_dpp v1, v0 quad_perm:[1,0,3,2]
+            0x7E00_0501, // v_readfirstlane_b32 s0, v1
+            0xBF07_8000,
+            0xBF85_0001,
+            0xBE83_0380,
+            S_ENDPGM,
+        ];
+        let cs_native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 4,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 0,
+                threads: [32, 1, 1],
+            }),
+            code: cs_quad.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let cp = ir::build(&cs_native.code, false, 4).unwrap();
+        let cst = structure::structure(&cp).unwrap();
+        let cres = resource::track(&cp, &cs_native.layout, cs_native.stage, Some(&cst)).unwrap();
+        let cio = io::raise(&cp, &cs_native).unwrap();
+        let cs_on = crate::emit::with_shader_quad_read(true, || {
+            lower(&Parts {
+                native: &cs_native,
+                p: &cp,
+                st: &cst,
+                io: &cio,
+                res: &cres,
+                inputs: vec![],
+                outputs: vec![],
+                prims: vec![],
+                mesh_stride: 0,
+                ieee_mode: false,
+            })
+            .unwrap()
+        });
+        assert_eq!(cs_on.inspect.quad_reads, 0);
+        assert_eq!(cs_on.inspect.quad_op_calls, 0);
+        assert_eq!(cs_on.inspect.wave_read_lane_at_calls, 1);
+    }
+
+    #[test]
+    fn first_lane_with_helper_lanes_respects_pixel_stage_and_switch() {
+        // Pixel shader with genuinely varying SV_Position.xy (v0, v1 via input_addr = 3 << 8)
+        // exercising both unguarded and guarded non-waterfall v_readfirstlane_b32.
+        let ps_words = [
+            0x7E00_0500u32, // v_readfirstlane_b32 s0, v0 (unguarded)
+            0x7D84_0085,    // v_cmp_eq_u32 vcc_lo, 5, v0
+            0xBE94_3C6A,    // s_and_saveexec_b32 s20, vcc_lo (guarded, no branch)
+            0x7E02_0501,    // v_readfirstlane_b32 s1, v1 (guarded)
+            0xBEFE_0314,    // s_mov_b32 exec_lo, s20
+            0x4A04_0200,    // v_add_nc_u32 v2, s0, v1
+            0x4A06_0401,    // v_add_nc_u32 v3, s1, v2
+            0xF800_180F,
+            0x0302_0100,    // exp mrt0 v0, v1, v2, v3 done vm
+            S_ENDPGM,
+        ];
+        let ps_native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Ps {
+                inputs: vec![],
+                input_addr: 3 << 8,
+                db_shader_control: 0,
+                patches: vec![],
+            },
+            code: ps_words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let pos_in = super::SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            comp: 9,
+            interp: 4,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 3,
+            half: false,
+        };
+        let target = super::SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        };
+        let pp = ir::build(&ps_native.code, false, 8).unwrap();
+        let pst = structure::structure(&pp).unwrap();
+        let pres = resource::track(&pp, &ps_native.layout, ps_native.stage, Some(&pst)).unwrap();
+        let pio = io::raise(&pp, &ps_native).unwrap();
+        let run_ps = |helper_own: bool| {
+            crate::emit::with_shader_helper_own(helper_own, || {
+                lower(&Parts {
+                    native: &ps_native,
+                    p: &pp,
+                    st: &pst,
+                    io: &pio,
+                    res: &pres,
+                    inputs: vec![pos_in.clone()],
+                    outputs: vec![target.clone()],
+                    prims: vec![],
+                    mesh_stride: 0,
+                    ieee_mode: false,
+                })
+                .unwrap()
+            })
+        };
+        let ps_on = run_ps(true);
+        let ps_off = run_ps(false);
+        // opt::REUSE deduplicates identical isHelperLane calls in the same block.
+        assert_eq!(
+            ps_on.inspect.is_helper_lane_calls, 1,
+            "VICTORY_HELPER_OWN=1 emits isHelperLane in PS (CSE'd within block)"
+        );
+        assert_eq!(
+            ps_off.inspect.is_helper_lane_calls, 0,
+            "VICTORY_HELPER_OWN=0 omits isHelperLane in PS"
+        );
+        assert_eq!(ps_on.inspect.wave_read_lane_first_calls, 2);
+        assert_eq!(ps_on.inspect.wave_active_ballot_calls, 1);
+        assert_eq!(ps_off.inspect.wave_read_lane_first_calls, 2);
+        assert_eq!(ps_off.inspect.wave_active_ballot_calls, 1);
+        assert_ne!(ps_on.dxil, ps_off.dxil);
+
+        // Guarded-only PS v_readfirstlane_b32 also emits isHelperLane when enabled.
+        let ps_guarded = [
+            0x7D84_0085u32, // v_cmp_eq_u32 vcc_lo, 5, v0
+            0xBE94_3C6A,    // s_and_saveexec_b32 s20, vcc_lo
+            0x7E02_0501,    // v_readfirstlane_b32 s1, v1 (guarded)
+            0xBEFE_0314,    // s_mov_b32 exec_lo, s20
+            0x4A04_0201,    // v_add_nc_u32 v2, s1, v1
+            0xF800_180F,
+            0x0202_0100,    // exp mrt0 v0, v1, v2, v2 done vm
+            S_ENDPGM,
+        ];
+        let g_native = NativeProgram {
+            code: ps_guarded.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            ..ps_native.clone()
+        };
+        let gp = ir::build(&g_native.code, false, 8).unwrap();
+        let gst = structure::structure(&gp).unwrap();
+        let gres = resource::track(&gp, &g_native.layout, g_native.stage, Some(&gst)).unwrap();
+        let gio = io::raise(&gp, &g_native).unwrap();
+        let g_on = crate::emit::with_shader_helper_own(true, || {
+            lower(&Parts {
+                native: &g_native,
+                p: &gp,
+                st: &gst,
+                io: &gio,
+                res: &gres,
+                inputs: vec![pos_in.clone()],
+                outputs: vec![target.clone()],
+                prims: vec![],
+                mesh_stride: 0,
+                ieee_mode: false,
+            })
+            .unwrap()
+        });
+        assert_eq!(g_on.inspect.is_helper_lane_calls, 1);
+        assert_eq!(g_on.inspect.wave_active_ballot_calls, 1);
+
+        // Compute shader must never emit isHelperLane even when VICTORY_HELPER_OWN=1.
+        let cs_words = [
+            0x7E00_0500u32, // v_readfirstlane_b32 s0, v0
+            0xBF07_8000,
+            0xBF85_0001,
+            0xBE83_0380,
+            S_ENDPGM,
+        ];
+        let cs_native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 4,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 0,
+                threads: [32, 1, 1],
+            }),
+            code: cs_words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let cp = ir::build(&cs_native.code, false, 4).unwrap();
+        let cst = structure::structure(&cp).unwrap();
+        let cres = resource::track(&cp, &cs_native.layout, cs_native.stage, Some(&cst)).unwrap();
+        let cio = io::raise(&cp, &cs_native).unwrap();
+        let cs_on = crate::emit::with_shader_helper_own(true, || {
+            lower(&Parts {
+                native: &cs_native,
+                p: &cp,
+                st: &cst,
+                io: &cio,
+                res: &cres,
+                inputs: vec![],
+                outputs: vec![],
+                prims: vec![],
+                mesh_stride: 0,
+                ieee_mode: false,
+            })
+            .unwrap()
+        });
+        assert_eq!(
+            cs_on.inspect.is_helper_lane_calls, 0,
+            "isHelperLane is pixel-stage only"
+        );
     }
 }
