@@ -11377,7 +11377,7 @@ impl Meter {
                      plain addresses finished ({}); {kept} ranges under texture views kept for the texture pass ({gaps} gaps joined at capacity); \
                      {slots} slots of placed textures held their bytes, {uploaded} of them uploaded before the write ({}); \
                      re-entrant guard faults handled lock-free: {} ({} already writable, {} overflows, {} drained), non-mapped blocks skipped: {}, \
-                     watch deferred until mapped: {} \
+                     watch deferred until mapped: {} (split rescued: {}, transient: {}, latched not-watched: {}) \
                      (VICTORY_PAGE_WRITES: unset or guards opens the guarded blocks, 0 counts only, 1, slots, all)",
                     bytes >> 20,
                     if mode & 1 != 0 { "opened, taken again" } else { "left as they were" },
@@ -11388,7 +11388,10 @@ impl Meter {
                     reentry.overflows,
                     reentry.drained,
                     reentry.skipped_non_mapped,
-                    reentry.watch_deferred
+                    reentry.watch_deferred,
+                    reentry.watch_split_rescued,
+                    reentry.watch_transient,
+                    reentry.watch_not_watched
                 );
             }
             #[cfg(feature = "diagnostics")]
