@@ -43,6 +43,30 @@ cargo build --offline --release --bin victory --target x86_64-pc-windows-gnu
 # stage it with Microsoft d3dcompiler_47.dll 10.0.26100 (no DXC) into a bin dir
 ```
 
+### Runtime files (sidecar DLLs)
+
+A working runtime directory contains **exactly two files**:
+
+| File | What it is |
+|---|---|
+| `victory.exe` | the runtime built above |
+| `d3dcompiler_47.dll` | Microsoft's own x64 DLL (10.0.26100.9457, 4,669,440 bytes, sha256 `2e3526354dbcd9cf013f7b74...`), needed by the game for its HLSL compiles |
+
+The runner mounts the whole directory read-only at `Z:\binx`
+(`xcl-trial/run.py --ro-bind <exe.parent> /binx`), and the profile sets
+`WINEDLLOVERRIDES=d3d12=n;d3d12core=n;dxgi=n;d3d11=n;d3dcompiler_47=n`.
+
+- `d3dcompiler_47.dll` is **not in this repository and must never be committed
+  or redistributed here** — supply your own copy from a Windows install
+  (`C:\Windows\System32\d3dcompiler_47.dll`).
+- **No DXC is needed: do not place `dxcompiler.dll` or `dxil.dll` next to
+  `victory.exe`.** The runtime translates GCN to DXIL itself (the
+  `victory-shader` crate) and vkd3d-proton parses, validates and compiles DXIL
+  on its own; nothing loads `dxil.dll` in any current run (zero mentions in
+  the latest trial logs). No Streamline/FidelityFX DLLs and no Xalia either.
+- The only other input is the retail game itself, mounted read-only — it is
+  never part of this repo.
+
 ## Upstream README (2026-11-26, historical)
 
 # VIctory on Linux — NVIDIA 8 GB, ready to run

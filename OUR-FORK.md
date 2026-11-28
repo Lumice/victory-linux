@@ -12,6 +12,26 @@ a network-isolated sandbox and never writes to it. Never commit any retail
 binary, memory dump or screenshot — see `docs/asset-policy.md` and the
 `cargo xtask policy` check (run by the pre-commit hook in `.githooks/`).
 
+## Requirements
+
+- **Runtime files (sidecar DLLs):** a working runtime dir contains exactly two
+  files — `victory.exe` plus Microsoft's x64 `d3dcompiler_47.dll`
+  (10.0.26100.9457, 4,669,440 bytes, sha256 `2e3526354dbcd9cf013f7b74...`).
+  The runner mounts the whole dir read-only at `Z:\binx`
+  (`xcl-trial/run.py --ro-bind <exe.parent> /binx`) and the profile sets
+  `WINEDLLOVERRIDES=d3d12=n;d3d12core=n;dxgi=n;d3d11=n;d3dcompiler_47=n`.
+  `d3dcompiler_47.dll` is Microsoft's own DLL, needed by the game for its HLSL
+  compiles; it is **not in this repo and must never be committed or
+  redistributed here** — supply your own copy from a Windows install
+  (`C:\Windows\System32\d3dcompiler_47.dll`).
+- **No DXC:** `dxcompiler.dll` / `dxil.dll` are **not** needed next to
+  `victory.exe`. The runtime translates GCN to DXIL itself (the
+  `victory-shader` crate) and vkd3d-proton parses, validates and compiles DXIL
+  on its own; nothing loads `dxil.dll` in any current run (zero mentions in
+  the latest trial logs). No Streamline/FidelityFX DLLs, no Xalia either.
+- **Game files:** the retail game is the only other input, mounted read-only
+  at runtime and never committed to this repo.
+
 ## Base-and-patch policy
 
 - We track **one upstream base** — currently `meeyao/3484a42`
