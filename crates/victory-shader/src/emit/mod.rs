@@ -96,6 +96,8 @@ pub mod host;
 mod idiom;
 mod link;
 mod lower;
+#[cfg(test)]
+mod loop_limit_tests;
 mod own_bits;
 #[cfg(test)]
 mod paired_sync_tests;
@@ -3154,6 +3156,24 @@ mod barycentric_tests {
         let rw: Vec<u8> = (0..2).map(|k| isg1[8 + 32 * k + 25]).collect();
         assert!(rw.contains(&0b110), "{rw:?}");
         validate(&shader);
+    }
+
+    /// `VICTORY_NAN_GUARD=1` (Neptune 25fbf69, via Slaktarn700/SlaktarnVI): a float colour
+    /// export is tested for NaN and infinity; off, the export is as it was.
+    #[test]
+    fn the_nan_guard_changes_only_colour_exports_it_is_asked_for() {
+        let [e0, e1] = exp_mrt0(2);
+        let words = [v_add_f32(2, 0, 1), e0, e1, 0xBF81_0000];
+        let with = |on: bool| {
+            let was = lower::TEST_NAN_GUARD.replace(Some(on));
+            let shader = pixel(&words, PERSP_CENTER);
+            lower::TEST_NAN_GUARD.set(was);
+            shader.unwrap()
+        };
+        let (off, on) = (with(false), with(true));
+        assert_ne!(off.dxil, on.dxil, "no NaN guard on the colour export");
+        assert_eq!(off.dxil, with(false).dxil, "off is deterministic");
+        validate(&on);
     }
 
     /// A 16-bit result written over a first interpolation half's register
