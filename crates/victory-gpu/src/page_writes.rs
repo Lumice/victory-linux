@@ -120,6 +120,7 @@ impl PageSet {
     }
 
     #[inline]
+    #[allow(dead_code)] // no caller yet
     pub(crate) fn interval_count(&self) -> usize {
         self.intervals.len()
     }
@@ -177,6 +178,7 @@ impl PageSet {
 
     /// Returns true if any 4 KiB page intersecting `[from, to)` is in `self`.
     #[inline]
+    #[allow(dead_code)] // no caller yet
     pub(crate) fn overlaps_bytes(&self, from: usize, to: usize) -> bool {
         if from >= to || self.intervals.is_empty() {
             return false;
@@ -186,6 +188,7 @@ impl PageSet {
 
     /// Returns true if `[p0, p1)` overlaps any page interval in `self`.
     #[inline]
+    #[allow(dead_code)] // no caller yet
     pub(crate) fn overlaps_pages(&self, p0: usize, p1: usize) -> bool {
         if p0 >= p1 || self.intervals.is_empty() {
             return false;
@@ -214,6 +217,7 @@ impl PageSet {
 
     /// Returns the intersection of `self` with byte range `[from, to)`, clamped
     /// to `[from, to)` as sorted disjoint byte intervals `(lo, hi)`.
+    #[allow(dead_code)] // no caller yet
     pub(crate) fn intersect_bytes(&self, from: usize, to: usize) -> Vec<(usize, usize)> {
         if from >= to || self.intervals.is_empty() {
             return Vec::new();
@@ -442,6 +446,7 @@ impl BufferWriteBindings {
     }
 
     /// True if this stage can write any buffer memory at all.
+    #[allow(dead_code)] // no caller yet
     pub(crate) fn any_buffer_write(&self) -> bool {
         self.fallback.is_some()
             || !self.table_uavs.is_empty()
@@ -662,7 +667,7 @@ fn record_address_write(
     };
     match rp.root {
         RootType::Table => {
-            if addr.dynamic.is_some() || addr.offset % 4 != 0 {
+            if addr.dynamic.is_some() || !addr.offset.is_multiple_of(4) {
                 out.dynamic_table_slots.push(rp.slot);
                 return Ok(());
             }

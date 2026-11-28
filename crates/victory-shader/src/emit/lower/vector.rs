@@ -3658,8 +3658,7 @@ impl<'a> Lower<'a> {
                         let lo = self.s.m.cast(c, Cast::FpTrunc, f0, half);
                         let hi = if 2 * k + 1 < count {
                             let f1 = self.s.m.extract(c, r, 2 * k + 1);
-                            let hi = self.s.m.cast(c, Cast::FpTrunc, f1, half);
-                            hi
+                            self.s.m.cast(c, Cast::FpTrunc, f1, half)
                         } else {
                             self.s.m.f16(0)
                         };

@@ -1127,11 +1127,8 @@ fn try_unwind_epilog(
     }
 
     let mut pops = [(0usize, 0u64); 16];
-    let mut npops = 0usize;
-    for _ in 0..16 {
-        let Some(b0) = image.read_u8(pos) else {
-            return None;
-        };
+    for npops in 0..16 {
+        let b0 = image.read_u8(pos)?;
         if b0 == 0xC3 || (b0 == 0xF3 && image.read_u8(pos + 1) == Some(0xC3)) {
             let mut sp = tmp[4];
             for &(reg_idx, val) in &pops[..npops] {
@@ -1167,7 +1164,6 @@ fn try_unwind_epilog(
             return Some(false);
         };
         pops[npops] = (reg, val);
-        npops += 1;
         pos += step;
     }
     None
@@ -1178,6 +1174,7 @@ fn try_unwind_epilog(
 /// (`(ver_flags >> 3) & 0x04`). Returns `Some(true)` if unwound through a
 /// `UWOP_PUSH_MACHFRAME` (so the next `rip` is an interrupted IP rather than a
 /// call return address), `Some(false)` for a normal return, or `None` on error.
+#[allow(clippy::too_many_arguments)] // the unwinder's state, passed as it is threaded through
 fn unwind_frame_from_table(
     image: &mut ImageView,
     entry_rva: usize,
@@ -1227,18 +1224,10 @@ fn unwind_frame_from_table(
             && check_epilog
             && lookup_rip_rva >= begin_rva
             && (lookup_rip_rva - begin_rva) >= usize::from(prolog)
+            && let Some(done) =
+                try_unwind_epilog(image, lookup_rip_rva, f_reg_u8, rip, regs, orig_rsp, snapshot)
         {
-            if let Some(done) = try_unwind_epilog(
-                image,
-                lookup_rip_rva,
-                f_reg_u8,
-                rip,
-                regs,
-                orig_rsp,
-                snapshot,
-            ) {
-                return done.then_some(false);
-            }
+            return done.then_some(false);
         }
 
         let count = usize::from(count_codes);

@@ -309,14 +309,17 @@ impl<H> Default for DeferredQueue<H> {
 }
 
 impl<H> DeferredQueue<H> {
+    #[allow(dead_code)] // no caller yet
     pub(crate) fn new() -> Self {
         Self::default()
     }
 
+    #[allow(dead_code)] // no caller yet
     pub(crate) fn len(&self) -> usize {
         self.slots.len()
     }
 
+    #[allow(dead_code)] // no caller yet
     pub(crate) fn is_empty(&self) -> bool {
         self.slots.is_empty()
     }
@@ -339,6 +342,7 @@ impl<H> DeferredQueue<H> {
 
     /// Schedules a deferred `Publish` for `(heap_id, index)` once the GPU fence
     /// reaches `ready_fence`.
+    #[allow(clippy::too_many_arguments)] // the publish's own fields
     pub(crate) fn schedule_publish(
         &mut self,
         heap_id: u64,

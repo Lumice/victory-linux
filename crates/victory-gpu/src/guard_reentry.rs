@@ -685,7 +685,7 @@ pub(crate) fn run_split_watch(
     let any_watched = any_private_watched || any_mapped_watched;
     let has_problem = any_not_watchable || any_transient || saw_query_failure;
     let remap_raced = has_problem && remap_active_or_changed();
-    if let Some(d) = detail.as_deref_mut() {
+    if let Some(d) = detail {
         d.remap_overlapped = remap_raced;
         d.partial_watched = any_watched && (any_not_watchable || saw_query_failure);
         d.split_rescued = !has_problem && !remap_raced && any_private_watched;
@@ -838,6 +838,7 @@ pub(crate) struct DeferredSpan {
 
 /// Outcome of updating [`ShadowWatch`] after a `DeferredUnmapped` probe.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(clippy::enum_variant_names)] // the names read as the outcome: not, newly, still deferred
 pub(crate) enum DeferAction {
     /// Not deferred (probe was not `DeferredUnmapped`, or copy is `NOT_WATCHED`).
     NotDeferred,

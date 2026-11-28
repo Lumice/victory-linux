@@ -1094,12 +1094,14 @@ pub(crate) struct PostCopyPlan {
 }
 
 impl PostCopyPlan {
+    #[allow(dead_code)] // no caller yet
     pub(crate) fn is_empty(&self) -> bool {
         self.general.is_empty() && self.cbv_only.is_empty()
     }
 }
 
 impl CopyBarrierBatch {
+    #[allow(dead_code)] // no caller yet
     pub(crate) fn is_open(&self) -> bool {
         !self.pre_synced_read.is_empty()
             || !self.pre_synced_rw.is_empty()
@@ -1268,7 +1270,7 @@ impl PerListCbvCache {
         }
         // Scan newest first so the most recent copy wins.
         for &(id, a, b, gpu, buf_idx, off) in self.entries.iter().rev() {
-            if id == shadow_id && a <= from && to <= b && (from - a) % 256 == 0 {
+            if id == shadow_id && a <= from && to <= b && (from - a).is_multiple_of(256) {
                 let delta = (from - a) as u64;
                 return Some((gpu + delta, buf_idx, off + delta));
             }
@@ -1482,7 +1484,7 @@ impl AlignedMirrorTable {
             return updates;
         }
         // Only promote unaligned CBV-sized copies not tainted by shader UAVs.
-        if dst % 256 == 0 || len > 65_536 || self.is_uav_tainted(shadow_id, dst, dst_end) {
+        if dst.is_multiple_of(256) || len > 65_536 || self.is_uav_tainted(shadow_id, dst, dst_end) {
             return updates;
         }
         let hits = if let Some(entry) = self
@@ -1535,7 +1537,7 @@ impl AlignedMirrorTable {
                 && slot.shadow_id == shadow_id
                 && slot.dst <= from
                 && to <= slot.dst.saturating_add(slot.len)
-                && (from - slot.dst) % 256 == 0
+                && (from - slot.dst).is_multiple_of(256)
             {
                 return Some(slot.pool_off + (from - slot.dst) as u64);
             }
@@ -1598,7 +1600,7 @@ impl CbvGpuTracker {
 
     pub(crate) fn format_top(&self, limit: usize) -> String {
         let mut ranked = self.seen.clone();
-        ranked.sort_by(|a, b| b.3.cmp(&a.3));
+        ranked.sort_by_key(|a| std::cmp::Reverse(a.3));
         ranked
             .into_iter()
             .take(limit)
@@ -1637,7 +1639,7 @@ pub(crate) static CBV_CHECK_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Pure sampling predicate for `VICTORY_GPU_COPIES_CHECK=N`.
 pub(crate) fn should_sample(every: u64, seq: u64, len: usize, max_len: usize) -> bool {
-    every > 0 && len > 0 && len <= max_len && seq % every == 0
+    every > 0 && len > 0 && len <= max_len && seq.is_multiple_of(every)
 }
 
 /// Returns true if the next GPU copy of `len` bytes should be verified.
@@ -2741,33 +2743,33 @@ mod tests {
     #[test]
     fn per_list_cbv_cache_reuses_exact_and_aligned_subranges_and_invalidates() {
         let mut cache = PerListCbvCache::default();
-        cache.insert(10, 0x16740_7640, 0x16740_7e40, 0xA000_0000, 0, 0x400);
+        cache.insert(10, 0x1_6740_7640, 0x1_6740_7e40, 0xA000_0000, 0, 0x400);
         // Exact hit.
         assert_eq!(
-            cache.lookup(10, 0x16740_7640, 0x16740_7e40),
+            cache.lookup(10, 0x1_6740_7640, 0x1_6740_7e40),
             Some((0xA000_0000, 0, 0x400))
         );
         // 256-byte-aligned sub-range inside cached slice hits with shifted offset.
         assert_eq!(
-            cache.lookup(10, 0x16740_7740, 0x16740_7940),
+            cache.lookup(10, 0x1_6740_7740, 0x1_6740_7940),
             Some((0xA000_0100, 0, 0x500))
         );
         // Unaligned sub-range misses (would violate D3D12 256-byte CBV alignment).
-        assert_eq!(cache.lookup(10, 0x16740_7680, 0x16740_7780), None);
+        assert_eq!(cache.lookup(10, 0x1_6740_7680, 0x1_6740_7780), None);
         // Different shadow id misses.
-        assert_eq!(cache.lookup(11, 0x16740_7640, 0x16740_7e40), None);
+        assert_eq!(cache.lookup(11, 0x1_6740_7640, 0x1_6740_7e40), None);
         // Disjoint write leaves cache intact.
-        cache.invalidate_range(0x16740_7e40, 0x16740_8000);
-        assert!(cache.lookup(10, 0x16740_7640, 0x16740_7e40).is_some());
+        cache.invalidate_range(0x1_6740_7e40, 0x1_6740_8000);
+        assert!(cache.lookup(10, 0x1_6740_7640, 0x1_6740_7e40).is_some());
         // Overlapping write invalidates immediately (even across shadows).
-        cache.invalidate_range(0x16740_7d00, 0x16740_7f00);
-        assert_eq!(cache.lookup(10, 0x16740_7640, 0x16740_7e40), None);
+        cache.invalidate_range(0x1_6740_7d00, 0x1_6740_7f00);
+        assert_eq!(cache.lookup(10, 0x1_6740_7640, 0x1_6740_7e40), None);
     }
 
     #[test]
     fn aligned_mirror_table_promotes_updates_retires_on_partial_or_uav() {
         let mut tbl = AlignedMirrorTable::default();
-        let addr = 0x16740_7640usize;
+        let addr = 0x1_6740_7640usize;
         let len = 0x800usize;
 
         // First copy does not promote yet (avoids one-shot streaming copies).
@@ -2775,8 +2777,8 @@ mod tests {
         assert_eq!(tbl.lookup(10, addr, addr + len), None);
 
         // Aligned destinations (dst % 256 == 0) never promote (bound directly).
-        assert!(tbl.on_gpu_copy(10, 0x16740_7000, 0x800).is_empty());
-        assert!(tbl.on_gpu_copy(10, 0x16740_7000, 0x800).is_empty());
+        assert!(tbl.on_gpu_copy(10, 0x1_6740_7000, 0x800).is_empty());
+        assert!(tbl.on_gpu_copy(10, 0x1_6740_7000, 0x800).is_empty());
         assert_eq!(tbl.active_slots(), 0);
 
         // Second copy promotes and allocates offset 0 (2048 bytes).
@@ -2814,7 +2816,7 @@ mod tests {
         assert_eq!(tbl.lookup(10, addr, addr + len), None);
 
         // Second address promoted cleanly at pool_off = 0x800 (retired offset never reused).
-        let addr2 = 0x1673f_f640usize;
+        let addr2 = 0x1_673f_f640usize;
         assert!(tbl.on_gpu_copy(10, addr2, len).is_empty());
         let u_b = tbl.on_gpu_copy(10, addr2, len);
         assert_eq!(u_b, vec![MirrorCopyUpdate { pool_off: 0x800, src_delta: 0, len: 0x800 }]);
@@ -2832,9 +2834,9 @@ mod tests {
     #[test]
     fn cbv_gpu_tracker_ranks_top_distinct_sites() {
         let mut t = CbvGpuTracker::default();
-        t.record(0x16740_7640, 0x800, FillSource::TableCbv);
-        t.record(0x16740_7640, 0x800, FillSource::TableCbv);
-        t.record(0x1d82b_0d80, 0xf0, FillSource::TableCbv);
+        t.record(0x1_6740_7640, 0x800, FillSource::TableCbv);
+        t.record(0x1_6740_7640, 0x800, FillSource::TableCbv);
+        t.record(0x1_d82b_0d80, 0xf0, FillSource::TableCbv);
         assert_eq!(t.distinct_len(), 2);
         let top = t.format_top(2);
         assert!(top.starts_with("table-cbv[0x167407640+0x800 mod256=0x40] 2x"), "{top}");
