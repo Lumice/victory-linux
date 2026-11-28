@@ -1877,7 +1877,7 @@ mod tests {
             began.elapsed().as_secs_f64()
         );
         let began = std::time::Instant::now();
-        let made = HostPipeline::new(&[shader.clone()], None);
+        let made = HostPipeline::new(std::slice::from_ref(&shader), None);
         eprintln!(
             "COMPILE-PROBE {} made={} in {:.2} s",
             shader.hash,
