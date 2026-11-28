@@ -845,10 +845,11 @@ mod live {
         if let Some((w, ..)) = out.as_mut() {
             let _ = writeln!(
                 w,
-                r#"{{"k":"meta","version":1,"qpc_freq":{},"gpu_freq":{frequency},"age0_s":{age0:.3},"from_s":{from},"to_s":{to},"inject":"{}","stamps":{},"note_ns":{cost:.0}}}"#,
+                r#"{{"k":"meta","version":1,"qpc_freq":{},"gpu_freq":{frequency},"age0_s":{age0:.3},"from_s":{from},"to_s":{to},"inject":"{}","stamps":{},"note_ns":{cost:.0},"epoch_qpc":{}}}"#,
                 qpc_frequency(),
                 crate::inject::describe(),
-                stamps.is_some()
+                stamps.is_some(),
+                epoch().0
             );
         }
         let mut store: Vec<Rec> = Vec::new();

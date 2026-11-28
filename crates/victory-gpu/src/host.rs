@@ -652,7 +652,31 @@ pub(crate) fn host() -> Option<&'static Host> {
     .as_ref()
 }
 
+/// `VICTORY_VKD3D_ENV=<KEY=VALUE>[;<KEY=VALUE>...]`: `VKD3D_*` variables set
+/// in our own environment before the host device is made, for vkd3d-proton
+/// to read (it asks `GetEnvironmentVariableA`). The runner passes only
+/// `VICTORY_*` keys from a profile; this lets one carry, for example,
+/// `VKD3D_QUEUE_PROFILE=Z:/out/vkd3d-queue.json` (its queue threads' own
+/// Chrome trace: execute, waits, the swap chain's present work) or
+/// `VKD3D_SWAPCHAIN_PRESENT_MODE`. Keys not starting with `VKD3D_` are
+/// ignored.
+fn vkd3d_env() {
+    let Ok(all) = std::env::var("VICTORY_VKD3D_ENV") else { return };
+    for pair in all.split(';').map(str::trim).filter(|p| !p.is_empty()) {
+        match pair.split_once('=') {
+            Some((key, value)) if key.starts_with("VKD3D_") => {
+                // SAFETY: before any host object exists; no other thread of
+                // ours reads the environment now.
+                unsafe { std::env::set_var(key, value) };
+                tracing::info!(key, value, "vkd3d-proton's environment (VICTORY_VKD3D_ENV)");
+            }
+            _ => tracing::warn!(pair, "VICTORY_VKD3D_ENV: not VKD3D_<KEY>=<value>; ignored"),
+        }
+    }
+}
+
 fn create() -> windows::core::Result<Host> {
+    vkd3d_env();
     crate::drvwatch::start();
     crate::spread::start();
     let _ = crate::indirect::segment_sync();
@@ -11920,7 +11944,57 @@ struct Presenter {
     ahead: Vec<(HostList, u64)>,
     hwnd: HWND,
     meter: Meter,
+    /// With [`present_queue`]: the swap chain's own queue.
+    own: Option<PresentQueue>,
 }
+
+/// The swap chain's own direct queue (`VICTORY_PRESENT_QUEUE=1`, off by
+/// default).
+///
+/// vkd3d-proton does the work of `Present` (acquire the next image, wait
+/// for a present fence, blit, `vkQueuePresentKHR`) inside its queue's
+/// submission thread (`dxgi_vk_swap_chain_present_callback`, enqueued as a
+/// callback, libs/vkd3d/swapchain.c), and in the nested trial window
+/// (Xephyr, NVIDIA's X11 path) that blocks the thread: its CPU time is
+/// a spin in libnvidia-glcore calling `clock_gettime`, plus libxcb and as
+/// much kernel time again (ge-meeyao-vt1-perf-r1). Everything submitted
+/// behind the present waits on the CPU, with the card idle: the E1
+/// timeline (ge-meeyao-e1-base-r1) has 19.4 ms of a 73 ms frame where
+/// sent work has not started and nothing runs, mostly one stretch of
+/// ~15 ms a frame starting ~22 ms after the swap chain's `Present`, and
+/// every kind of submission waits 17.5-20 ms from our call to its start.
+///
+/// Here the swap chain is made on a queue of its own, so that work blocks
+/// only that queue's thread. The order on the card is kept with fences: the
+/// direct queue signals `copied` behind the copy to the back buffer, and
+/// this queue waits for it before `Present`; it signals `shown` behind each
+/// `Present`, and a back buffer is written again (on the direct queue) only
+/// once `shown` has passed its last present, looked at on the CPU, so the
+/// direct queue never waits for this one.
+struct PresentQueue {
+    queue: ID3D12CommandQueue,
+    copied: ID3D12Fence,
+    copies: u64,
+    shown: ID3D12Fence,
+    presents: u64,
+    /// By back buffer: the value of `shown` behind its last present.
+    last: [u64; BUFFERS as usize],
+    event: HANDLE,
+}
+
+// SAFETY: D3D12 objects are free-threaded; the event is ours; used under
+// the presenter's lock.
+unsafe impl Send for PresentQueue {}
+
+/// Whether the swap chain gets a queue of its own ([`PresentQueue`]).
+fn present_queue() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PRESENT_QUEUE").is_some_and(|v| v == "1"))
+}
+
+/// For the timeline only: waiting for the present queue before a back
+/// buffer is written again.
+const WHY_PRESENT_QUEUE: u32 = 101;
 
 /// The frame rate, shown in the window's caption every second and logged
 /// every few seconds.
@@ -12481,6 +12555,20 @@ impl Host {
         // SAFETY: our swap chain, list and a live source texture.
         unsafe {
             let index = p.swap_chain.GetCurrentBackBufferIndex();
+            if let Some(own) = &p.own {
+                // The back buffer's last present has run on the card before
+                // it is written again (on the CPU: the direct queue never
+                // waits for the present queue).
+                let last = own.last[index as usize % BUFFERS as usize];
+                if own.shown.GetCompletedValue() < last && own.shown.SetEventOnCompletion(last, own.event).is_ok() {
+                    crate::timeline::note(crate::timeline::K::WaitBegin, 0, WHY_PRESENT_QUEUE);
+                    let waited = WaitForSingleObject(own.event, 2000);
+                    crate::timeline::note(crate::timeline::K::WaitEnd, 0, WHY_PRESENT_QUEUE);
+                    if waited != windows::Win32::Foundation::WAIT_OBJECT_0 {
+                        tracing::warn!(last, "the present queue had not shown a back buffer after 2 s; it is written anyway");
+                    }
+                }
+            }
             let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
                 return None;
             };
@@ -12592,9 +12680,20 @@ impl Host {
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
             }
+            if let Some(own) = &mut p.own {
+                // The present queue runs the present behind the copy.
+                own.copies += 1;
+                let _ = self.queue.Signal(&own.copied, own.copies);
+                let _ = own.queue.Wait(&own.copied, own.copies);
+            }
             crate::timeline::note(crate::timeline::K::SwapBegin, 0, 0);
             let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
             crate::timeline::note(crate::timeline::K::SwapEnd, 0, 0);
+            if let Some(own) = &mut p.own {
+                own.presents += 1;
+                let _ = own.queue.Signal(&own.shown, own.presents);
+                own.last[index as usize % BUFFERS as usize] = own.presents;
+            }
             p.meter.frame(p.hwnd);
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));
@@ -12630,8 +12729,29 @@ impl Host {
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 ..Default::default()
             };
+            let own = if present_queue() {
+                let queue: ID3D12CommandQueue = self.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })?;
+                tracing::info!(
+                    "the swap chain presents from a queue of its own (VICTORY_PRESENT_QUEUE=1): its blocking work no longer holds \
+                     the direct queue's submissions"
+                );
+                Some(PresentQueue {
+                    queue,
+                    copied: self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
+                    copies: 0,
+                    shown: self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
+                    presents: 0,
+                    last: [0; BUFFERS as usize],
+                    event: CreateEventW(None, false, false, None)?,
+                })
+            } else {
+                None
+            };
             let swap_chain = factory
-                .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
+                .CreateSwapChainForHwnd(own.as_ref().map_or(&self.queue, |o| &o.queue), hwnd, &desc, None, None)?
                 .cast::<IDXGISwapChain3>()?;
             let copy = self.new_list()?;
             copy.close();
@@ -12646,6 +12766,7 @@ impl Host {
                 ahead: Vec::new(),
                 hwnd,
                 meter: Meter::new(),
+                own,
             })
         }
     }
