@@ -461,6 +461,62 @@ fn v_permlane_modifiers_follow_the_source_lanes_exec_bit() {
     assert!(told_apart, "no case tells the modifiers apart from reading every source");
 }
 
+/// Units in the last place between two finite floats of the same sign (or zero).
+fn ulps_apart(a: f32, b: f32) -> u32 {
+    let key = |f: f32| {
+        let b = f.to_bits() as i32;
+        if b < 0 { i32::MIN.wrapping_sub(b) } else { b }
+    };
+    key(a).abs_diff(key(b))
+}
+
+/// `VICTORY_PRECISE_LOG=1`: `v_log_f32` (VOP1 0x27) within 4 units of the correctly rounded
+/// log2 on 1,024 inputs of (0.75, 1.5), a quarter of them within 2^-20..2^-1 of 1, where the
+/// console is within one unit. Off, the host's `log2` on the same inputs, reported (not
+/// checked): its error there is absolute.
+#[test]
+fn v_log_f32_is_accurate_next_to_one() {
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let mut inputs = Vec::new();
+    while inputs.len() < 1024 {
+        let r = next();
+        let x = if inputs.len() % 4 == 0 {
+            let k = 1 + (r >> 32) % 20;
+            let u = (r as u32 >> 8) as f64 / f64::from(1u32 << 24) * 2.0 - 1.0;
+            (1.0 + u * 2f64.powi(-(k as i32))) as f32
+        } else {
+            (0.75 + (r >> 40) as f64 / f64::from(1u32 << 24) * 0.75) as f32
+        };
+        if x > 0.75 && x < 1.5 {
+            inputs.push(x);
+        }
+    }
+    let cases: Vec<[u32; 4]> = inputs.iter().map(|x| [x.to_bits(), 0, 0, 0]).collect();
+    let body = [vop1(0x027, 0, vgpr(1))]; // v_log_f32 v0, v1
+    for on in [true, false] {
+        let shader = super::with_precise_log(on, || build_valu_cs(&body));
+        let (mut worst, mut at) = (0u32, 0f32);
+        run_cases_on(&shader, &cases, &[("hardware", false)], |backend, _, inp, got| {
+            let x = f32::from_bits(inp[0]);
+            let want = (f64::from(x)).log2() as f32;
+            let apart = ulps_apart(f32::from_bits(got), want);
+            if apart > worst {
+                (worst, at) = (apart, x);
+            }
+            if on {
+                assert!(apart <= 4, "{backend}: log2({x:e}) = {:e}, want {want:e} ({apart} ulps)", f32::from_bits(got));
+            }
+        });
+        eprintln!("v_log_f32 with the series {on}: worst {worst} ulps at {at:e} ({:#010x})", at.to_bits());
+    }
+}
+
 #[test]
 fn v_med3_f32_matches_rdna2_with_nan() {
     // v_med3_f32 v0, v1, v2, v3 (VOP3 opcode 0x157)

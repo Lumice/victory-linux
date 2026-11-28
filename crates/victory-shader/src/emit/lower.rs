@@ -6583,6 +6583,37 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// `log2(x)` with an error relative to the result next to 1 ([`super::precise_log`]): for
+    /// x in (0.75, 1.5), s = (x - 1) / (x + 1) (|s| < 0.2) and 2 atanh(s) / ln 2 =
+    /// (2 / ln 2) s (1 + s²/3 + s⁴/5 + ... + s¹⁰/11), whose next term is below 2⁻²⁸ of the
+    /// sum; elsewhere the host's `log2` (dx.op 23), whose error is then relative too.
+    fn log2_near_one(&mut self, x: V) -> V {
+        let c = self.cur;
+        let k = |l: &mut Self, v: f64| l.s.m.f32((v as f32).to_bits());
+        let one = k(self, 1.0);
+        let d = self.s.m.bin(c, Bin::Sub, x, one);
+        let two = k(self, 2.0);
+        let sum = self.s.m.bin(c, Bin::Add, d, two);
+        let s = self.s.m.bin(c, Bin::SDiv, d, sum);
+        let q = self.s.m.bin(c, Bin::Mul, s, s);
+        // Horner over q: 1/11, 1/9, 1/7, 1/5, 1/3, 1
+        let mut poly = k(self, 1.0 / 11.0);
+        for coef in [1.0 / 9.0, 1.0 / 7.0, 1.0 / 5.0, 1.0 / 3.0, 1.0] {
+            let t = self.s.m.bin(c, Bin::Mul, poly, q);
+            let a = k(self, coef);
+            poly = self.s.m.bin(c, Bin::Add, t, a);
+        }
+        let scale = k(self, 2.0 / std::f64::consts::LN_2);
+        let s2 = self.s.m.bin(c, Bin::Mul, s, scale);
+        let near = self.s.m.bin(c, Bin::Mul, s2, poly);
+        let far = self.unary(23, x);
+        let (lo, hi) = (k(self, 0.75), k(self, 1.5));
+        let above = self.s.m.cmp(c, pred::OGT, x, lo);
+        let below = self.s.m.cmp(c, pred::OLT, x, hi);
+        let inside = self.s.m.bin(c, Bin::And, above, below);
+        self.s.m.select(c, inside, near, far)
+    }
+
     fn unary(&mut self, op: u32, f: V) -> V {
         self.s.op(
             self.cur,
@@ -11029,6 +11060,7 @@ impl<'a> Lower<'a> {
                 let r = match op {
                     12 | 13 => self.trig_turns(a, op == 12),
                     22 => self.fract(a, 1.0, f32::from_bits(0x3F7F_FFFF)),
+                    23 if super::precise_log() => self.log2_near_one(a),
                     _ => self.unary(op, a),
                 };
                 float(self, r)

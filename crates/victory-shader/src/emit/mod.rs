@@ -951,6 +951,37 @@ pub(crate) fn with_shader_writelane_all<R>(on: bool, f: impl FnOnce() -> R) -> R
     r
 }
 
+/// `v_log_f32` close to 1 from a series (TuxBox `5a221d2`, idea only): a host's `log2` is
+/// exact only to an absolute error (NVIDIA's about 1e-7 next to 1, millions of units in the
+/// last place of so small a result) where the console's is within one unit. For inputs in
+/// (0.75, 1.5) the lowering takes 2 atanh((x - 1) / (x + 1)) / ln 2 from its odd series,
+/// whose error is relative to the result; elsewhere the host's `log2`.
+/// `VICTORY_PRECISE_LOG=1`: on; off by default so legacy output is unchanged.
+///
+/// Part of the translation: `build.rs` hashes `VICTORY_PRECISE_LOG` into
+/// [`translation_fingerprint`].
+pub fn precise_log() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_PRECISE_LOG.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PRECISE_LOG").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_PRECISE_LOG: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_precise_log<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let prev = TEST_PRECISE_LOG.replace(Some(on));
+    let r = f();
+    TEST_PRECISE_LOG.set(prev);
+    r
+}
+
 /// `v_permlane16_b32` / `v_permlanex16_b32` follow their OP_SEL modifiers (TuxBox `b2f39b3`,
 /// idea only): without fetch-inactive (OP_SEL[0]) a source lane outside EXEC supplies nothing
 /// and the lane keeps its old destination, or 0 with bound_ctrl (OP_SEL[1]); with
