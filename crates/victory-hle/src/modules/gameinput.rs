@@ -289,6 +289,29 @@ pub(crate) fn mouse_held() -> bool {
     MOUSE_HELD.load(Ordering::Relaxed)
 }
 
+/// Lets the held pointer go at once (the window lost activation or
+/// focus: Alt+Tab, another window clicked); the input thread then starts
+/// over and waits for a new click. Nothing happens unless it is held.
+#[cfg(windows)]
+pub(crate) fn let_go() {
+    if MOUSE_HELD.swap(false, Ordering::Relaxed) {
+        // SAFETY: no rectangle: the pointer may go anywhere again.
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::ClipCursor(std::ptr::null()) };
+        tracing::info!("mouse look: pointer let go (window deactivated)");
+    }
+}
+
+/// Marks the mouse held or not, as a click in the picture would (tests).
+#[cfg(all(windows, test))]
+pub(crate) fn hold_for_test(held: bool) {
+    MOUSE_HELD.store(held, Ordering::Relaxed);
+}
+
+/// Pixels the held pointer has moved in all, for the mouse probe test.
+#[cfg(windows)]
+static MOUSE_TOTAL: [std::sync::atomic::AtomicI64; 2] =
+    [std::sync::atomic::AtomicI64::new(0), std::sync::atomic::AtomicI64::new(0)];
+
 #[repr(C)]
 struct Table<const N: usize>([*const (); N]);
 // SAFETY: function addresses only.
@@ -1397,6 +1420,8 @@ mod host {
         last: Option<Instant>,
         /// Pixels moved, fading with `TIME`.
         moved: (f32, f32),
+        /// Where the pointer was at the last poll (`VICTORY_MOUSE_WARP=0`).
+        was: Option<POINT>,
     }
 
     /// The mouse settings: opt-in `VICTORY_MOUSE=1` (off by default);
@@ -1404,11 +1429,19 @@ mod host {
     /// stick, `VICTORY_MOUSE_INVERT=1` turns up and down around, and
     /// `VICTORY_MOUSE_DEADZONE` (0.2) is where the stick starts, so a slow
     /// move already turns the camera (titles ignore a stick pushed less).
+    /// `VICTORY_MOUSE_WARP=0` reads moves from where the pointer was at the
+    /// last poll instead of putting it back in the middle each time: for an
+    /// X server whose pointer follows another one's absolutely (the trial's
+    /// nested Xephyr window), where a pointer put back in the middle jumps
+    /// back out with the next host move and every move reads as a large
+    /// one. The pointer is then neither put back nor clipped, so turning
+    /// stops at the screen's edge; use it with a fullscreen window.
     struct Settings {
         on: bool,
         speed: f32,
         invert: bool,
         dead_zone: f32,
+        warp: bool,
     }
 
     static SETTINGS: LazyLock<Settings> = LazyLock::new(|| {
@@ -1425,8 +1458,24 @@ mod host {
             speed: 1200.0 / number("VICTORY_MOUSE_SENS", 1.0).max(0.05),
             invert: var("VICTORY_MOUSE_INVERT").is_some_and(|v| v.trim() == "1"),
             dead_zone: number("VICTORY_MOUSE_DEADZONE", 0.2).clamp(0.0, 0.9),
+            warp: var("VICTORY_MOUSE_WARP").is_none_or(|v| v.trim() != "0"),
         }
     });
+
+    /// Logs the mouse settings once, the first time the mouse is read.
+    fn announce(settings: &Settings) {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::info!(
+                warp = settings.warp,
+                sensitivity_px_per_s = settings.speed,
+                invert = settings.invert,
+                dead_zone = settings.dead_zone,
+                "mouse look on (VICTORY_MOUSE=1): a left click in the picture takes the pointer; \
+                 Alt or focus loss lets it go"
+            );
+        });
+    }
 
     /// How long a mouse move counts, and how far the pointer may get from
     /// the middle of the window between two polls.
@@ -1469,13 +1518,18 @@ mod host {
         }
 
         /// The pointer's move since the last poll, the pointer put back in
-        /// the middle of the picture; nothing until a left click in the
-        /// picture takes the pointer.
-        fn read(&mut self, left_down: bool) -> Option<(f32, f32)> {
+        /// the middle of the picture (unless `warp` is off); nothing until
+        /// a left click in the picture takes the pointer.
+        fn read(&mut self, left_down: bool, warp: bool) -> Option<(f32, f32)> {
             let Some(picture) = Self::picture() else {
                 self.release();
                 return None;
             };
+            // Let go by the window procedure (deactivated) since the last
+            // poll: start over, waiting for a new click.
+            if self.held && !MOUSE_HELD.load(Ordering::Relaxed) {
+                *self = Look::default();
+            }
             let mut at = POINT::default();
             // SAFETY: plain query.
             if unsafe { GetCursorPos(&mut at) } == 0 {
@@ -1494,19 +1548,27 @@ mod host {
                 self.held = true;
                 self.taking_click = true;
                 MOUSE_HELD.store(true, Ordering::Relaxed);
-                at = middle;
+                tracing::info!(x = at.x, y = at.y, warp, "mouse look: pointer taken");
+                if warp {
+                    at = middle;
+                }
             }
-            let (dx, dy) = (at.x - middle.x, at.y - middle.y);
-            let near = RECT {
-                left: middle.x - REACH,
-                top: middle.y - REACH,
-                right: middle.x + REACH,
-                bottom: middle.y + REACH,
-            };
-            // SAFETY: plain calls; the rectangle lives through the call.
-            unsafe {
-                ClipCursor(&near);
-                SetCursorPos(middle.x, middle.y);
+            let (dx, dy) = moved_by(at, if warp { Some(middle) } else { self.was.or(Some(at)) });
+            self.was = Some(at);
+            MOUSE_TOTAL[0].fetch_add(i64::from(dx), Ordering::Relaxed);
+            MOUSE_TOTAL[1].fetch_add(i64::from(dy), Ordering::Relaxed);
+            if warp {
+                let near = RECT {
+                    left: middle.x - REACH,
+                    top: middle.y - REACH,
+                    right: middle.x + REACH,
+                    bottom: middle.y + REACH,
+                };
+                // SAFETY: plain calls; the rectangle lives through the call.
+                unsafe {
+                    ClipCursor(&near);
+                    SetCursorPos(middle.x, middle.y);
+                }
             }
             let now = Instant::now();
             let seconds = self
@@ -1522,6 +1584,12 @@ mod host {
             // Pixels a second.
             Some((self.moved.0 / TIME, self.moved.1 / TIME))
         }
+    }
+
+    /// How far the pointer at `at` is from `from` (the middle it was put
+    /// back to, or where it was at the last poll); nothing without one.
+    fn moved_by(at: POINT, from: Option<POINT>) -> (i32, i32) {
+        from.map_or((0, 0), |from| (at.x - from.x, at.y - from.y))
     }
 
     /// A speed (pixels a second, signed) as a stick value: nothing for
@@ -1597,11 +1665,15 @@ mod host {
             let down = |vk: i32| unsafe { GetAsyncKeyState(vk) } < 0;
             // Alt held lets the pointer go, to reach the window's buttons.
             if !settings.on || !focused() || down(0x12) {
+                if self.look.held {
+                    tracing::info!("mouse look: pointer let go (focus lost, Alt, or off)");
+                }
                 self.look.release();
                 return Mouse::default();
             }
+            announce(settings);
             let left = down(0x01);
-            let Some((x, y)) = self.look.read(left) else {
+            let Some((x, y)) = self.look.read(left, settings.warp) else {
                 return Mouse::default();
             };
             if !left {
@@ -1674,6 +1746,98 @@ mod host {
             GetWindowThreadProcessId(GetForegroundWindow(), &mut process);
             process == GetCurrentProcessId()
         }
+    }
+
+    /// End-to-end mouse probe, driven from outside (a uinput mouse): a
+    /// window made by the title's `CreateWindowExW` (fullscreen with
+    /// `VICTORY_FULLSCREEN=1`), the real host mouse reading at ~60 Hz, and
+    /// one line a quarter second: held, total pixels read, pointer, client
+    /// rectangle, foreground. Run with VICTORY_MOUSE=1 and
+    /// `VICTORY_PROBE_SECS` (20 by default) on a real display.
+    #[test]
+    #[ignore = "needs a display and a driven mouse"]
+    fn mouse_probe() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+        let secs: f32 = std::env::var("VICTORY_PROBE_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(20.0);
+        let null = std::ptr::null_mut();
+        let hwnd = crate::modules::lifecycle::CreateWindowExW(
+            0,
+            windows_sys::core::w!("STATIC"),
+            windows_sys::core::w!("VIctory mouse probe"),
+            wm::WS_OVERLAPPEDWINDOW | wm::WS_VISIBLE,
+            100,
+            100,
+            1280,
+            720,
+            null,
+            null,
+            null,
+            std::ptr::null(),
+        );
+        assert!(!hwnd.is_null());
+        // SAFETY: our window.
+        unsafe { wm::SetForegroundWindow(hwnd) };
+        let mut host = Host::default();
+        let start = Instant::now();
+        let mut next_line = 0.0_f32;
+        let mut message = wm::MSG::default();
+        while start.elapsed().as_secs_f32() < secs {
+            // SAFETY: this thread's messages, the standard way.
+            unsafe {
+                while wm::PeekMessageW(&mut message, null, 0, 0, wm::PM_REMOVE) != 0 {
+                    wm::TranslateMessage(&message);
+                    wm::DispatchMessageW(&message);
+                }
+            }
+            let m = host.mouse();
+            let t = start.elapsed().as_secs_f32();
+            if t >= next_line {
+                next_line += 0.25;
+                let mut at = POINT::default();
+                let mut client = RECT::default();
+                let mut origin = POINT::default();
+                // SAFETY: plain queries on our window.
+                unsafe {
+                    GetCursorPos(&mut at);
+                    wm::GetClientRect(hwnd, &mut client);
+                    windows_sys::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut origin);
+                }
+                println!(
+                    "probe t={t:.2} held={} total=({},{}) stick=({:.2},{:.2}) left={} cursor=({},{}) client=({},{} {}x{}) focused={}",
+                    mouse_held(),
+                    MOUSE_TOTAL[0].load(Ordering::Relaxed),
+                    MOUSE_TOTAL[1].load(Ordering::Relaxed),
+                    m.x,
+                    m.y,
+                    m.left,
+                    at.x,
+                    at.y,
+                    origin.x,
+                    origin.y,
+                    client.right,
+                    client.bottom,
+                    focused(),
+                );
+            }
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        // SAFETY: our window.
+        unsafe { wm::DestroyWindow(hwnd) };
+    }
+
+    #[test]
+    fn mouse_moves_are_read_from_the_middle_or_the_last_place() {
+        let p = |x, y| POINT { x, y };
+        // Put back in the middle each poll: the move is from the middle.
+        assert_eq!(moved_by(p(650, 340), Some(p(640, 360))), (10, -20));
+        // Not put back (VICTORY_MOUSE_WARP=0): from the last poll's place,
+        // so a pointer resting away from the middle does not turn.
+        assert_eq!(moved_by(p(900, 100), Some(p(900, 100))), (0, 0));
+        assert_eq!(moved_by(p(905, 98), Some(p(900, 100))), (5, -2));
+        assert_eq!(moved_by(p(1, 2), None), (0, 0));
     }
 
     #[test]
