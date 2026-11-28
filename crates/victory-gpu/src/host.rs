@@ -884,9 +884,96 @@ mod tests {
 }
 
 /// A host command list and its allocator, always used together.
+/// Whether a host list given to a title's list in place of a submitted
+/// recording (`crate::list::detach`) stays open until the title's next
+/// reset closes it, on the thread that translates the title's calls, and
+/// not closed at once on the thread that prepares submissions
+/// (`VICTORY_LAZY_CLOSE=1`; off by default). Upstream measured those closes
+/// of empty lists at 3.8% of the submitting thread's samples (216 lists a
+/// frame). A list submitted again with no reset in between is closed when
+/// it is taken ([`HostList::close_if_open`]); one found open where lists go
+/// to the queue is closed there and counted. From Vice-Tay #311
+/// (`104c3d3`, wondasahnet), adapted: our lists were always closed before
+/// they could reach a queue.
+pub(crate) fn lazy_close() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LAZY_CLOSE").is_some_and(|v| v == "1"))
+}
+
+/// Since the start ([`lazy_close`]): lists left open that their reset
+/// closed, those closed when submitted again with no reset, and those found
+/// open where lists go to the queue (none is expected).
+pub(crate) static LAZY_CLOSES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// A host list's native recording state: open (recording), left open in a
+/// title's list ([`lazy_close`]), or closed.
+pub(crate) struct Recording(std::sync::atomic::AtomicU8);
+
+impl Recording {
+    const CLOSED: u8 = 0;
+    const OPEN: u8 = 1;
+    const LEFT_OPEN: u8 = 2;
+
+    /// A new list: D3D12 makes it open.
+    pub(crate) const fn new() -> Self {
+        Recording(std::sync::atomic::AtomicU8::new(Self::OPEN))
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.0.load(Ordering::Acquire) == Self::CLOSED
+    }
+
+    fn left_open(&self) {
+        let _ = self.0.compare_exchange(Self::OPEN, Self::LEFT_OPEN, Ordering::AcqRel, Ordering::Acquire);
+    }
+
+    /// Whether the list was left open in a title's list and not closed
+    /// since.
+    fn was_left_open(&self) -> bool {
+        self.0.load(Ordering::Acquire) == Self::LEFT_OPEN
+    }
+
+    fn closed(&self) {
+        self.0.store(Self::CLOSED, Ordering::Release);
+    }
+
+    fn opened(&self) {
+        self.0.store(Self::OPEN, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod recording_tests {
+    use super::Recording;
+
+    #[test]
+    fn a_list_left_open_is_closed_once_by_its_reset() {
+        let r = Recording::new();
+        assert!(!r.is_closed());
+        // The title's Close, then the submission takes it.
+        r.closed();
+        assert!(r.is_closed());
+        // A closed list is not "left open".
+        r.left_open();
+        assert!(r.is_closed() && !r.was_left_open());
+        // The list given in its place, left open; the reset closes it.
+        let fresh = Recording::new();
+        fresh.left_open();
+        assert!(fresh.was_left_open() && !fresh.is_closed());
+        fresh.closed();
+        fresh.opened();
+        assert!(!fresh.was_left_open() && !fresh.is_closed());
+    }
+}
+
 pub(crate) struct HostList {
     allocator: ID3D12CommandAllocator,
     pub(crate) list: ID3D12GraphicsCommandList,
+    /// Whether the native list is recording ([`Recording`]): closed by
+    /// [`HostList::close`], opened by [`HostList::reset`]; with
+    /// [`lazy_close`], a list handed to a title's list in place of a
+    /// submitted recording stays open until its reset or its submission.
+    recording: Recording,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
     /// Upload memory for data the list's draws make (expanded vertices),
@@ -5631,6 +5718,7 @@ impl Host {
             Ok(HostList {
                 allocator,
                 list,
+                recording: Recording::new(),
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
                 cbv_scratch: Mutex::default(),
@@ -7540,6 +7628,14 @@ impl Host {
         late: bool,
         own: bool,
     ) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
+        // A list goes to the queue closed ([`lazy_close`]: one left open
+        // and not taken through `crate::list::detach` would not be).
+        if lazy_close() {
+            for list in runs.iter().filter(|l| !l.is_closed()) {
+                LAZY_CLOSES[2].fetch_add(1, Ordering::Relaxed);
+                list.close();
+            }
+        }
         #[cfg(feature = "diagnostics")]
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
@@ -8262,7 +8358,29 @@ impl HostList {
         times
     }
 
+    /// The list is handed to a title's list whose recording a submission
+    /// took (`crate::list::detach`) and is left open there ([`lazy_close`]).
+    pub(crate) fn left_open(&self) {
+        self.recording.left_open();
+    }
+
+    /// Closes a list that is still open before it goes to a queue: one a
+    /// title's list was given open ([`HostList::left_open`]) and submitted
+    /// again with no reset in between.
+    pub(crate) fn close_if_open(&self) {
+        if !self.recording.is_closed() {
+            LAZY_CLOSES[1].fetch_add(1, Ordering::Relaxed);
+            self.close();
+        }
+    }
+
+    /// Whether the native list is closed (only then may it go to a queue).
+    pub(crate) fn is_closed(&self) -> bool {
+        self.recording.is_closed()
+    }
+
     pub(crate) fn close(&self) {
+        self.recording.closed();
         self.flush_uav_mirror_syncs();
         self.flush_copy_barriers();
         self.twins_to_depth();
@@ -8335,6 +8453,13 @@ impl HostList {
     /// Only after the list's last submission finished (every one is waited
     /// for).
     pub(crate) fn reset(&self) {
+        // A list left open in place of a submitted recording
+        // ([`lazy_close`]) is closed here, on the thread that translates the
+        // title's calls, not on the one that prepares submissions.
+        if self.recording.was_left_open() {
+            LAZY_CLOSES[0].fetch_add(1, Ordering::Relaxed);
+            self.close();
+        }
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         self._alive.used();
@@ -8405,6 +8530,7 @@ impl HostList {
                 .Reset()
                 .and_then(|()| self.list.Reset(&self.allocator, None))
         };
+        self.recording.opened();
         if let Err(e) = reset {
             fail(format_args!("a host command list did not reset ({e})"));
         }
@@ -11948,6 +12074,14 @@ impl Meter {
         if crate::texture::alias_once() {
             let [made, left] = [0, 1].map(|i| ALIAS_COUNTS[i].swap(0, Ordering::Relaxed) as f64 / frames);
             tracing::info!("alias copies in preludes per frame (VICTORY_ALIAS_ONCE=1): {made:.1} made, {left:.1} left out (source not written since)");
+        }
+        if lazy_close() {
+            let [by_reset, taken_again, at_queue] = [0, 1, 2].map(|i| LAZY_CLOSES[i].load(Ordering::Relaxed));
+            tracing::info!(
+                "host lists left open in place of submitted recordings (VICTORY_LAZY_CLOSE=1), since the start: \
+                 {by_reset} closed by the title's reset, {taken_again} when submitted again with no reset, \
+                 {at_queue} found open where lists go to the queue (none is expected)"
+            );
         }
         {
             let [copies, joined] = [0, 1].map(|i| COPIES_JOINED[i].swap(0, Ordering::Relaxed) as f64 / frames);
