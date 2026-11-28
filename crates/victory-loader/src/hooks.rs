@@ -611,6 +611,121 @@ unsafe fn apply_series_s_pool_patch_value(
     }
 }
 
+/// Applies `VICTORY_SERIES_S_RT_PAGES` from the process environment: rewrites
+/// the imm32 of the Series S `mov eax, 0x1290` in `rt_transient_heap_pages`
+/// (`+0x1d488ac`, imm at `+0x1d488ad`) so the transient render-target heap
+/// gets `n` 64 KiB pages instead of 4,752. The Series X `mov esi, 0x2c60`
+/// right after it is verified but never written.
+///
+/// # Safety
+/// `base` is the mapped main image of `image_size` bytes whose original BLAKE3
+/// is `hash`, and no title code is running yet.
+pub(crate) unsafe fn apply_series_s_rt_pages(
+    base: usize,
+    image_size: usize,
+    hash: &blake3::Hash,
+) -> usize {
+    // SAFETY: forwarded from this function's contract.
+    unsafe {
+        apply_series_s_rt_pages_value(
+            base,
+            image_size,
+            hash,
+            std::env::var_os(crate::pool_table::SERIES_S_RT_PAGES_ENV).as_deref(),
+        )
+    }
+}
+
+/// Applies the Series S RT transient heap page count all-or-nothing after
+/// verifying the build hash and the instruction bytes around the imm32.
+/// Inert when the value is unset or empty; an out-of-range value warns and
+/// patches nothing.
+///
+/// # Safety
+/// See [`apply_series_s_rt_pages`].
+unsafe fn apply_series_s_rt_pages_value(
+    base: usize,
+    image_size: usize,
+    hash: &blake3::Hash,
+    value: Option<&std::ffi::OsStr>,
+) -> usize {
+    use crate::pool_table as pt;
+    let pages = match pt::parse_rt_pages(value) {
+        Ok(Some(pages)) => pages,
+        Ok(None) => return 0,
+        Err(raw) => {
+            tracing::warn!(
+                raw,
+                "{} ignored: expected an integer page count in {}..={}; nothing patched",
+                pt::SERIES_S_RT_PAGES_ENV,
+                pt::MIN_RT_PAGES,
+                pt::MAX_RT_PAGES
+            );
+            return 0;
+        }
+    };
+    if hash.to_hex().as_str() != BUILD_1_0_2_1 {
+        tracing::warn!(
+            "{} skipped: unknown title build; nothing patched",
+            pt::SERIES_S_RT_PAGES_ENV
+        );
+        return 0;
+    }
+    let signatures = [
+        Signature {
+            what: "rt heap pages: push/sub/call is_series_s/test/mov eax (+0x1d488a0)",
+            rva: pt::RT_PAGES_FN_RVA,
+            expect: &pt::RT_PAGES_SIG_BEFORE,
+        },
+        Signature {
+            what: "rt heap pages: mov esi, 0x2c60/cmovne/mov/shl (+0x1d488b1, never patched)",
+            rva: pt::RT_PAGES_SIG_AFTER_RVA,
+            expect: &pt::RT_PAGES_SIG_AFTER,
+        },
+    ];
+    // SAFETY: forwarded from this function's contract.
+    if let Err(what) = unsafe { verify_signatures(base, image_size, &signatures) } {
+        tracing::warn!(
+            what,
+            "{} skipped: expected bytes not found or out of bounds; nothing patched",
+            pt::SERIES_S_RT_PAGES_ENV
+        );
+        return 0;
+    }
+    let (expect, new) = pt::rt_pages_patch_bytes(pages);
+    let patches = [Patch {
+        what: "rt heap pages: Series S mov eax imm32 (+0x1d488ad)",
+        rva: pt::RT_PAGES_IMM_RVA,
+        expect: &expect,
+        new: &new,
+    }];
+    // SAFETY: forwarded from this function's contract.
+    match unsafe { apply_all_checked(base, image_size, &patches) } {
+        Ok(applied) => {
+            tracing::info!(
+                applied,
+                old_pages = pt::SERIES_S_RT_PAGES_DEFAULT,
+                new_pages = pages,
+                old_mib = pt::SERIES_S_RT_PAGES_DEFAULT >> 4,
+                new_mib = pages >> 4,
+                series_x_pages = pt::SERIES_X_RT_PAGES,
+                patched = "+0x1d488ad (Series S mov eax imm32); Series X mov esi +0x1d488b1 untouched",
+                "title Series S RT transient heap patch ({})",
+                pt::SERIES_S_RT_PAGES_ENV
+            );
+            applied
+        }
+        Err(what) => {
+            tracing::warn!(
+                what,
+                "{} skipped: expected bytes not found or out of bounds; nothing patched",
+                pt::SERIES_S_RT_PAGES_ENV
+            );
+            0
+        }
+    }
+}
+
 /// Computes a signed 32-bit RIP-relative displacement from `next_ip` to
 /// `target`, returning `None` if it does not fit in `i32`.
 fn checked_rel32(next_ip: usize, target: usize) -> Option<i32> {
@@ -891,7 +1006,7 @@ mod tests {
         ENTITY_LOOKUP_PATCH_RVA, MissLogTracker, OWN_UPSCALER_MAX_EXPECT, OWN_UPSCALER_MAX_NEW,
         OWN_UPSCALER_MAX_RVA, OWN_UPSCALER_MIN_INSN_RVA, Patch, RenderScaleEnv, Signature, apply,
         apply_all_checked, apply_entity_lookup_fix_value, apply_render_scale_value,
-        apply_series_s_pool_patch_value, checked_rel32, disarm_watchdog,
+        apply_series_s_pool_patch_value, apply_series_s_rt_pages_value, checked_rel32, disarm_watchdog,
         encode_entity_lookup_jump, encode_entity_lookup_trampoline, parse_render_scale,
         render_scale_min_bytes, verify_signatures,
     };
@@ -1270,7 +1385,7 @@ mod tests {
                         buf.len(),
                         &title,
                         flag,
-                        Some(OsStr::new("4096")),
+                        Some(OsStr::new("2048")),
                     )
                 },
                 0
@@ -1299,7 +1414,7 @@ mod tests {
                     buf.len(),
                     &foreign,
                     Some(OsStr::new("1")),
-                    Some(OsStr::new("4096")),
+                    Some(OsStr::new("2048")),
                 )
             },
             0
@@ -1310,7 +1425,7 @@ mod tests {
     fn series_s_pool_patch_bytes_round_trip_through_apply_all_checked() {
         // Place the Series S pool[2] expect bytes at a small buffer offset and
         // patch them with the real pool2_patch_bytes output.
-        let (expect, new) = pt::pool2_patch_bytes(4096);
+        let (expect, new) = pt::pool2_patch_bytes(2048);
         assert_eq!(expect, pt::SERIES_S_POOL2_DEFAULT_BYTES.to_le_bytes());
         let patches = [Patch {
             what: "pool table: Series S pool[2] GPU/RT size",
@@ -1331,7 +1446,7 @@ mod tests {
         assert_eq!(&buf[8..16], &new);
         assert_eq!(&buf[..8], &before[..8]);
         assert_eq!(&buf[16..], &before[16..]);
-        assert_eq!(u64::from_le_bytes(new), 4096u64 << 20);
+        assert_eq!(u64::from_le_bytes(new), 2048u64 << 20);
         // SAFETY: as above.
         assert!(unsafe { apply_all_checked(buf.as_mut_ptr() as usize, buf.len(), &patches) }.is_err());
 
@@ -1343,5 +1458,106 @@ mod tests {
         // SAFETY: as above.
         assert!(unsafe { apply_all_checked(buf.as_mut_ptr() as usize, buf.len(), &patches) }.is_err());
         assert_eq!(buf, before);
+    }
+
+    /// A buffer laid out like the title around `rt_transient_heap_pages`:
+    /// shipped bytes at the real RVAs, 0xCC elsewhere.
+    fn rt_pages_image() -> Vec<u8> {
+        let mut img = vec![0xCCu8; pt::RT_PAGES_SIG_AFTER_RVA + 0x40];
+        let f = pt::RT_PAGES_FN_RVA;
+        img[f..f + pt::RT_PAGES_SIG_BEFORE.len()].copy_from_slice(&pt::RT_PAGES_SIG_BEFORE);
+        img[pt::RT_PAGES_IMM_RVA..pt::RT_PAGES_IMM_RVA + 4]
+            .copy_from_slice(&pt::SERIES_S_RT_PAGES_DEFAULT.to_le_bytes());
+        let a = pt::RT_PAGES_SIG_AFTER_RVA;
+        img[a..a + pt::RT_PAGES_SIG_AFTER.len()].copy_from_slice(&pt::RT_PAGES_SIG_AFTER);
+        img
+    }
+
+    #[test]
+    fn series_s_rt_pages_is_inert_unset_out_of_range_or_foreign() {
+        use std::ffi::OsStr;
+        let title = title_build_hash();
+        let foreign = blake3::hash(b"not the title");
+        let mut img = rt_pages_image();
+        let before = img.clone();
+        let cases: [(Option<&OsStr>, &blake3::Hash); 6] = [
+            (None, &title),
+            (Some(OsStr::new("")), &title),
+            (Some(OsStr::new("6918")), &title),
+            (Some(OsStr::new("16385")), &title),
+            (Some(OsStr::new("abc")), &title),
+            (Some(OsStr::new("11360")), &foreign),
+        ];
+        for (value, hash) in cases {
+            // SAFETY: `img` covers `img.len()` bytes; these cases return
+            // before any write.
+            let n = unsafe {
+                apply_series_s_rt_pages_value(img.as_mut_ptr() as usize, img.len(), hash, value)
+            };
+            assert_eq!(n, 0, "{value:?}");
+            assert_eq!(img, before);
+        }
+        // A changed byte in either signature blocks the write.
+        for at in [pt::RT_PAGES_FN_RVA + 7, pt::RT_PAGES_SIG_AFTER_RVA + 2] {
+            let mut img = rt_pages_image();
+            img[at] ^= 0xFF;
+            let before = img.clone();
+            // SAFETY: as above.
+            let n = unsafe {
+                apply_series_s_rt_pages_value(
+                    img.as_mut_ptr() as usize,
+                    img.len(),
+                    &title,
+                    Some(OsStr::new("11360")),
+                )
+            };
+            assert_eq!(n, 0);
+            assert_eq!(img, before);
+        }
+        // An image too short to hold the site is refused, not read past.
+        let short = rt_pages_image();
+        // SAFETY: the reported size is smaller than the buffer.
+        let n = unsafe {
+            apply_series_s_rt_pages_value(
+                short.as_ptr() as usize,
+                pt::RT_PAGES_IMM_RVA,
+                &title,
+                Some(OsStr::new("11360")),
+            )
+        };
+        assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn series_s_rt_pages_writes_only_the_imm32() {
+        use std::ffi::OsStr;
+        let title = title_build_hash();
+        let mut img = rt_pages_image();
+        let before = img.clone();
+        // SAFETY: `img` covers `img.len()` bytes.
+        let n = unsafe {
+            apply_series_s_rt_pages_value(
+                img.as_mut_ptr() as usize,
+                img.len(),
+                &title,
+                Some(OsStr::new("11360")),
+            )
+        };
+        assert_eq!(n, 1);
+        let imm = pt::RT_PAGES_IMM_RVA;
+        assert_eq!(&img[imm..imm + 4], &[0x60, 0x2c, 0x00, 0x00]);
+        assert_eq!(&img[..imm], &before[..imm]);
+        assert_eq!(&img[imm + 4..], &before[imm + 4..]);
+        // A second pass refuses: the imm no longer holds 0x1290.
+        // SAFETY: as above.
+        let n = unsafe {
+            apply_series_s_rt_pages_value(
+                img.as_mut_ptr() as usize,
+                img.len(),
+                &title,
+                Some(OsStr::new("11360")),
+            )
+        };
+        assert_eq!(n, 0);
     }
 }
