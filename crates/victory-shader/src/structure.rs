@@ -485,7 +485,8 @@ thread_local! {
 /// it kills goes on as a helper while its quad lives (`s_wqm` of the live mask), so values
 /// quad reads take from it are still computed. Off: the killed lane leaves at the kill's
 /// "no lane is live" branch on its own bit, as before. Changes the translation of every
-/// pixel program with that kill pattern, hence opt-in until a trial shows it.
+/// pixel program with that kill pattern, hence opt-in until a trial shows it. Known to
+/// break 166 alpha-clip pixel shaders in GTA VI, so keep it off.
 pub fn live_quads_on() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_LIVE_QUADS.get() {

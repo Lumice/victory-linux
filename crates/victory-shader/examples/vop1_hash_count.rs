@@ -159,7 +159,10 @@ fn main() {
                             hit_list.push((hash.clone(), st, n));
                         }
                     }
-                    Err(ShaderError::Isa { reason, .. }) if reason == "an SGPR destination past exec_hi" => {
+                    Err(ShaderError::Isa {
+                        reason: "an SGPR destination past exec_hi",
+                        ..
+                    }) => {
                         sgpr_refused.push((hash.clone(), st));
                     }
                     Err(_) => other_errors += 1,

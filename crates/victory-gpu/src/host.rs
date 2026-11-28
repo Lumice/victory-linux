@@ -10026,7 +10026,7 @@ impl HostList {
         let host = host()?;
         let src_off = shadow.offset(address);
         let len_u64 = len as u64;
-        let shadow_wc_uncompared = crate::census::wc_uncompared(&shadow);
+        let shadow_wc_uncompared = crate::census::wc_uncompared(shadow);
         let cache_mode = crate::gpu_copy::cbv_cache_mode();
 
         // 1. Cross-list persistent 256-byte-aligned mirror hit (`VICTORY_GPU_COPIES_CBV_CACHE=1`).

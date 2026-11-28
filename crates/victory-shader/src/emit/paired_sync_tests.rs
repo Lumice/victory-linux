@@ -49,7 +49,7 @@ fn stores(regs: [u32; 4]) -> Vec<u32> {
     let mut w = vec![vop2(0x1A, 15, k(4), 0)]; // v_lshlrev_b32 v15, 4, v0
     for (n, r) in regs.into_iter().enumerate() {
         // buffer_store_dword v<r>, v15, s[8:11], 0 offen offset:4n
-        w.extend([0xE070_1000 | 4 * n as u32, 0x8002_0000 | r << 8 | 15]);
+        w.extend([0xE070_1000 | (4 * n as u32), 0x8002_0000 | (r << 8) | 15]);
     }
     w
 }

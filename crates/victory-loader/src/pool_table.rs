@@ -252,7 +252,7 @@ mod tests {
         assert_eq!(SERIES_X_POOL2_RVA, 0x61862b8);
         assert_eq!(SERIES_S_POOL0_RVA, 0x6186258);
         // pool[2] fits inside the 0x50-byte record with the copied 9 u64s.
-        assert!(POOL2_OFFSET_IN_RECORD + 8 <= CONSOLE_RECORD_STRIDE);
+        const { assert!(POOL2_OFFSET_IN_RECORD + 8 <= CONSOLE_RECORD_STRIDE) };
         // Shipped Series S pool[2] is exactly 1,277 MiB.
         assert_eq!(SERIES_S_POOL2_DEFAULT_BYTES, 1277 * 1024 * 1024);
         assert_eq!(SERIES_S_POOL2_DEFAULT_BYTES >> 20, 1277);
