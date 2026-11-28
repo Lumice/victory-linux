@@ -1446,6 +1446,19 @@ mod tests {
         }
     }
 
+    /// The shipped tables never set the rotation bits outside modes 4 and 5,
+    /// so the rotation fix above changes no block decoded with them: the
+    /// title's BC7 picture does not depend on it.
+    #[test]
+    fn builtin_bc7_controls_rotate_only_in_modes_4_and_5() {
+        let t = Tables::builtin().unwrap();
+        let ctrls = t.ctrl7.iter().copied().chain(t.bc7.iter().map(|(ep, _)| ep.ctrl));
+        let stray: Vec<u16> = ctrls
+            .filter(|&c| c != 0 && !matches!(c & 7, 4 | 5) && c >> 3 & 3 != 0)
+            .collect();
+        assert!(stray.is_empty(), "{stray:#06x?}");
+    }
+
     #[test]
     fn malformed_input_is_an_error() {
         let t = Tables::parse(&tables()).unwrap();
