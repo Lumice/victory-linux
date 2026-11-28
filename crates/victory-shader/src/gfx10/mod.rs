@@ -409,6 +409,35 @@ mod tests {
     }
 
     #[test]
+    fn hash_prologue_is_two_vop3_nops() {
+        // The console compiler opens every program with two VOP3 v_nop
+        // (opcode 0x180) whose operand fields hold shader-hash bits; src2
+        // reads 255 in both, so each carries a literal: 3 dwords apiece.
+        let code = [
+            0xD580_1234,
+            0x03FF_5678, // src2 = bits 26:18 = 0xFF
+            0x9ABC_DEF0,
+            0xD580_ABCD,
+            0x03FE_0001,
+            0x0000_0000,
+            0xBFA0_0003, // s_inst_prefetch 0x3
+            S_ENDPGM,
+        ];
+        assert_eq!(
+            summary(&code),
+            [
+                (0, 3, "v_nop"),
+                (12, 3, "v_nop"),
+                (24, 1, "s_inst_prefetch"),
+                (28, 1, "s_endpgm"),
+            ]
+        );
+        let insts = decode(&bytes(&code)).unwrap();
+        assert_eq!(insts[0].text(false), "v_nop");
+        assert_eq!(insts[2].text(false), "s_inst_prefetch 0x0003");
+    }
+
+    #[test]
     fn follows_branches_and_skips_data() {
         let code = [
             sopp(0x04, 1), // s_cbranch_scc0 -> 8
