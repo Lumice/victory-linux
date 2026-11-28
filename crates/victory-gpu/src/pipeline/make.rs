@@ -325,6 +325,13 @@ pub(crate) struct Pending {
     /// Cached static cold-start wait rule (`Compute`, `GraphicsWrite`,
     /// `BakeFallback`, or `GraphicsPlain`), computed lazily before translation.
     class: OnceLock<WaitRule>,
+    /// A per-material ray-tracing resolve (`*:CS_RaytracingResolve`) with
+    /// `VICTORY_RESOLVE_NO_WAIT=1`: while it is being made its dispatches are
+    /// dropped at once, never waited for, and it is made in a line of its own
+    /// ([`Queue::resolves`]). There are about a thousand of these programs
+    /// and the driver takes seconds for one (fxceless 52dfd12e: 279 ms frames
+    /// while some were being made, 54 ms after).
+    no_wait: bool,
     #[cfg(test)]
     test_attempts: AtomicU8,
     #[cfg(test)]
@@ -452,6 +459,13 @@ pub(crate) fn pending(
 impl Pending {
     pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsState>>) -> Pending {
         let key = pending_key(&shaders, graphics.as_deref());
+        let no_wait = resolve_no_wait() && graphics.is_none() && named(&shaders, b"CS_RaytracingResolve");
+        let mut p = Self::plain(shaders, graphics, key);
+        p.no_wait = no_wait;
+        p
+    }
+
+    fn plain(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsState>>, key: String) -> Pending {
         Pending {
             shaders,
             graphics,
@@ -468,6 +482,7 @@ impl Pending {
             drawn: AtomicBool::new(false),
             speculative_queued: AtomicBool::new(false),
             class: OnceLock::new(),
+            no_wait: false,
             #[cfg(test)]
             test_attempts: AtomicU8::new(0),
             #[cfg(test)]
@@ -603,6 +618,12 @@ impl Pending {
 }
 
 /// Why a pipeline has no host pipeline (diagnostics): its shaders that do
+/// The hashes of the shaders `p` is made of (victory-nv-lite 2c4b6f5d).
+pub(crate) fn hashes(p: &Pending) -> String {
+    let hashes: Vec<&str> = p.shaders.iter().map(|s| s.hash.as_str()).collect();
+    hashes.join("+")
+}
+
 /// not translate, else "denied shader <hash>", "refused" or "being made";
 /// `None` if it has one.
 pub(crate) fn missing(p: &Pending) -> Option<String> {
@@ -1181,9 +1202,19 @@ pub(crate) fn ready_with_rule(p: &Arc<Pending>, rule: WaitRule) -> Option<&HostP
             rule,
             crate::pipeline_wait::compute_wait_budget(),
         );
-        let priority = if plan.priority_bump { URGENT } else { REQUESTED };
+        let priority = if plan.priority_bump && !p.no_wait { URGENT } else { REQUESTED };
         let _ = start(p, priority);
-        if let Some(budget) = plan.per_pipeline_wait {
+        if p.no_wait {
+            // Dropped while being made (`VICTORY_RESOLVE_NO_WAIT=1`).
+            let n = NOT_WAITED.fetch_add(1, Ordering::Relaxed) + 1;
+            if n.is_power_of_two() {
+                tracing::info!(
+                    n,
+                    being_made = WAITING.load(Ordering::Relaxed),
+                    "ray-tracing resolves dropped while their pipeline is being made, not waited for (VICTORY_RESOLVE_NO_WAIT=1)"
+                );
+            }
+        } else if let Some(budget) = plan.per_pipeline_wait {
             wait_critical(p, rule, budget);
         } else {
             wait(p, crate::frame::current(), rule);
@@ -1996,11 +2027,47 @@ struct InFlight {
     is_speculative: bool,
 }
 
+/// `VICTORY_RESOLVE_NO_WAIT=1` (off unless set; after fxceless 52dfd12e):
+/// per-material ray-tracing resolves are not waited for and are made in a
+/// line of their own behind the pipelines draws ask for ([`Pending::no_wait`]).
+fn resolve_no_wait() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_RESOLVE_NO_WAIT").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("ray-tracing resolves are not waited for and queue in a line of their own (VICTORY_RESOLVE_NO_WAIT=1)");
+        }
+        on
+    })
+}
+
+/// Dispatches dropped because their resolve was still being made
+/// ([`Pending::no_wait`]), since the start.
+static NOT_WAITED: AtomicU64 = AtomicU64::new(0);
+
+/// How many workers may make ray-tracing resolves at once: all but a quarter
+/// of the live ones, which stay free for the pipelines draws ask for.
+fn resolve_limit() -> usize {
+    let workers = LIVE_WORKERS.load(Ordering::Acquire).max(1);
+    (workers - workers / 4).max(1)
+}
+
+fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
+    shaders
+        .iter()
+        .any(|s| s.stage == "compute" && s.container.windows(name.len()).any(|w| w == name))
+}
+
 struct Queue {
     speculative: VecDeque<Arc<Pending>>,
     early: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
     urgent: VecDeque<Arc<Pending>>,
+    /// Requested ray-tracing resolves ([`Pending::no_wait`]): hundreds at
+    /// once and seconds each. In the line of requested pipelines every other
+    /// pipeline a draw asked for stood behind them (fxceless 52dfd12e). At
+    /// most [`resolve_limit`] are made at once.
+    resolves: VecDeque<Arc<Pending>>,
     in_flight: Vec<InFlight>,
     early_cap: Option<EarlyCap>,
 }
@@ -2012,6 +2079,7 @@ impl Queue {
             early: VecDeque::new(),
             requested: VecDeque::new(),
             urgent: VecDeque::new(),
+            resolves: VecDeque::new(),
             in_flight: Vec::new(),
             early_cap: None,
         }
@@ -2027,6 +2095,7 @@ impl Queue {
         p.queue_state.store(priority, Ordering::Relaxed);
         match priority {
             URGENT => self.urgent.push_back(p.clone()),
+            REQUESTED if p.no_wait => self.resolves.push_back(p.clone()),
             REQUESTED => self.requested.push_back(p.clone()),
             EARLY => self.early.push_back(p.clone()),
             _ => self.speculative.push_back(p.clone()),
@@ -2078,6 +2147,20 @@ impl Queue {
             self.requested.pop_front();
         }
         if let Some(p) = self.requested.pop_front() {
+            let (p, seq) = self.claim(p, false, false);
+            return PopResult::Job(p, seq);
+        }
+        while self
+            .resolves
+            .front()
+            .is_some_and(|p| p.queue_state.load(Ordering::Relaxed) != REQUESTED)
+        {
+            self.resolves.pop_front();
+        }
+        if !self.resolves.is_empty()
+            && self.in_flight.iter().filter(|e| e.pending.no_wait).count() < resolve_limit()
+            && let Some(p) = self.resolves.pop_front()
+        {
             let (p, seq) = self.claim(p, false, false);
             return PopResult::Job(p, seq);
         }

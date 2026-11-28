@@ -87,7 +87,11 @@ pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
 ///   reads zeros and drops writes;
 /// - the root UAV `u<SLOT_FAULTS>` takes the page numbers of accesses that
 ///   found no copy ([`MEMORY_FAULTS`] dwords, dword 0 a sink), which the
-///   host reads afterwards to make those copies for the frames to come.
+///   host reads afterwards to make those copies for the frames to come;
+///   after them, [`MEMORY_PAGES`] dwords, one per page: a store or atomic
+///   through an address sets its page's dword to 1 (the host reads and
+///   clears them, and copies back only pages shaders wrote). The buffer is
+///   [`MEMORY_NOTES`] dwords in all.
 pub const SLOT_MEMORY: u8 = 254;
 /// See [`SLOT_MEMORY`].
 pub const SLOT_FAULTS: u8 = 253;
@@ -95,6 +99,9 @@ pub const SLOT_FAULTS: u8 = 253;
 pub const MEMORY_PAGES: u32 = 1 << 21;
 /// Dwords of the [`SLOT_FAULTS`] buffer.
 pub const MEMORY_FAULTS: u32 = 4096;
+/// Dwords of the [`SLOT_FAULTS`] buffer in all: the fault notes, then one
+/// written flag per directory page (dword [`MEMORY_FAULTS`] + page).
+pub const MEMORY_NOTES: u32 = MEMORY_FAULTS + MEMORY_PAGES;
 /// `RootType::Other` code of a user-data dword the host computes: the view
 /// heap slot of the memory copies' views ([`SLOT_MEMORY`]).
 pub const USER_MEMORY_BASE: u32 = 0x100;
@@ -122,6 +129,24 @@ pub const USER_VIEW_BIAS: u32 = 0x103;
 /// upstream VIctory pull request #2312, Xvania7; ported from fxceless
 /// 06702fe8 / ceb9e1f7.)
 pub const USER_DISPATCH_SPREAD: u32 = 0x104;
+/// `RootType::Other` code of a user-data dword the host computes, for a
+/// compute program with a spilled user-data table (the structure builder's)
+/// with `VICTORY_THREAD_DIMENSIONS=1`: dword `n` the thread count along axis
+/// `n` of a `DispatchX` with `USE_THREAD_DIMENSIONS` (flags bit 5, 0x20)
+/// when the count is not a whole number of groups, else 0. The threads at
+/// or past it are left out (fork pull request #646, from fxceless
+/// e4245f3c; the cut also in victory-nvidia 59e76d10).
+pub const USER_DISPATCH_THREADS: u32 = 0x106;
+/// `RootType::Other` code of a user-data dword the host computes: the low
+/// 32 bits of the title address in the root view of root parameter `slot`;
+/// [`USER_ROOT_ADDRESS`] + 1: its bits from 32 up. With
+/// `VICTORY_BVH_ROOT_ADDRESS=1`, programs with a spilled user-data table
+/// (the ray-tracing structure builder's) reach what their root views name
+/// as title memory by address ([`SLOT_MEMORY`]): a root view has no size,
+/// and the host's copy of what it names may end in the middle of it (a
+/// structure of megabytes crosses the 4 MiB windows). (victory-nv-lite
+/// 2c4b6f5d; there 0x104, which is our dispatch spread.)
+pub const USER_ROOT_ADDRESS: u32 = 0x107;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
