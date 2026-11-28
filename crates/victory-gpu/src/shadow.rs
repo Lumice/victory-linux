@@ -1382,41 +1382,162 @@ mod relay_tests {
 /// Snapshot memory kept for reuse (already touched, so no page faults).
 static POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 
+/// When a snapshot buffer was last taken from or given back to [`POOL`]
+/// ([`crate::host::moment`]), for [`let_go_idle_snapshots`]. Written with
+/// the pool's lock held, so a sweep sees the latest use.
+static POOL_USED: AtomicU64 = AtomicU64::new(0);
+
 /// An empty buffer with room for `n` bytes, from the pool if it has one
 /// of about that size: a small copy's snapshot took the 174 MB buffer kept
 /// for the big heap's, which then got another, until eight of them were
-/// reserved (1.4 GB in run 24).
+/// reserved (1.4 GB in run 24). A new buffer is made without the pool's
+/// lock (Vice-Tay #58).
 fn pooled(n: usize) -> Vec<u8> {
-    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    let most = n.saturating_mul(4).max(1 << 20);
-    let fit = pool
-        .iter()
-        .enumerate()
-        .filter(|(_, v)| v.capacity() >= n && v.capacity() <= most)
-        .min_by_key(|(_, v)| v.capacity())
-        .map(|(i, _)| i);
-    let mut v = match fit {
-        Some(i) => pool.swap_remove(i),
-        None => Vec::with_capacity(n),
+    let reused = {
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        POOL_USED.store(crate::host::moment(), Ordering::Relaxed);
+        let most = n.saturating_mul(4).max(1 << 20);
+        pool.iter()
+            .enumerate()
+            .filter(|(_, v)| v.capacity() >= n && v.capacity() <= most)
+            .min_by_key(|(_, v)| v.capacity())
+            .map(|(i, _)| i)
+            .map(|i| pool.swap_remove(i))
     };
+    let mut v = reused.unwrap_or_else(|| Vec::with_capacity(n));
     v.clear();
     v
 }
 
 /// Returns a snapshot buffer to the pool: at most 8 kept, the largest, and
 /// of those the largest one and the next ones up to `KEPT` bytes in all.
+/// What goes is given back to the kernel without the pool's lock (it takes
+/// milliseconds for a big buffer; Vice-Tay #58).
 fn give_back(v: Vec<u8>) {
     const KEPT: usize = 512 << 20;
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    POOL_USED.store(crate::host::moment(), Ordering::Relaxed);
     pool.push(v);
     pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
-    pool.truncate(8);
-    let (mut seen, mut total) = (0, 0usize);
-    pool.retain(|v| {
-        seen += 1;
+    let (mut kept, mut total) = (0, 0usize);
+    for v in pool.iter().take(8) {
         total = total.saturating_add(v.capacity());
-        seen == 1 || total <= KEPT
-    });
+        if kept > 0 && total > KEPT {
+            break;
+        }
+        kept += 1;
+    }
+    let gone = pool.split_off(kept);
+    drop(pool);
+    drop(gone);
+}
+
+/// What [`POOL`] keeps while the host is short of memory (under 4 GiB of
+/// physical memory free): the smallest buffers, up to this many bytes in
+/// all. They are the ones asked for most, and the large ones are what
+/// fills the 512 MiB.
+const POOL_PRESSURED_KEPT: usize = 32 << 20;
+
+/// With [`shadow_fast`]: lets go of the snapshot buffers [`POOL`] keeps
+/// when nobody wants them. Only [`give_back`] trimmed the pool, and only
+/// when another buffer came back, so once snapshots stopped the last 512
+/// MiB stayed for the rest of the run, low memory or not. Now, idle for the
+/// time the other host caches wait ([`crate::host::ram_idle_ms`]) and four
+/// frames, all of it goes; while the host is short of memory all but
+/// [`POOL_PRESSURED_KEPT`] goes, the largest first. Called by the
+/// once-a-second sweep ([`let_go_idle`]). From Vice-Tay #41 (`bd27027`,
+/// welisonzika14-jpg; `4ff4ea1`, TaynanGT).
+fn let_go_idle_snapshots() {
+    const IDLE_FRAMES: u64 = 4;
+    const GIB: u64 = 1 << 30;
+    let avail = crate::host::available_physical_ram();
+    let idle_ms = crate::host::ram_idle_ms(avail);
+    let pressured = avail.is_some_and(|a| a < 4 * GIB);
+    let gone = {
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.is_empty() {
+            return;
+        }
+        let idle = crate::host::long_ago(POOL_USED.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES);
+        let Some(most) = snapshots_to_keep(idle, pressured) else {
+            return;
+        };
+        trim_pool(&mut pool, most)
+    };
+    // (Given back to the kernel without the lock.)
+    drop(gone);
+}
+
+/// How many bytes of snapshot buffers [`POOL`] may keep: none once idle,
+/// [`POOL_PRESSURED_KEPT`] while the host is short of memory, otherwise
+/// what [`give_back`] keeps (`None`: nothing to do).
+fn snapshots_to_keep(idle: bool, pressured: bool) -> Option<usize> {
+    if idle {
+        Some(0)
+    } else if pressured {
+        Some(POOL_PRESSURED_KEPT)
+    } else {
+        None
+    }
+}
+
+/// Keeps the smallest buffers of `pool`, up to `most` bytes of capacity in
+/// all, and returns the others (largest first) for the caller to free.
+fn trim_pool(pool: &mut Vec<Vec<u8>>, most: usize) -> Vec<Vec<u8>> {
+    pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
+    let mut total = 0usize;
+    let mut keep = 0;
+    for v in pool.iter().rev() {
+        total = total.saturating_add(v.capacity());
+        if total > most {
+            break;
+        }
+        keep += 1;
+    }
+    let first_kept = pool.len() - keep;
+    let kept = pool.split_off(first_kept);
+    std::mem::replace(pool, kept)
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use super::*;
+
+    fn sizes(pool: &[Vec<u8>]) -> Vec<usize> {
+        pool.iter().map(Vec::capacity).collect()
+    }
+
+    #[test]
+    fn trimming_keeps_the_smallest_up_to_the_limit() {
+        let mut pool: Vec<Vec<u8>> = [8usize, 1, 4, 2].iter().map(|&n| Vec::with_capacity(n << 20)).collect();
+        let gone = trim_pool(&mut pool, 7 << 20);
+        assert_eq!(sizes(&pool), [4 << 20, 2 << 20, 1 << 20]);
+        assert_eq!(sizes(&gone), [8 << 20]);
+    }
+
+    #[test]
+    fn trimming_to_nothing_empties_the_pool() {
+        let mut pool: Vec<Vec<u8>> = [3usize, 1].iter().map(|&n| Vec::with_capacity(n << 20)).collect();
+        let gone = trim_pool(&mut pool, 0);
+        assert!(pool.is_empty());
+        assert_eq!(sizes(&gone), [3 << 20, 1 << 20]);
+    }
+
+    #[test]
+    fn a_buffer_past_the_limit_goes_even_alone() {
+        let mut pool = vec![Vec::<u8>::with_capacity(600 << 20)];
+        let gone = trim_pool(&mut pool, POOL_PRESSURED_KEPT);
+        assert!(pool.is_empty());
+        assert_eq!(gone.len(), 1);
+    }
+
+    #[test]
+    fn the_pool_is_kept_unless_idle_or_short_of_memory() {
+        assert_eq!(snapshots_to_keep(true, false), Some(0));
+        assert_eq!(snapshots_to_keep(true, true), Some(0));
+        assert_eq!(snapshots_to_keep(false, true), Some(POOL_PRESSURED_KEPT));
+        assert_eq!(snapshots_to_keep(false, false), None);
+    }
 }
 
 // Fixed-size equality compiles to two SIMD comparisons on Windows x64.
@@ -3400,6 +3521,9 @@ pub(crate) fn window_use() -> [u64; 8] {
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
+    if shadow_fast() {
+        let_go_idle_snapshots();
+    }
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
