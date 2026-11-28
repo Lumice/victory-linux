@@ -27,6 +27,7 @@ mod crash;
 #[cfg(windows)]
 mod hooks;
 mod movies;
+mod pool_table;
 pub mod prepare;
 pub mod resolve;
 #[cfg(windows)]
