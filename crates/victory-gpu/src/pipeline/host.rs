@@ -1851,6 +1851,42 @@ mod tests {
         );
     }
 
+    /// Offline compile probe (ignored; run by hand under Wine on a host GPU):
+    /// `VICTORY_COMPILE_PROBE=<console .cdxil>` makes that compute
+    /// container's host pipeline through the run's own path (translation,
+    /// root signature, `CreateComputePipelineState`) and prints how long it
+    /// took. A driver compile that never returns hangs here, so run it under
+    /// a wall-clock timeout. The translator's switches come from the
+    /// environment, as in a run; `VICTORY_SHADER_OVERRIDE_DIR` swaps in
+    /// edited DXIL under the same root signature.
+    #[test]
+    #[ignore = "needs a host GPU and VICTORY_COMPILE_PROBE"]
+    fn compile_probe() {
+        let Some(path) = std::env::var_os("VICTORY_COMPILE_PROBE") else {
+            eprintln!("VICTORY_COMPILE_PROBE unset; skipped");
+            return;
+        };
+        assert!(host().is_some(), "no host GPU");
+        let bytes = std::fs::read(&path).expect("read the container");
+        let shader = super::super::shader("compute", &bytes);
+        let began = std::time::Instant::now();
+        let translated = shader.translated().is_some();
+        eprintln!(
+            "COMPILE-PROBE {} translated={translated} after {:.2} s",
+            shader.hash,
+            began.elapsed().as_secs_f64()
+        );
+        let began = std::time::Instant::now();
+        let made = HostPipeline::new(&[shader.clone()], None);
+        eprintln!(
+            "COMPILE-PROBE {} made={} in {:.2} s",
+            shader.hash,
+            made.is_some(),
+            began.elapsed().as_secs_f64()
+        );
+        assert!(made.is_some(), "no host pipeline");
+    }
+
     const VS: &str = "float4 main(uint i : SV_VertexID) : SV_Position {
         float2 p = float2((i << 1) & 2, i & 2);
         return float4(p * 2.0 - 1.0, 0.5, 1.0);
