@@ -615,6 +615,18 @@ thread_local! {
     pub(crate) static TEST_ROOT_ADDRESSES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+/// Whether the structure builder's accesses through its root views stay near
+/// them, and a size in a structure's header that cannot be one counts as
+/// none (`VICTORY_BVH_BOUNDS=1`, off unless set; victory-nv-lite 0fcac3ca,
+/// on there). Only acts with `VICTORY_BVH_ROOT_ADDRESS=1`.
+///
+/// Part of the translation: `build.rs` hashes `VICTORY_BVH_BOUNDS` into
+/// [`translation_fingerprint`].
+pub fn builder_bounds() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_BOUNDS").is_some_and(|v| v == "1"))
+}
+
 /// Stores and atomics through raw title addresses also set their 64 KiB
 /// page's written flag after the fault notes (`MEMORY_NOTES`;
 /// `VICTORY_MEMORY_NAMED=1`, off unless set; fxceless 9a9091d1). The host
