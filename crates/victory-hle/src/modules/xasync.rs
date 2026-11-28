@@ -474,6 +474,10 @@ struct Call {
     identity: usize,
     done: Mutex<bool>,
     finished: Condvar,
+    /// The provider has cleaned up: the call ended without a result to
+    /// take, and its entry in [`CALLS`] goes once waiters can see the
+    /// status. Nothing calls the provider again.
+    ended: AtomicBool,
 }
 
 impl Call {
@@ -517,9 +521,16 @@ fn status(block: *mut AsyncBlock) -> HRESULT {
 fn release(block: *mut AsyncBlock) {
     // Unlocked before the provider runs: it may call back into us.
     let removed = lock(&CALLS).remove(&(block as usize));
-    if let Some(call) = removed {
+    if let Some(call) = removed
+        && !call.ended.swap(true, Ordering::AcqRel)
+    {
         call.provider(OP_CLEANUP, block, 0, std::ptr::null_mut());
     }
+}
+
+/// Whether the call is over: its status is out, or it is being published.
+fn is_over(call: &Call) -> bool {
+    call.ended.load(Ordering::Acquire) || *lock(&call.done)
 }
 
 pub fn XAsyncBegin(
@@ -532,7 +543,9 @@ pub fn XAsyncBegin(
     let Some(provider) = provider else {
         return E_INVALIDARG;
     };
-    if block.is_null() || call(block).is_some() {
+    // A call that ended without a result may still be listed for a moment
+    // after its status is out (see `XAsyncComplete`): the block is free.
+    if block.is_null() || call(block).is_some_and(|c| !c.ended.load(Ordering::Acquire)) {
         return E_INVALIDARG;
     }
     let (status, size) = words(block);
@@ -544,6 +557,7 @@ pub fn XAsyncBegin(
         identity: identity as usize,
         done: Mutex::new(false),
         finished: Condvar::new(),
+        ended: AtomicBool::new(false),
     });
     lock(&CALLS).insert(block as usize, call.clone());
     // A failed begin fails the call, so the completion routine still runs.
@@ -559,6 +573,9 @@ pub fn XAsyncSchedule(block: *mut AsyncBlock, delay_ms: u32) -> HRESULT {
     extern "system" fn work(block: *mut c_void, canceled: bool) {
         let block = block.cast::<AsyncBlock>();
         let Some(call) = call(block) else { return };
+        if is_over(&call) {
+            return; // canceled or failed before its work ran
+        }
         let hr = if canceled {
             E_ABORT
         } else {
@@ -568,7 +585,7 @@ pub fn XAsyncSchedule(block: *mut AsyncBlock, delay_ms: u32) -> HRESULT {
             XAsyncComplete(block, hr, 0);
         }
     }
-    if block.is_null() || call(block).is_none() {
+    if block.is_null() || call(block).is_none_or(|c| is_over(&c)) {
         return E_INVALIDARG;
     }
     // SAFETY: a block in flight is valid.
@@ -602,14 +619,28 @@ pub fn XAsyncComplete(block: *mut AsyncBlock, result: HRESULT, required_size: us
     // SAFETY: a block in flight is valid.
     let (handle, routine) = unsafe { ((*block).queue, (*block).callback) };
     let (status, size) = words(block);
-    if result < 0 || required_size == 0 {
-        release(block);
+    // No result to take: the call ends here. The provider cleans up while
+    // the block is still the title's, but the call stays listed until the
+    // status is out, so a waiting `XAsyncGetStatus` that looks it up in
+    // between finds it and waits, rather than reading the status still
+    // pending (and returning E_PENDING from a wait).
+    let ends = result < 0 || required_size == 0;
+    if ends && !call.ended.swap(true, Ordering::AcqRel) {
+        call.provider(OP_CLEANUP, block, 0, std::ptr::null_mut());
     }
     size.store(required_size, Ordering::Release);
     status.store(result as u32 as usize, Ordering::Release);
     *done = true;
     call.finished.notify_all();
     drop(done);
+    if ends {
+        // By address only: the title may have freed or begun the block
+        // again since the status went out; a new call is not this one's.
+        let mut calls = lock(&CALLS);
+        if calls.get(&(block as usize)).is_some_and(|c| Arc::ptr_eq(c, &call)) {
+            calls.remove(&(block as usize));
+        }
+    }
     if routine.is_some() {
         let task = Task::new(block.cast(), complete);
         match queue(handle) {
@@ -647,7 +678,9 @@ pub fn XAsyncGetResultSize(block: *mut AsyncBlock, out: *mut usize) -> HRESULT {
 /// Asks the provider to cancel; the call fails with `E_ABORT` unless the
 /// provider completed it first.
 pub fn XAsyncCancel(block: *mut AsyncBlock) {
-    if let Some(call) = call(block) {
+    if let Some(call) = call(block)
+        && !is_over(&call)
+    {
         call.provider(OP_CANCEL, block, 0, std::ptr::null_mut());
         XAsyncComplete(block, E_ABORT, 0);
     }
@@ -1203,6 +1236,95 @@ mod tests {
             S_OK
         );
         assert_eq!(XAsyncGetStatus(&mut block, true), E_ABORT);
+    }
+
+    /// A wait that starts while a failing call cleans up, before its status
+    /// is out, waits for that status. (It used to find no call and return
+    /// the status still pending: E_PENDING from a wait, CI run
+    /// 46144248728.) Cleanup is held long enough that the old order always
+    /// lost the race.
+    #[test]
+    fn a_wait_during_cleanup_sees_the_failure() {
+        static CLEANING: AtomicBool = AtomicBool::new(false);
+        static CLEANED: AtomicU32 = AtomicU32::new(0);
+        extern "system" fn provider(op: u32, data: *const ProviderData) -> HRESULT {
+            // SAFETY: the runtime passes valid provider data.
+            let data = unsafe { &*data };
+            match op {
+                OP_BEGIN => XAsyncSchedule(data.block, 0),
+                OP_DO_WORK => E_ABORT,
+                OP_CLEANUP => {
+                    CLEANING.store(true, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    CLEANED.fetch_add(1, Ordering::SeqCst);
+                    S_OK
+                }
+                _ => S_OK,
+            }
+        }
+        let mut q = std::ptr::null();
+        assert_eq!(XTaskQueueCreate(1, 1, &mut q), S_OK);
+        let mut block = AsyncBlock {
+            queue: q,
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        };
+        let at = &raw mut block as usize;
+        assert_eq!(
+            XAsyncBegin(
+                at as *mut AsyncBlock,
+                std::ptr::null_mut(),
+                0x5a as *const c_void,
+                std::ptr::null(),
+                Some(provider)
+            ),
+            S_OK
+        );
+        while !CLEANING.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        assert_eq!(XAsyncGetStatus(at as *mut AsyncBlock, true), E_ABORT);
+        assert_eq!(CLEANED.load(Ordering::SeqCst), 1);
+        // Once the status is out the call is gone and the block is free.
+        while call(at as *mut AsyncBlock).is_some() {
+            std::thread::yield_now();
+        }
+        XTaskQueueCloseHandle(q);
+    }
+
+    /// A block may be begun again once its failed call's status is out;
+    /// cleanup runs once, and a cancel after the end calls no provider.
+    #[test]
+    fn a_failed_block_can_begin_again_at_once() {
+        static CLEANUPS: AtomicU32 = AtomicU32::new(0);
+        extern "system" fn provider(op: u32, _: *const ProviderData) -> HRESULT {
+            match op {
+                OP_BEGIN => E_ABORT,
+                OP_CLEANUP => {
+                    CLEANUPS.fetch_add(1, Ordering::SeqCst);
+                    S_OK
+                }
+                _ => S_OK,
+            }
+        }
+        let mut block = AsyncBlock {
+            queue: std::ptr::null(),
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        };
+        let b = &raw mut block;
+        for round in 1..=3 {
+            let identity = 0x5b as *const c_void;
+            let begun = XAsyncBegin(b, std::ptr::null_mut(), identity, std::ptr::null(), Some(provider));
+            assert_eq!(begun, S_OK);
+            assert_eq!(XAsyncGetStatus(b, true), E_ABORT);
+            assert_eq!(CLEANUPS.load(Ordering::SeqCst), round);
+            XAsyncCancel(b); // over: no second cleanup, no provider call
+            assert_eq!(CLEANUPS.load(Ordering::SeqCst), round);
+        }
+        assert!(call(b).is_none());
     }
 
     #[test]
