@@ -2497,6 +2497,9 @@ fn in_active_remap(at: usize) -> bool {
 }
 
 thread_local! {
+    /// The faulting instruction of the access violation this thread's VEH
+    /// is handling, for [`note_retry_detail`].
+    static RETRY_RIP_NOW: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Active [`title_memory_remapping`] guards held by the current thread.
     static REMAPPING_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// Active [`title_memory_reading`] guards held by the current thread.
@@ -2537,8 +2540,113 @@ pub fn remap_retry_stats() -> RemapRetryStats {
     }
 }
 
+/// Title-requested ranges of the latest remaps ([`Remapping::request`]),
+/// newest last, with what asked: [`REQUEST_XMEM`] or [`REQUEST_ALIAS`]. Lets
+/// the VEH tell a retry on a page the title itself changed from one on a
+/// page that only shared a host view with it (a survivor, which keeps its
+/// contents). One writer at a time (under `MAPPING`); a reader racing an
+/// update may misfile one retry, which is fine for a diagnostic.
+const REQUESTED: usize = 512;
+static REQ_START: [std::sync::atomic::AtomicUsize; REQUESTED] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; REQUESTED];
+static REQ_END: [std::sync::atomic::AtomicUsize; REQUESTED] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; REQUESTED];
+static REQ_KIND: [std::sync::atomic::AtomicU8; REQUESTED] =
+    [const { std::sync::atomic::AtomicU8::new(0) }; REQUESTED];
+static REQ_NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// `XMemMapPhysicalPages` / `XMemMapPhysicalPagesScatter`.
+pub const REQUEST_XMEM: u8 = 1;
+/// A GPU queue's page mappings (`CopyPageMappings`, `xmem::map_alias`).
+pub const REQUEST_ALIAS: u8 = 2;
+
+/// What asked for a remap of `at` among the latest requests, newest first
+/// (0: none of them: a survivor of one of our views, or older than the
+/// ring).
+fn requested(at: usize) -> u8 {
+    use std::sync::atomic::Ordering::Acquire;
+    let next = REQ_NEXT.load(Acquire);
+    for k in 1..=REQUESTED.min(next) {
+        let i = (next - k) % REQUESTED;
+        let (start, end) = (REQ_START[i].load(Acquire), REQ_END[i].load(Acquire));
+        if start <= at && at < end {
+            return REQ_KIND[i].load(Acquire);
+        }
+    }
+    0
+}
+
+/// One retried fault, for the first [`RETRY_DETAILS`] of a run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RemapRetry {
+    pub address: usize,
+    /// The faulting instruction (subtract the title's mapped base, from
+    /// the loader's "image mapped" line, for its offset).
+    pub rip: usize,
+    pub thread: u32,
+    /// 0 read, 1 write.
+    pub access: usize,
+    /// Waited for the remap (else the page was back before the VEH ran).
+    pub waited: bool,
+    /// What asked for that page's remap: [`REQUEST_XMEM`], [`REQUEST_ALIAS`]
+    /// or 0 (a page that only survived one of our coalesced views).
+    pub requested: u8,
+}
+
+const RETRY_DETAILS: usize = 64;
+static RETRY_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static RETRY_READY: [std::sync::atomic::AtomicBool; RETRY_DETAILS] =
+    [const { std::sync::atomic::AtomicBool::new(false) }; RETRY_DETAILS];
+static RETRY_ADDR: [std::sync::atomic::AtomicUsize; RETRY_DETAILS] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; RETRY_DETAILS];
+static RETRY_RIP: [std::sync::atomic::AtomicUsize; RETRY_DETAILS] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; RETRY_DETAILS];
+/// Thread id, access (bit 32), waited (bit 33), requested (bits 40..48).
+static RETRY_BITS: [std::sync::atomic::AtomicU64; RETRY_DETAILS] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; RETRY_DETAILS];
+
+/// The first [`RETRY_DETAILS`] retried faults of the run, from the `from`th
+/// on (those recorded so far, in order).
+pub fn remap_retry_details(from: usize) -> Vec<RemapRetry> {
+    use std::sync::atomic::Ordering::Acquire;
+    let n = RETRY_N.load(Acquire).min(RETRY_DETAILS);
+    (from..n)
+        .take_while(|&i| RETRY_READY[i].load(Acquire))
+        .map(|i| {
+            let bits = RETRY_BITS[i].load(Acquire);
+            RemapRetry {
+                address: RETRY_ADDR[i].load(Acquire),
+                rip: RETRY_RIP[i].load(Acquire),
+                thread: bits as u32,
+                access: ((bits >> 32) & 1) as usize,
+                waited: (bits >> 33) & 1 == 1,
+                requested: (bits >> 40) as u8,
+            }
+        })
+        .collect()
+}
+
+/// Lock-free and allocation-free: called from the VEH.
+fn note_retry_detail(at: usize, access: usize, waited: bool, rip: usize) {
+    use std::sync::atomic::Ordering::{Relaxed, Release};
+    let i = RETRY_N.fetch_add(1, Relaxed);
+    if i >= RETRY_DETAILS {
+        return;
+    }
+    // SAFETY: no arguments; safe in an exception handler.
+    let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+    let bits = u64::from(thread)
+        | (((access & 1) as u64) << 32)
+        | (u64::from(waited) << 33)
+        | (u64::from(requested(at)) << 40);
+    RETRY_ADDR[i].store(at, Relaxed);
+    RETRY_RIP[i].store(rip, Relaxed);
+    RETRY_BITS[i].store(bits, Relaxed);
+    RETRY_READY[i].store(true, Release);
+}
+
 fn note_remap_retry(at: usize, access: usize, waited: bool) {
     use std::sync::atomic::Ordering::Relaxed;
+    note_retry_detail(at, access, waited, RETRY_RIP_NOW.get());
     REMAP_RETRIES[0].fetch_add(1, Relaxed);
     REMAP_RETRIES[if waited { 1 } else { 2 }].fetch_add(1, Relaxed);
     REMAP_RETRIES[if access == 1 { 4 } else { 3 }].fetch_add(1, Relaxed);
@@ -2564,6 +2672,25 @@ impl Remapping {
             REMAP_END.fetch_max(end, Ordering::SeqCst);
             REMAP_COVERED.store(true, Ordering::Release);
         }
+    }
+
+    /// As [`Remapping::cover`], for a range the title (`kind`
+    /// [`REQUEST_XMEM`]) or a GPU queue's page mappings ([`REQUEST_ALIAS`])
+    /// asked to change, as opposed to neighbours that only shared a host
+    /// view with it. Recorded for the VEH's retry details.
+    pub fn request(&self, start: usize, end: usize, kind: u8) {
+        use std::sync::atomic::Ordering;
+        self.cover(start, end);
+        if start >= end {
+            return;
+        }
+        let i = REQ_NEXT.load(Ordering::Relaxed) % REQUESTED;
+        // Emptied first, so a reader never sees a new start with an old end.
+        REQ_END[i].store(0, Ordering::Release);
+        REQ_START[i].store(start, Ordering::Release);
+        REQ_KIND[i].store(kind, Ordering::Release);
+        REQ_END[i].store(end, Ordering::Release);
+        REQ_NEXT.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -2790,6 +2917,9 @@ fn install() {
                 }
             }
         }
+        // SAFETY: the system passes the faulting thread's context.
+        let rip = unsafe { (*(*info).ContextRecord).Rip } as usize;
+        RETRY_RIP_NOW.set(rip);
         if retry_remapped(at, access) {
             EXCEPTION_CONTINUE_EXECUTION
         } else {
@@ -3738,6 +3868,38 @@ mod mapping_tests {
         assert!(!access_allowed(PAGE_READWRITE | PAGE_GUARD, 0));
         assert!(!access_allowed(PAGE_READWRITE | PAGE_GUARD, 1));
         assert!(!access_allowed(PAGE_READWRITE, 8));
+    }
+
+    #[test]
+    fn retry_details_tell_requested_pages_from_survivors() {
+        use super::{
+            REQUEST_ALIAS, REQUEST_XMEM, note_retry_detail, remap_retry_details, requested,
+        };
+        // Addresses nothing else in the tests uses.
+        let (asked, alias, survivor) =
+            (0x7f00_0001_0000_usize, 0x7f00_0005_0000, 0x7f00_0009_0000);
+        {
+            let changing = title_memory_remapping();
+            changing.request(asked, asked + 2 * super::PAGE, REQUEST_XMEM);
+            changing.request(alias, alias + super::PAGE, REQUEST_ALIAS);
+            // A whole host view taken down around the request: cover only.
+            changing.cover(survivor - super::PAGE, survivor + super::PAGE);
+        }
+        assert_eq!(requested(asked + super::PAGE + 8), REQUEST_XMEM);
+        assert_eq!(requested(alias), REQUEST_ALIAS);
+        assert_eq!(requested(survivor), 0);
+        assert_eq!(requested(asked + 2 * super::PAGE), 0, "end is exclusive");
+        note_retry_detail(asked + 0x130, 0, true, 0x1234);
+        note_retry_detail(survivor + 8, 1, false, 0x5678);
+        let details = remap_retry_details(0);
+        let find = |at| details.iter().find(|d| d.address == at).copied();
+        let a = find(asked + 0x130).expect("recorded");
+        assert_eq!((a.rip, a.access, a.waited, a.requested), (0x1234, 0, true, REQUEST_XMEM));
+        // SAFETY: no arguments.
+        let me = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+        assert_eq!(a.thread, me);
+        let b = find(survivor + 8).expect("recorded");
+        assert_eq!((b.rip, b.access, b.waited, b.requested), (0x5678, 1, false, 0));
     }
 
     #[test]

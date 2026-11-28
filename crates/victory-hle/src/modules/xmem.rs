@@ -1126,7 +1126,7 @@ pub extern "system" fn XMemMapPhysicalPages(
         // until it is committed. A read of title memory in place must not fall
         // into that gap (`victory_gpu::title_memory_remapping`).
         let changing = victory_gpu::title_memory_remapping();
-        changing.cover(base, base.saturating_add(total_len));
+        changing.request(base, base.saturating_add(total_len), victory_gpu::REQUEST_XMEM);
         unmap(&mut physical, &changing, base, total_len);
         if pages.is_null() {
             address
@@ -1234,13 +1234,13 @@ fn scatter_with(
                 {
                     run += 1;
                 }
-                changing.cover(base, base.saturating_add(run * PAGE));
+                changing.request(base, base.saturating_add(run * PAGE), victory_gpu::REQUEST_XMEM);
                 unmap(&mut physical, &changing, base, run * PAGE);
                 i += run;
                 continue;
             }
             let Some(first) = physical.pages.get(&page_num).cloned() else {
-                changing.cover(base, base.saturating_add(PAGE));
+                changing.request(base, base.saturating_add(PAGE), victory_gpu::REQUEST_XMEM);
                 unmap(&mut physical, &changing, base, PAGE);
                 tracing::warn!(page = page_num, "XMemMapPhysicalPagesScatter: unknown page");
                 ok = false;
@@ -1260,7 +1260,7 @@ fn scatter_with(
             {
                 run += 1;
             }
-            changing.cover(base, base.saturating_add(run * PAGE));
+            changing.request(base, base.saturating_add(run * PAGE), victory_gpu::REQUEST_XMEM);
             unmap(&mut physical, &changing, base, run * PAGE);
             victory_gpu::framelog::add(victory_gpu::framelog::T::RemapPages, run as u64);
             if !map_run(&mut physical, base, run, first) {
@@ -1343,7 +1343,7 @@ fn map_alias_with(to: u64, from: u64, len: u64, coalesce: bool) -> bool {
         let mut physical = physical();
         // As in `XMemMapPhysicalPages`: no read in place meets the gap.
         let changing = victory_gpu::title_memory_remapping();
-        changing.cover(to, to.saturating_add(total_len));
+        changing.request(to, to.saturating_add(total_len), victory_gpu::REQUEST_ALIAS);
         unmap(&mut physical, &changing, to, total_len);
         if from == 0 {
             true
@@ -1516,6 +1516,37 @@ fn maybe_log_remap_stats() {
     static LAST_MS: AtomicU64 = AtomicU64::new(0);
     static PREV: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
     static LOGGED_RETRIES: AtomicU64 = AtomicU64::new(0);
+    static LOGGED_DETAILS: AtomicUsize = AtomicUsize::new(0);
+
+    // Each of the first retries on its own (`watch::RETRY_DETAILS`): a
+    // retry on a page the title asked to change is the title reading memory
+    // it is giving up (its race); one on a survivor of our coalesced views
+    // is our gap, and the page keeps its contents. Compare `address` with
+    // the registers of a later crash.
+    let from = LOGGED_DETAILS.load(Ordering::Relaxed);
+    let details = victory_gpu::remap_retry_details(from);
+    if !details.is_empty()
+        && LOGGED_DETAILS
+            .compare_exchange(from, from + details.len(), Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        for (k, d) in details.iter().enumerate() {
+            tracing::info!(
+                n = from + k + 1,
+                address = format_args!("{:#x}", d.address),
+                rip = format_args!("{:#x}", d.rip),
+                thread = d.thread,
+                access = if d.access == 1 { "write" } else { "read" },
+                waited = d.waited,
+                page = match d.requested {
+                    victory_gpu::REQUEST_XMEM => "title remap (xmem)",
+                    victory_gpu::REQUEST_ALIAS => "page mapping (gpu queue)",
+                    _ => "survivor of our view",
+                },
+                "watch: VEH remap retry"
+            );
+        }
+    }
 
     // Log VEH remap-race retries outside the VEH and outside all remap locks:
     // immediately on the first retry and then on powers of two (plus in the
