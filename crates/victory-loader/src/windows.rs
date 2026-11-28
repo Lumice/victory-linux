@@ -99,6 +99,24 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
                 &prepared.original_hash,
             );
         }
+        // SAFETY: just mapped, and no title code has run, so this lands
+        // before boot allocator init (`+0x1e1ced0`) reads the pool table.
+        unsafe {
+            crate::hooks::apply_series_s_pool_patch(
+                loaded.base(),
+                loaded.info.size_of_image as usize,
+                &prepared.original_hash,
+            );
+        }
+        // SAFETY: just mapped, and no title code has run, so this lands
+        // before `rt_transient_heap_pages` (`+0x1d488a0`) sizes the heap.
+        unsafe {
+            crate::hooks::apply_series_s_rt_pages(
+                loaded.base(),
+                loaded.info.size_of_image as usize,
+                &prepared.original_hash,
+            );
+        }
     }
     if crate::hooks::no_watchdog_enabled(
         std::env::var_os(crate::hooks::NO_WATCHDOG_ENV).as_deref(),
