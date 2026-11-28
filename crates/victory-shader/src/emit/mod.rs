@@ -615,6 +615,17 @@ thread_local! {
     pub(crate) static TEST_ROOT_ADDRESSES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+/// Whether buffer atomics of the ray-tracing structure builder stand between
+/// two UAV fences (`VICTORY_BVH_FENCES=1`, off unless set; victory-nv-lite
+/// 222f0be4, on there).
+///
+/// Part of the translation: `build.rs` hashes `VICTORY_BVH_FENCES` into
+/// [`translation_fingerprint`].
+pub fn builder_fences() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_FENCES").is_some_and(|v| v == "1"))
+}
+
 /// Whether the structure builder's accesses through its root views stay near
 /// them, and a size in a structure's header that cannot be one counts as
 /// none (`VICTORY_BVH_BOUNDS=1`, off unless set; victory-nv-lite 0fcac3ca,
