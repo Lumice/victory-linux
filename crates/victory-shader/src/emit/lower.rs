@@ -5597,7 +5597,14 @@ impl<'a> Lower<'a> {
                 let wave: u32 = if self.x.native.wave64 { 64 } else { 32 };
                 let threads = cs.threads.iter().product::<u32>();
                 let (e, i32t) = (self.s.entry, self.s.t.i32);
-                let flat = self.s.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+                // The console thread `thread_id` relabels, so the wave index
+                // agrees with the thread ids (Slaktarn700/SlaktarnVI).
+                let flat = if self.console_lanes && (self.halves.is_some() || self.twin.is_some()) {
+                    self.s.flags |= flags::WAVE_OPS;
+                    self.console_thread()
+                } else {
+                    self.s.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[])
+                };
                 let w = self.s.m.i32(wave.trailing_zeros());
                 let index = self.s.m.bin(e, Bin::LShr, flat, w);
                 let six = self.s.m.i32(6);
