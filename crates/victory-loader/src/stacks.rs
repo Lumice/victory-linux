@@ -1598,10 +1598,12 @@ mod tests {
     fn parse_process_threads_filters_self_sorts_and_handles_bounds() {
         let mut buf = vec![0u8; PROC_SIZE * 2 + THREAD_SIZE * 4];
         // Process 1: pid 100 (should be skipped).
-        let mut p1 = SYSTEM_PROCESS_INFORMATION::default();
-        p1.NextEntryOffset = (PROC_SIZE + THREAD_SIZE) as u32;
-        p1.NumberOfThreads = 1;
-        p1.UniqueProcessId = 100usize as HANDLE;
+        let p1 = SYSTEM_PROCESS_INFORMATION {
+            NextEntryOffset: (PROC_SIZE + THREAD_SIZE) as u32,
+            NumberOfThreads: 1,
+            UniqueProcessId: 100usize as HANDLE,
+            ..Default::default()
+        };
         // SAFETY: `buf` is large enough for `p1`.
         unsafe {
             buf.as_mut_ptr()
@@ -1611,10 +1613,12 @@ mod tests {
 
         // Process 2: pid 42 with 3 threads: tid 30, tid 10 (self), tid 20.
         let p2_off = PROC_SIZE + THREAD_SIZE;
-        let mut p2 = SYSTEM_PROCESS_INFORMATION::default();
-        p2.NextEntryOffset = 0;
-        p2.NumberOfThreads = 3;
-        p2.UniqueProcessId = 42usize as HANDLE;
+        let p2 = SYSTEM_PROCESS_INFORMATION {
+            NextEntryOffset: 0,
+            NumberOfThreads: 3,
+            UniqueProcessId: 42usize as HANDLE,
+            ..Default::default()
+        };
         // SAFETY: `p2_off + PROC_SIZE <= buf.len()`.
         unsafe {
             buf.as_mut_ptr()
