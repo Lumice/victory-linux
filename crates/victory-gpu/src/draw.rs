@@ -1340,6 +1340,7 @@ impl State {
                 &t.used,
                 &t.host.root_indexed_views,
                 &t.host.half_views,
+                &t.host.uint_views,
                 compute,
                 uav_bindings,
             );
@@ -4214,12 +4215,20 @@ impl State {
     /// `VICTORY_HALF_VIEWS=1`). A table with a 16-bit float or signed buffer
     /// view at one of them is made afresh with that view in the unsigned format
     /// of the same layout (`descriptor::host::half_view`).
+    ///
+    /// `uint`: the table descriptors the shader changes with typed integer
+    /// atomics (`HostShader::uint_views`, under `VICTORY_UINT_ATOMIC_VIEWS=1`).
+    /// A table with an R32_UINT/SINT buffer UAV at one of them is made afresh
+    /// with that view kept in its integer format
+    /// (`descriptor::host::with_integer_views`); the title's own slot keeps
+    /// the R32_FLOAT view every other program is shown.
     pub(crate) fn tables(
         &mut self,
         list: &HostList,
         used: &[UsedResource],
         indexed: &[RootIndexedView],
         half: &[(u8, u32)],
+        uint: &[(u8, u32)],
         compute: bool,
         uav_bindings: Option<&crate::page_writes::BufferWriteBindings>,
     ) -> Vec<(u8, u32)> {
@@ -4255,6 +4264,22 @@ impl State {
                     format,
                     "a shader moves a buffer's 16-bit channels as integers through a view whose values the console converts: they are read and written unconverted"
                 );
+            }
+        }
+        // Integer atomics: the table afresh, with the view in its own format.
+        let integer = |state: &Self, slot: u8, at: u32| -> bool {
+            uint.contains(&(slot, at))
+                && matches!(state.roots_ref(compute).get(usize::from(slot)), Some(&Root::Table(table))
+                    if crate::descriptor::view(table + u64::from(at) * 4)
+                        .is_some_and(|v| crate::descriptor::host::integer_uav(&v)))
+        };
+        for &(slot, at) in uint {
+            if integer(self, slot, at) {
+                if !fresh.contains(&slot) {
+                    fresh.push(slot);
+                }
+            } else {
+                once!(slot, at, "a shader changes a typed buffer with integer atomics through a view that is no R32 integer UAV: shown as the title's slot is");
             }
         }
         // Tables reaching past a host heap smaller than the title's (the
@@ -4322,6 +4347,7 @@ impl State {
             // and the table reaches them even past the range starts in `used`.
             selected.extend(
                 half.iter()
+                    .chain(uint)
                     .filter(|&&(s, _)| s == slot)
                     .map(|&(_, at)| at / 8),
             );
@@ -4350,6 +4376,7 @@ impl State {
                     // SAFETY: a descriptor slot in title memory.
                     unsafe { (at as *const [u32; 3]).read_unaligned() }.hash(&mut h);
                     half.contains(&(slot, k * 8)).hash(&mut h);
+                    uint.contains(&(slot, k * 8)).hash(&mut h);
                 }
                 (table, n, h.finish())
             };
@@ -4454,6 +4481,11 @@ impl State {
                     Some(view) => {
                         match halved(self, slot, k * 8) {
                             Some(shown) => host.make_at(index, &shown),
+                            None if integer(self, slot, k * 8) => {
+                                crate::descriptor::host::with_integer_views(|| {
+                                    host.make_at(index, &view);
+                                });
+                            }
                             None => host.make_at(index, &view),
                         }
                         let kind = used.map(|u| u.kind).or_else(|| {

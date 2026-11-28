@@ -83,6 +83,8 @@ pub(crate) struct Lowered {
     pub root_uavs: Vec<u8>,
     /// See [`super::HostShader::half_views`].
     pub half_views: Vec<(u8, u32)>,
+    /// See [`super::HostShader::uint_views`].
+    pub uint_views: Vec<(u8, u32)>,
     pub user_data: Vec<UserData>,
     pub samplers: Vec<[u32; 4]>,
     /// The wave size the shader requires of the host, if any.
@@ -222,6 +224,9 @@ fn half_shift(width: u32) -> u32 {
 struct Lower<'a> {
     s: Shader,
     x: &'a Parts<'a>,
+    /// The console compiler's descriptor-load table by `s_load` offset
+    /// (`VICTORY_DESC_TABLE=1`, [`super::desc_loads`]).
+    table: HashMap<u32, crate::native::DescLoad>,
     bad: &'a HashMap<Value, Why>,
     lane_fail: HashMap<Value, Why>,
     vals: HashMap<Value, Val>,
@@ -266,6 +271,10 @@ struct Lower<'a> {
     half_views: std::collections::BTreeSet<(u8, u32)>,
     /// [`Self::places_read_as_halves`], found before the code is lowered.
     halves_only: std::collections::BTreeSet<(u8, u32)>,
+    /// Table places the program changes with typed atomics
+    /// ([`super::HostShader::uint_views`], `VICTORY_UINT_ATOMIC_VIEWS=1`):
+    /// every typed access there moves 32-bit integers.
+    uint_places: std::collections::BTreeSet<(u8, u32)>,
     samplers: Vec<[u32; 4]>,
     descriptors: HashMap<(Site, bool), &'a Source>,
     scalar: HashMap<Site, Address>,
@@ -4123,6 +4132,7 @@ impl<'a> Lower<'a> {
         Lower {
             s,
             x,
+            table: super::desc_loads().into_iter().map(|d| (d.offset, d)).collect(),
             bad,
             lane_fail: HashMap::new(),
             vals: HashMap::new(),
@@ -4148,6 +4158,7 @@ impl<'a> Lower<'a> {
             user_reads: BTreeMap::new(),
             half_views: Default::default(),
             halves_only: Default::default(),
+            uint_places: Default::default(),
             samplers: Vec::new(),
             descriptors: x
                 .res
@@ -5288,6 +5299,7 @@ impl<'a> Lower<'a> {
     fn run(mut self) -> Result<Lowered, Stop> {
         let p = self.x.p;
         self.halves_only = self.places_read_as_halves();
+        self.uint_places = self.places_with_typed_atomics();
         let order = crate::ir::reverse_postorder(&p.blocks);
         for (n, &b) in order.iter().enumerate() {
             self.rpo[b] = n;
@@ -5479,6 +5491,7 @@ impl<'a> Lower<'a> {
         let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let half_views = std::mem::take(&mut self.half_views).into_iter().collect();
+        let uint_views = self.uint_places.iter().copied().collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
         #[cfg(test)]
@@ -5498,6 +5511,7 @@ impl<'a> Lower<'a> {
             root_srvs,
             root_uavs,
             half_views,
+            uint_views,
             #[cfg(test)]
             nonuniform_handles,
             #[cfg(test)]
@@ -10215,6 +10229,34 @@ impl<'a> Lower<'a> {
     /// entry describes (a range of several descriptors starts before most
     /// of them). `None` for a descriptor picked at run time, built in the
     /// code or chosen by control flow.
+    /// The table places of typed buffer UAVs (by the compiler's table) that
+    /// the program changes with `buffer_atomic_*`, when
+    /// `VICTORY_UINT_ATOMIC_VIEWS=1`: the host shows their R32 integer views
+    /// there as they are, not as the float ones of the same layout it makes
+    /// everywhere else (`victory-gpu` `descriptor::host::bit_exact_format`).
+    fn places_with_typed_atomics(&self) -> std::collections::BTreeSet<(u8, u32)> {
+        if !super::uint_atomic_views() {
+            return Default::default();
+        }
+        self.x
+            .res
+            .descriptors
+            .iter()
+            .filter(|d| d.role == Role::Resource)
+            .filter(|d| {
+                self.x.p.blocks[d.site.0].insts[d.site.1]
+                    .name()
+                    .starts_with("buffer_atomic_")
+            })
+            .filter(|d| {
+                self.table_entry(&d.source).is_some_and(|t| {
+                    t.class == crate::native::CLASS_UAV && t.kind == crate::native::KIND_TYPED_BUFFER
+                })
+            })
+            .filter_map(|d| self.table_place(&d.source))
+            .collect()
+    }
+
     fn table_place(&self, src: &Source) -> Option<(u8, u32)> {
         let Source::Loaded { load, first } = src else {
             return None;
@@ -10223,6 +10265,18 @@ impl<'a> Lower<'a> {
         let rp = self.x.native.layout.get(a.param)?;
         (rp.root == RootType::Table && a.dynamic.is_none())
             .then(|| (rp.slot, a.offset / 4 + u32::from(*first)))
+    }
+
+    /// The compiler's table entry of the load `src` reads, if it lists it.
+    pub(super) fn table_entry(&self, src: &Source) -> Option<crate::native::DescLoad> {
+        let Source::Loaded { load, .. } = src else {
+            return None;
+        };
+        let inst = self.x.p.blocks.get(load.0)?.insts.get(load.1)?;
+        if !matches!(inst.fields, Fields::Smem { .. }) {
+            return None;
+        }
+        self.table.get(&(inst.machine.offset as u32)).copied()
     }
 
     /// The used-resource entry a descriptor loaded from a table falls in.
@@ -10278,6 +10332,17 @@ impl<'a> Lower<'a> {
                 let key = (self.cur, *load, *first, sampler, props);
                 if let Some(&h) = self.handles.get(&key) {
                     return Ok(h);
+                }
+                if std::env::var_os("VICTORY_DESC_KIND").is_some() {
+                    // The view kind each heap descriptor load gets, for
+                    // checks against the console compiler's own table.
+                    eprintln!(
+                        "DESC-KIND {:#x} sampler={} kind={} uav={}",
+                        self.x.p.blocks[load.0].insts[load.1].machine.offset,
+                        u8::from(sampler),
+                        props.0 & 0xFFF,
+                        u8::from(props.0 & 0x1000 != 0)
+                    );
                 }
                 let index = self.heap_index(*load, *first, sampler)?;
                 // A waterfall loop's load at the first lane's offset reads
@@ -14254,6 +14319,29 @@ impl<'a> Lower<'a> {
             || self
                 .used_kind(src)
                 .is_some_and(|u| u.kind == ResourceType::Uav);
+        // A cube or cube array the code samples as a 2D array (layer = 6 x
+        // index + face, face coordinates in 0..1), by the compiler's table
+        // (`VICTORY_DESC_TABLE=1`): sampled as the cube (array) it is, so the
+        // handle matches the cube view the host keeps in its slot.
+        let cube_layers = (*dim == 5
+            && !*unorm
+            && matches!(
+                name,
+                "image_sample"
+                    | "image_sample_cl"
+                    | "image_sample_lz"
+                    | "image_sample_l"
+                    | "image_sample_b"
+                    | "image_sample_b_cl"
+                    | "image_sample_c"
+                    | "image_sample_c_cl"
+                    | "image_sample_c_lz"
+            ))
+        .then(|| self.table_entry(src))
+        .flatten()
+        .map(|d| d.kind)
+        .filter(|&k| k == crate::native::KIND_CUBE || k == crate::native::KIND_CUBE_ARRAY);
+        let kind = cube_layers.map_or(kind, u32::from);
         let props = (kind | if uav { 0x1000 } else { 0 }, 0x409);
         if let Some(op) = name.strip_prefix("image_atomic_") {
             // GLC returns the old value. DXIL implements subtraction by adding
@@ -14526,7 +14614,24 @@ impl<'a> Lower<'a> {
                 let x = addr_packed(self, coord_base, k)?;
                 *slot = to_float(self, x);
             }
-            if kind == 5 {
+            if cube_layers.is_some() {
+                // The layer rounds to the nearest whole one (even on a tie);
+                // its face is the layer mod 6, the cube the rest.
+                let k = |l: &mut Self, v: f32| l.s.m.f32(v.to_bits());
+                let (one, half, six) = (k(self, 1.0), k(self, 0.5), k(self, 6.0));
+                let layer = self.unary(26, cs[2]);
+                let up = self.s.m.bin(c, Bin::Add, layer, half);
+                let sixths = self.s.m.bin(c, Bin::SDiv, up, six);
+                let cube = self.unary(27, sixths);
+                let whole = self.s.m.bin(c, Bin::Mul, cube, six);
+                let face = self.s.m.bin(c, Bin::Sub, layer, whole);
+                // Face coordinates as a cube sample has them (1..2).
+                let s_ = self.s.m.bin(c, Bin::Add, cs[0], one);
+                let t_ = self.s.m.bin(c, Bin::Add, cs[1], one);
+                let dir = self.cube_direction(s_, t_, face);
+                cs[..3].copy_from_slice(&dir);
+                cs[3] = if kind == 9 { cube } else { fu };
+            } else if kind == 5 {
                 let dir = self.cube_direction(cs[0], cs[1], cs[2]);
                 cs[..3].copy_from_slice(&dir);
             }
@@ -14569,7 +14674,7 @@ impl<'a> Lower<'a> {
                 }
                 return Ok(());
             }
-            let offsets = if kind == 5 {
+            let offsets = if kind == 5 || kind == 9 {
                 0
             } else {
                 (coords - usize::from(kind == 6 || kind == 7)).min(3)
@@ -15135,7 +15240,14 @@ impl<'a> Lower<'a> {
         let place = typed.then(|| self.table_place(src)).flatten().filter(|p| {
             self.halves_only.contains(p) && (d16 || self.format_load_read_as_halves(inst))
         });
-        let halves = place.is_some();
+        // A typed access at a place shown as a 32-bit integer view (see
+        // `uint_places`) moves integers too: i32 loads and stores, unconverted.
+        let uint_place = typed
+            && !d16
+            && self
+                .table_place(src)
+                .is_some_and(|p| self.uint_places.contains(&p));
+        let halves = place.is_some() || uint_place;
         if let Some(place) = place {
             self.half_views.insert(place);
         }
@@ -15147,6 +15259,25 @@ impl<'a> Lower<'a> {
         if let Some(x) = extra {
             off = self.s.m.bin(c, Bin::Add, off, x);
         }
+        // An atomic on a typed buffer UAV (`RWBuffer<uint>`) by the compiler's
+        // table (`VICTORY_DESC_TABLE=1`): the host keeps the title's typed
+        // view in that slot, so a raw or structured access would read a
+        // descriptor of another type. Its element: the index plus the byte
+        // offset in dwords (typed atomics are on 32-bit single-channel
+        // formats, whose elements are 4 bytes).
+        let typed_atomic = (atomic.is_some()
+            && !typed
+            && self.table_entry(src).is_some_and(|d| {
+                d.class == crate::native::CLASS_UAV && d.kind == crate::native::KIND_TYPED_BUFFER
+            }))
+        .then(|| {
+            let two = self.s.m.i32(2);
+            let dwords = self.s.m.bin(c, Bin::LShr, off, two);
+            match index {
+                Some(i) => self.s.m.bin(c, Bin::Add, i, dwords),
+                None => dwords,
+            }
+        });
         // A buffer the program picks from the view heap by an index it
         // computes: no used-resource entry gives its stride, the host's
         // table by heap slot does; the access becomes a raw one at the
@@ -15310,21 +15441,26 @@ impl<'a> Lower<'a> {
         if let Some(op) = atomic {
             let d = data.as_ref().ok_or("buffer atomic data")?;
             let vals = self.vgprs(inst, d, if op == u32::MAX { 2 } else { 1 })?;
-            let (h, coords) = match index {
-                // A raw buffer (stride 1) read by index: the index is the byte.
-                Some(index) if used.is_some_and(|u| u.stride == 1) => {
-                    let byte = self.s.m.bin(c, Bin::Add, index, off);
-                    (self.handle(site, src, false, (11 | u, 0))?, [byte, iu, iu])
-                }
-                Some(index) => {
-                    let stride = used.map_or(0, |u| u.stride);
-                    if stride < 4 || !stride.is_multiple_of(4) {
-                        return Err("a structured buffer of unknown stride");
+            // One uint32 per element of a typed view (see `typed_atomic`).
+            let (h, coords) = if let Some(element) = typed_atomic {
+                (self.handle(site, src, false, (10 | 0x1000, 0x105))?, [element, iu, iu])
+            } else {
+                match index {
+                    // A raw buffer (stride 1) read by index: the index is the byte.
+                    Some(index) if used.is_some_and(|u| u.stride == 1) => {
+                        let byte = self.s.m.bin(c, Bin::Add, index, off);
+                        (self.handle(site, src, false, (11 | u, 0))?, [byte, iu, iu])
                     }
-                    let h = self.handle(site, src, false, (12 | u, stride))?;
-                    (h, [index, off, iu])
+                    Some(index) => {
+                        let stride = used.map_or(0, |u| u.stride);
+                        if stride < 4 || !stride.is_multiple_of(4) {
+                            return Err("a structured buffer of unknown stride");
+                        }
+                        let h = self.handle(site, src, false, (12 | u, stride))?;
+                        (h, [index, off, iu])
+                    }
+                    None => (self.handle(site, src, false, (11 | u, 0))?, [off, iu, iu]),
                 }
-                None => (self.handle(site, src, false, (11 | u, 0))?, [off, iu, iu]),
             };
             let Operand::Vector { reg, .. } = *d else {
                 return Err("buffer atomic data");

@@ -894,6 +894,27 @@ pub(crate) fn half_view(view: &View) -> Option<View> {
     }
 }
 
+/// Whether `view` is a typed buffer UAV in a 32-bit single-channel integer
+/// format (R32_UINT, R32_SINT): the views a shader that changes them with
+/// typed integer atomics needs kept in their format
+/// (`victory_shader::emit::HostShader::uint_views`; the host otherwise makes
+/// them R32_FLOAT, `descriptor::host::bit_exact_format`).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn integer_uav(view: &View) -> bool {
+    const BUFFER: u32 = 1;
+    const R32_UINT: u32 = 42;
+    const R32_SINT: u32 = 43;
+    match view {
+        View::Unordered(_, _, Some(desc)) => {
+            desc[1] == BUFFER && matches!(desc[0], R32_UINT | R32_SINT)
+        }
+        View::Placed(true, resource, desc) => {
+            resource[0] == BUFFER && desc[1] == BUFFER && matches!(desc[0], R32_UINT | R32_SINT)
+        }
+        _ => false,
+    }
+}
+
 /// The format of `view`, a buffer view through which a shader moves
 /// 16-bit channels as unsigned integers
 /// (`victory_shader::emit::HostShader::half_views`), if those integers
@@ -2147,6 +2168,25 @@ mod tests {
         assert_eq!(half_view(&View::Unordered(7, 0, Some(words(10, 4)))), None);
         assert_eq!(half_view(&View::Shader(7, None)), None);
         assert_eq!(half_view(&View::Constant(0x1000, 256)), None);
+    }
+
+    #[test]
+    fn integer_uavs_are_r32_integer_buffer_uavs() {
+        const BUFFER: u32 = 1;
+        let words = |format: u32, dimension: u32| [format, dimension, 5768, 0, 0, 0, 64, 0, 0, 0];
+        assert!(integer_uav(&View::Unordered(7, 0, Some(words(42, BUFFER)))));
+        assert!(integer_uav(&View::Unordered(7, 0, Some(words(43, BUFFER)))));
+        // Float, wider and texture views, and shader (read-only) views: no.
+        assert!(!integer_uav(&View::Unordered(7, 0, Some(words(41, BUFFER)))));
+        assert!(!integer_uav(&View::Unordered(7, 0, Some(words(53, BUFFER)))));
+        assert!(!integer_uav(&View::Unordered(7, 0, Some(words(42, 4)))));
+        assert!(!integer_uav(&View::Shader(7, Some(words(42, BUFFER)))));
+        assert!(!integer_uav(&View::Unordered(7, 0, None)));
+        let mut placed = [0u32; 16];
+        placed[..10].copy_from_slice(&words(42, BUFFER));
+        let memory = [BUFFER, 0, 0, 0, 512, 0, 1, 0x1_0001, 0, 1, 0, 1, 0, 0];
+        assert!(integer_uav(&View::Placed(true, memory, placed)));
+        assert!(!integer_uav(&View::Placed(false, memory, placed)));
     }
 
     #[test]

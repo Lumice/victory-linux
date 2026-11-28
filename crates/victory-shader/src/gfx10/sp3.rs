@@ -522,14 +522,17 @@ fn valu(name: &str, v: &Valu, encoding: Encoding) -> String {
                     s = format!("-{s}");
                 }
             } else {
-                if bit(v.neg, i) && bit(v.neg_hi, i) {
-                    s = format!("-{s}");
-                }
+                // The halves high lane first: `sel_lo_hi` feeds the high
+                // lane the low half and the low lane the high half (swapped).
+                // The sign goes outside, as in `-sel_lo(s2)`.
                 match (bit(v.opsel, i), bit(v.opsel_hi, i)) {
                     (false, true) => {}
                     (false, false) => s = format!("sel_lo({s})"),
                     (true, true) => s = format!("sel_hi({s})"),
-                    (true, false) => s = format!("sel_hi_lo({s})"),
+                    (true, false) => s = format!("sel_lo_hi({s})"),
+                }
+                if bit(v.neg, i) && bit(v.neg_hi, i) {
+                    s = format!("-{s}");
                 }
             }
         } else {
@@ -743,6 +746,19 @@ mod tests {
         assert_eq!(
             one(&[0xCC20_0C01, 0x2C10_0702], true),
             "v_fma_mix_f32 v1, -sel_hi(v2), s3, abs(v4)"
+        );
+        // VOP3P, hand-encoded: v_pk_add_f16 v5, v7, s9 with src1 read from
+        // its low half in both lanes (op_sel 0, op_sel_hi 0) and negated in
+        // both (neg 1, neg_hi 1).
+        assert_eq!(
+            one(&[0xCC0F_0205, 0x4800_1307], false),
+            "v_pk_add_f16 v5, v7, -sel_lo(s9)"
+        );
+        // v_pk_lshrrev_b16 v3, 4, v6 with src0's halves swapped (op_sel 1,
+        // op_sel_hi 0) and src1 from its low half in both lanes.
+        assert_eq!(
+            one(&[0xCC05_0803, 0x0002_0C84], false),
+            "v_pk_lshrrev_b16 v3, sel_lo_hi(4), sel_lo(v6)"
         );
     }
 

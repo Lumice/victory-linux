@@ -3526,7 +3526,7 @@ fn srv_desc(words: &[u32; 10]) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
     }
 }
 
-pub(crate) use super::{half_inexact, half_view};
+pub(crate) use super::{half_inexact, half_view, integer_uav};
 
 /// Bound dynamic raw views to their host buffer (`VICTORY_RAW_VIEW_CLAMP=1`,
 /// opt-in and off by default; ported from victory-nvidia `aec85efb` / fxceless
@@ -3589,6 +3589,23 @@ fn uav_desc(words: &[u32; 10]) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
     }
 }
 
+thread_local! {
+    /// [`with_integer_views`] is running on this thread.
+    static INTEGER_VIEWS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` (which makes views) with typed buffer views in 32-bit integer
+/// formats kept in them, not made in the float format of the same layout
+/// ([`bit_exact_format`]): for the table slots of a draw whose shader changes
+/// them with typed integer atomics (`HostShader::uint_views`,
+/// `VICTORY_UINT_ATOMIC_VIEWS=1`), which a float view cannot serve.
+pub(crate) fn with_integer_views<R>(f: impl FnOnce() -> R) -> R {
+    let prev = INTEGER_VIEWS.replace(true);
+    let r = f();
+    INTEGER_VIEWS.set(prev);
+    r
+}
+
 /// The format the host makes a typed buffer view in. Translated shaders
 /// declare every typed buffer load and store as 32-bit float
 /// (`victory_shader` `emit/lower.rs`), and a view in a 32-bit integer format
@@ -3599,6 +3616,11 @@ fn uav_desc(words: &[u32; 10]) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
 /// shader declares. (The meshlet culling programs append packed meshlet
 /// numbers to an `R32_UINT` list this way.)
 fn bit_exact_format(format: DXGI_FORMAT) -> DXGI_FORMAT {
+    // Kept as it is where a shader changes the view with integer atomics
+    // (`with_integer_views`).
+    if INTEGER_VIEWS.get() {
+        return format;
+    }
     match format {
         DXGI_FORMAT_R32G32B32A32_UINT | DXGI_FORMAT_R32G32B32A32_SINT => {
             DXGI_FORMAT_R32G32B32A32_FLOAT

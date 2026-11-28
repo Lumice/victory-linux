@@ -142,6 +142,7 @@ fn lowered_on(
         root_uavs: lowered.root_uavs,
         root_indexed_views: res.root_indexed_views,
         half_views: lowered.half_views,
+        uint_views: lowered.uint_views,
     })
 }
 
