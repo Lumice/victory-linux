@@ -123,7 +123,7 @@ pub use sampler::StaticSampler;
 pub use lower::set_host_max_wave;
 pub use rect::rect_list_gs;
 pub use shader::{
-    LAUNCH_SPACE, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY,
+    LAUNCH_SPACE, MEMORY_FAULTS, MEMORY_NOTES, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY,
     SLOT_STRIDES, SLOT_STRIDES_COUNT, USER_DATA_SPACE, USER_DISPATCH_SPREAD, USER_MEMORY_BASE,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, mesh_payload_bytes, set_view_heap_limit, view_heap_limit,
 };
@@ -566,6 +566,30 @@ pub fn shader_cond_faults() -> bool {
     *ON.get_or_init(|| {
         std::env::var_os("VICTORY_SHADER_COND_FAULTS").is_some_and(|v| v == "1")
     })
+}
+
+/// Stores and atomics through raw title addresses also set their 64 KiB
+/// page's written flag after the fault notes (`MEMORY_NOTES`;
+/// `VICTORY_MEMORY_NAMED=1`, off unless set; fxceless 9a9091d1). The host
+/// (`victory_gpu::memory::named`) reads the same switch: it then declares
+/// written and pulls back only those pages, and sizes the notes buffer for
+/// the flags.
+///
+/// Part of the translation: `build.rs` hashes `VICTORY_MEMORY_NAMED` into
+/// [`translation_fingerprint`].
+pub fn memory_notes() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_MEMORY_NOTES.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MEMORY_NAMED").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests' override of [`memory_notes`].
+    pub(crate) static TEST_MEMORY_NOTES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]

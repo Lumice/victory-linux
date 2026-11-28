@@ -6030,7 +6030,14 @@ impl<'a> Lower<'a> {
     /// it and the byte in that view. A page without a copy reads zeros
     /// (and drops writes) through the null view at the first slot, and its
     /// number is left for the host, for lanes that run (`guard`).
-    fn memory(&mut self, lo: V, hi: V, guard: Option<V>) -> (V, V) {
+    ///
+    /// `store`: the access writes (a store or an atomic): with
+    /// `VICTORY_MEMORY_NAMED=1` ([`super::memory_notes`]) the page's flag in
+    /// the written-page area after the fault notes is set to 1 (lanes that
+    /// do not run set the sink, dword 0), so the host copies back only the
+    /// pages shaders wrote (`victory_gpu::memory`; runs 371-374 compared
+    /// whole copies and froze the title's main loop).
+    fn memory(&mut self, lo: V, hi: V, guard: Option<V>, store: bool) -> (V, V) {
         use super::shader::{MEMORY_FAULTS, MEMORY_PAGES, SLOT_FAULTS, SLOT_MEMORY, USER_MEMORY_BASE};
         let c = self.cur;
         let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
@@ -6071,6 +6078,24 @@ impl<'a> Lower<'a> {
         let faults = self.s.root_uav_handle(SLOT_FAULTS);
         let void = self.s.t.void;
         let mask = self.s.m.i8(1);
+        if store && super::memory_notes() {
+            let (one, k2) = (k(self, 1), k(self, 2));
+            let first = k(self, MEMORY_FAULTS);
+            let flag = self.s.m.bin(c, Bin::Add, page, first);
+            let flag = self.s.m.bin(c, Bin::Shl, flag, k2);
+            let flag = match guard {
+                Some(g) => self.s.m.select(c, g, flag, zero),
+                None => flag,
+            };
+            self.s.op(
+                c,
+                "rawBufferStore.i32",
+                Attr::NoUnwind,
+                void,
+                140,
+                &[faults, flag, iu, one, iu, iu, iu, mask, align],
+            );
+        }
         if super::shader_cond_faults() {
             // Compute the resident handle & byte offset in `c` before splitting
             // so CSE can share them across accesses, then run the modulo and
@@ -6170,7 +6195,7 @@ impl<'a> Lower<'a> {
             let Some(Operand::Vector { reg, .. }) = *dst else {
                 return Err("a global load result");
             };
-            let (h, byte) = self.memory(lo, hi, guard);
+            let (h, byte) = self.memory(lo, hi, guard, false);
             let c = self.cur;
             let mask = self.s.m.i8((1u8 << n) - 1);
             let r = self.s.op(
@@ -6192,7 +6217,7 @@ impl<'a> Lower<'a> {
             let n = count(rest)?;
             let d = data.as_ref().ok_or("global store data")?;
             let vals = self.vgprs(inst, d, n)?;
-            let (h, byte) = self.memory(lo, hi, guard);
+            let (h, byte) = self.memory(lo, hi, guard, true);
             let mut args = vec![h, byte, iu];
             args.extend(&vals);
             args.resize(3 + 4, iu);
@@ -6219,7 +6244,7 @@ impl<'a> Lower<'a> {
             Some(x) => self.i32_of(x)?,
             None => self.s.m.i32(0),
         };
-        let (h, byte) = self.memory(lo, hi, guard);
+        let (h, byte) = self.memory(lo, hi, guard, true);
         let c = self.cur;
         // DXIL's atomic operations: add 0, and 1, or 2, xor 3, signed
         // minimum 4 and maximum 5, unsigned 6 and 7, exchange 8.
@@ -6354,7 +6379,7 @@ impl<'a> Lower<'a> {
         for first in (0..count).step_by(4) {
             let n = (count - first).min(4);
             let (lo, hi) = self.address_plus(lo, hi, offset + 4 * i32::from(first));
-            let (h, byte) = self.memory(lo, hi, None);
+            let (h, byte) = self.memory(lo, hi, None, false);
             let c = self.cur;
             let mask = self.s.m.i8((1u8 << n) - 1);
             let r = self.s.op(
