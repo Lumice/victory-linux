@@ -11,16 +11,18 @@ as `ge-meeyao-next8-walk-r1` and the verdicts come from the maintainer's
 local test harness and run log, which are not part of this repository.
 
 **A fresh clone should build `main`**, the default branch. It always points at
-the current base, now `linux/3484a425-next8` (see below), and moves forward
+the current base, now `linux/3484a425-next12` (see below), and moves forward
 when a new base is promoted.
 
 ## 1. Current base — build this
 
-- `linux/3484a425-next8` @ `13c1bac4` — base meeyao/3484a425 — 121 commits — exe `c001b5a86310` — **CURRENT BASE**: best run `ge-meeyao-next8-walk-r1` static **11.25** / moving **11.17** true fps, 1% low 8.20/6.25, 0 crashes, VRAM peak 8,624/12,227 MiB, walked cell → corridor → Social Room by ~585 s (2026-11-28). Open: dark social-room floor (texture path), yard-veil flicker. Top: merge ambient2 into next8 (partialfix + full ambient bundle); stop the partial-texture re-upload churn; +118 more.
+- `linux/3484a425-next12` — base meeyao/3484a425 — next11 + `linux/3484a425-fullscreen` @ `b04e360c` (opt-in `VICTORY_FULLSCREEN`, `VICTORY_MOUSE_WARP=0`, mouse let go on deactivation) + `linux/3484a425-slakport` @ `bb5d3e52` (SlaktarnVI translator fixes; its four opt-in switches stay off, `VICTORY_LIVE_QUADS` breaks 166 alpha-clip shaders) + clippy fixes — runtime code `53967c28` — exe `5fbda4030702` — **CURRENT BASE**, confirming runs in progress. Its parts measured on next11: fullscreen and mouse look in `ge-meeyao-fullscreen2-walk-r2` (works; fps lower in the nested test display), slakport without its switches in `ge-meeyao-slakport-walk-r1` (14.03/13.23, picture parity).
+- `linux/3484a425-next11` @ `eed7f08d` — next10 + snapfix + bc7cmp + rt1 (off) + poolpatch2 (opt-in pool patches) — exe `f80d1f7fdf50` — previous base: 12 GB preset `ge-meeyao-next11-q12-r1` **13.66/13.20** at native 1920×1080, VRAM peak 9,533 MiB; `ge-meeyao-next11-walk-r1` **13.72/13.14** at 1280×720, VRAM peak 8,759 MiB; 0 crashes, walked to the Social Room (2026-11-28).
+- `linux/3484a425-next8` @ `13c1bac4` — 121 commits — exe `c001b5a86310` — older base: `ge-meeyao-next8-walk-r1` static 11.25 / moving 11.17 true fps, 0 crashes (2026-11-28).
 
 ## 2. Integration candidates (next bases, in order)
 
-- `linux/3484a425-next10` @ `4461a428` — meeyao/3484a425 — next9 + G1 VRAM placement (`linux/3484a425-vram`) — exe `6d7ca9e7c0c2` — **NOT YET TESTED**: built, victory-gpu unit tests pass; no game run yet.
+- `linux/3484a425-next10` @ `4461a428` — meeyao/3484a425 — next9 + G1 VRAM placement (`linux/3484a425-vram`) — exe `6d7ca9e7c0c2` — superseded by next11: warm run 13.11 static / 12.70 moving true fps, 0 crashes.
 - `linux/3484a425-next9` @ `02c738cd` — meeyao/3484a425 — 130 commits — exe `74e705b3738b` — **KEEP, next base candidate**: next8 + razda + tuxports + hairfix. `ge-meeyao-next9-walk-r3` (warm) 11.56/11.23 true fps; `ge-meeyao-next9-walk-r1` (cold) 11.48/11.25; `ge-meeyao-next9-cold-r2` (fresh cache) 11.34/10.47; 0 crashes in 3 runs (2026-11-28).
 - `linux/3484a425-next7` @ `5b666b28` — meeyao/3484a425 — 110 commits — exe `957731980a4f` — keep / base candidate: `ge-meeyao-next7-walk-r1` 10.85/10.78 true fps, 0 crashes, next6 black-wall regression fixed.
 - `linux/3484a425-next6` @ `e4e83717` — meeyao/3484a425 — 102 commits — exe `ed2964879eab` — **do not promote**: blotchy black corridor/Social-Room walls in `ge-meeyao-next6-walk-r1` (10.81/10.41, host-loaded).

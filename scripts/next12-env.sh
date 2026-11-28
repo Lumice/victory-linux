@@ -1,24 +1,39 @@
-# Runtime settings for branch linux/3484a425-next8, as used for the
-# measurements in README.md. Source it with exporting turned on:
+# Runtime settings for branch linux/3484a425-next12: the recommended
+# 12 GB preset (native 1920x1080 internal on Series S), as used for the
+# measurements in README.md. Source it from the repository root with
+# exporting turned on:
 #
-#   set -a; . ./scripts/next8-env.sh; set +a
+#   set -a; . ./scripts/next12-env.sh; set +a
 #
+# For cards with less VRAM, source scripts/next12-env-8gb.sh instead.
 # Pass `--console series-s` to victory.exe as well (see README.md, Run).
 # The maintainer's diagnostics (frame logs, stall dumps, GPU meters, MangoHud)
 # and test-harness keys are left out. Most VICTORY_* switches here are off by
 # default in the code; the comments name what each group does.
+#
+# Fullscreen and mouse are off here; see README.md, Fullscreen, mouse and
+# controls. To turn them on, add for example:
+#   VICTORY_FULLSCREEN=1
+#   VICTORY_MOUSE=1
+#   VICTORY_MOUSE_WARP=0
 
 # Wine DLLs: vkd3d-proton, DXVK and Microsoft's d3dcompiler_47.dll.
 WINEDLLOVERRIDES='d3d12=n;d3d12core=n;dxgi=n;d3d11=n;d3dcompiler_47=n'
 VKD3D_CONFIG='descriptor_heap,pipeline_library_app_cache'
 VKD3D_DISABLE_EXTENSIONS='VK_NV_raw_access_chains'
 
-# Internal 3D resolution: 0.667 = 1280x720 on Series S. 1.0 runs out of the
-# game's memory pool (see README.md, Known issues).
-VICTORY_RENDER_SCALE=0.667
+# Internal 3D resolution: 1.0 = 1920x1080 on Series S. The game's fixed
+# Series S memory pools are too small for that, so two loader patches
+# enlarge them: pool[2] from 1,277 to 2,048 MiB and the transient render
+# target heap from 4,752 to 11,360 pages of 64 KiB.
+VICTORY_RENDER_SCALE=1.0
+VICTORY_TITLE_POOL_PATCH=1
+VICTORY_SERIES_S_POOL2_MB=2048
+VICTORY_SERIES_S_RT_PAGES=11360
 
-# From upstream's 8 GB preset (the tested settings; 12 GB presets are in
-# testing). Leave VICTORY_RESOLUTION unset on this branch.
+# Runtime switches from upstream's 8 GB preset, kept in both presets.
+# TEXTURE_DROP_MIPS=2 drops the two largest mip levels; 0 (full-size
+# textures) has not been measured yet. Leave VICTORY_RESOLUTION unset.
 VICTORY_TEXTURE_DROP_MIPS=2
 VICTORY_ASYNC_SUBMIT=1
 VICTORY_QUEUE2=1
@@ -136,3 +151,14 @@ VICTORY_PLACE_RETRY_FRAMES=60
 VICTORY_BAKE_SOURCES=1
 VICTORY_SWEEP_FREE_MB=1024
 VICTORY_VRAM_IDLE_MS=30000
+
+# CPU-side submission cuts, more shader translator fixes, and windows of
+# game memory kept in VRAM (512 MB cap, at most 192 MB for plain buffers).
+VICTORY_OWN_SKIP_HEAP_SYNC=1
+VICTORY_BURY_ASYNC=1
+VICTORY_SWEEP_ASYNC=1
+VICTORY_SHADER_DERIV_QUADS=1
+VICTORY_PAIRED_LDS_SYNC=1
+VICTORY_WRITELANE_ALL=1
+VICTORY_CARD_WINDOWS_MB=512
+VICTORY_CARD_WINDOWS_PLAIN_MB=192

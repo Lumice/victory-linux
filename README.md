@@ -19,22 +19,27 @@ Licensed GPL-3.0, the same as upstream ([LICENSE](LICENSE)).
 ## Current state (2026-11-28)
 
 Branch to build: `main`, the default branch. It always points at the current
-recommended build, now [`linux/3484a425-next8`](BRANCHES.md).
-Its runtime code is at `13c1bac4`; later commits change only docs. Measured
-in local test run `ge-meeyao-next8-walk-r1` (600 s, Series S, 1280×720
-internal with `VICTORY_RENDER_SCALE=0.667`, patched GE-Proton11-14
-wineserver). Run ids are the maintainer's local test-run ids; the logs are
-not part of this repo.
+recommended build, now [`linux/3484a425-next12`](BRANCHES.md).
+next12 is next11 plus opt-in borderless fullscreen and mouse look, and
+shader translator fixes ported from SlaktarnVI. The numbers below were
+measured on next11 in local test runs (600 s, Series S, RTX 5070 12 GB,
+patched GE-Proton11-14 wineserver); next12's own confirming runs are in
+progress. Run ids are the maintainer's local test-run ids; the logs are not
+part of this repo.
 
-| | |
-|---|---|
-| Frame rate | 11.25 fps standing, 11.17 fps walking (1% low 8.20 / 6.25) |
-| Crashes | 0 (the run ended at its time limit) |
-| Furthest point | Account Picker → intro movie → player control in the cell → corridor → Social Room (~580 s) |
-| VRAM | peak 8,624 MiB (median 8,206) of 12,227 MiB |
+| | 12 GB preset (recommended) | 8 GB preset |
+|---|---|---|
+| Internal resolution | 1920×1080 (`VICTORY_RENDER_SCALE=1.0` + pool patches) | 1280×720 (`VICTORY_RENDER_SCALE=0.667`) |
+| Frame rate | 13.66 fps standing, 13.20 walking (1% low 10.08 / 4.68) | 13.72 fps standing, 13.14 walking (1% low 10.44 / 5.24) |
+| VRAM | peak 9,533 MiB of 12,227 | peak 8,759 MiB of 12,227 |
+| Test run | `ge-meeyao-next11-q12-r1` | `ge-meeyao-next11-walk-r1` |
 
-`linux/3484a425-next9` and `linux/3484a425-next10` are candidates under test;
-see [BRANCHES.md](BRANCHES.md). next10 has not been measured yet.
+Both runs: 0 crashes (each ended at its time limit), and the player walked
+from the cell through the corridor to the Social Room (~580 s). Native
+1080p costs no frame rate on this card: the GPU is about 36-52 % busy, so
+the limit is on the CPU side. The picture is lit and textured, with no
+black surfaces on the walk; what is still wrong is under
+[Known issues](#known-issues).
 
 ## Requirements
 
@@ -110,7 +115,7 @@ export STEAM_COMPAT_DATA_PATH="$HOME/.local/share/victory/compat"
 export STEAM_COMPAT_CLIENT_INSTALL_PATH="$HOME/.steam/steam"
 
 set -a
-. ./scripts/next8-env.sh        # this branch's settings, see below
+. ./scripts/next12-env.sh       # 12 GB preset; next12-env-8gb.sh for smaller cards
 set +a
 
 "$PROTON/proton" run "$HOME/victory-bin/victory.exe" \
@@ -122,17 +127,27 @@ minutes. Later launches reuse the cache.
 
 ### Settings
 
-[scripts/next8-env.sh](scripts/next8-env.sh) holds the runtime switches used
-for the measurements above, without the maintainer's diagnostics. The ones
-you are most likely to change:
+There are two presets. Source one of them from the repository root, as in
+the example above:
+
+| Script | For | Internal resolution |
+|---|---|---|
+| [scripts/next12-env.sh](scripts/next12-env.sh) | 12 GB cards (recommended) | 1920×1080 |
+| [scripts/next12-env-8gb.sh](scripts/next12-env-8gb.sh) | cards with less VRAM | 1280×720 |
+
+They hold the runtime switches used for the measurements above, without the
+maintainer's diagnostics. The 8 GB script reads the 12 GB one and then
+changes only the resolution and the pool patches. The switches you are most
+likely to change:
 
 | Variable | Meaning |
 |---|---|
 | `WINEDLLOVERRIDES=d3d12=n;d3d12core=n;dxgi=n;d3d11=n;d3dcompiler_47=n` | Use vkd3d-proton, DXVK and Microsoft's `d3dcompiler_47.dll` instead of Wine's built-in DLLs. |
 | `VKD3D_CONFIG=descriptor_heap,pipeline_library_app_cache` | vkd3d-proton options the runtime needs; the second keeps pipelines across runs. |
 | `VKD3D_DISABLE_EXTENSIONS=VK_NV_raw_access_chains` | Turns off one NVIDIA Vulkan extension in vkd3d-proton, as upstream does. |
-| `VICTORY_RENDER_SCALE=0.667` | Internal 3D resolution as a fraction of the output; 0.667 is 1280×720 on Series S. |
-| `VICTORY_TEXTURE_DROP_MIPS=2` | Drops the two largest mip levels to save VRAM. Part of the 8 GB-friendly settings; set it to 0 for full-resolution textures on a 12 GB card (not yet measured). |
+| `VICTORY_RENDER_SCALE` | Internal 3D resolution as a fraction of the output: 1.0 is 1920×1080 on Series S (12 GB preset), 0.667 is 1280×720 (8 GB preset). |
+| `VICTORY_TITLE_POOL_PATCH=1`, `VICTORY_SERIES_S_POOL2_MB=2048`, `VICTORY_SERIES_S_RT_PAGES=11360` | Enlarge two of the game's fixed Series S memory pools so that render scale 1.0 fits. Without them, 1.0 stops when a pool runs out. The 8 GB preset leaves them off. |
+| `VICTORY_TEXTURE_DROP_MIPS=2` | Drops the two largest mip levels to save VRAM. Both presets use 2; 0 (full-size textures) has not been measured yet. |
 | `VICTORY_NO_WATCHDOG=1` | Turns off the game's 30-second GPU watchdog, which fires during slow loading. |
 
 `--console series-s` makes the game see an Xbox Series S. All measurements
@@ -140,11 +155,51 @@ above use it. Without the flag the game sees a Series X.
 
 ### VRAM
 
-The settings in `scripts/next8-env.sh` are the tested ones. They come from
-upstream's 8 GB preset (internal 1280×720, two mip levels dropped), but the
-measured peak was 8,624 MiB, so a real 8 GB card is not guaranteed to fit.
-Higher-quality settings for 12 GB cards (render scale 1.0, full textures) are
-being tested. The 8 GB-oriented settings will stay as a separate preset.
+The 12 GB preset peaked at 9,533 MiB and left at least 2.2 GiB free on a
+12 GB card. The 8 GB preset peaked at 8,759 MiB, so a real 8 GB card is
+not guaranteed to fit; it is the smaller of the two, not a tested 8 GB
+setup. Only the RTX 5070 has been tested.
+
+### Fullscreen, mouse and controls
+
+Fullscreen and the mouse are off by default. Add these to your environment
+(or to a copy of the preset script) to turn them on:
+
+| Variable | Meaning |
+|---|---|
+| `VICTORY_FULLSCREEN=1` | Borderless fullscreen on the monitor the window opens on. The game keeps its own frame size and the picture is stretched to the screen. **Alt+Enter** switches between fullscreen and a window. |
+| `VICTORY_MOUSE=1` | Mouse look and the PC keyboard layout (below). Click into the picture to capture the pointer; hold **Alt** or switch to another window to let it go. That first click is not passed to the game. |
+| `VICTORY_MOUSE_WARP=0` | Read mouse moves without putting the pointer back in the middle of the window each time. Use it when the game runs on a nested X server (for example Xephyr), where a pointer put back jumps out again and every move reads as a large one. The pointer is then not held inside the window, so turning stops at the screen's edge: use it together with `VICTORY_FULLSCREEN=1`. |
+| `VICTORY_MOUSE_SENS=1` | Mouse look speed; 2 turns twice as fast. |
+| `VICTORY_MOUSE_INVERT=1` | Inverts up and down. |
+| `VICTORY_MOUSE_DEADZONE=0.2` | Where the stand-in stick starts (0 to 0.9), so that even a slow mouse move turns the camera; the game ignores a stick pushed less. |
+
+An Xbox-compatible gamepad works as usual (through XInput). Without one,
+the keyboard drives a stand-in gamepad. The table lists the gamepad input
+each key gives; what that input does depends on the game's own controls.
+
+| Gamepad input | Classic layout (default) | PC layout (`VICTORY_MOUSE=1`) |
+|---|---|---|
+| Left stick (move) | W A S D | W A S D |
+| Right stick (camera) | I J K L | Mouse |
+| Left trigger | Z | Right mouse button |
+| Right trigger | C | Left mouse button |
+| A | Enter | Enter, left Shift |
+| B | Backspace | Backspace, R |
+| X | X | Space |
+| Y | Y | F |
+| Left bumper | Q | Tab |
+| Right bumper | E | Q |
+| Left stick click | F | left Ctrl |
+| Right stick click | H | C, right Ctrl, middle mouse button |
+| D-pad | arrow keys | arrow keys (E is also right) |
+| Menu | Esc | Esc |
+| View | Tab | V |
+
+In the PC layout, **Caps Lock** turns the driving keys on and off, because
+the runtime cannot tell when you are in a vehicle: W and S become the right
+and left trigger (accelerate and brake) and Space becomes the right bumper
+(handbrake). Press it again on foot.
 
 ### Optional: patched wineserver
 
@@ -155,14 +210,22 @@ slower.
 
 ## Known issues
 
-- About 11-12 fps at 1280×720 internal on an RTX 5070.
-- The Social Room floor is too dark.
+- About 13-14 fps on an RTX 5070, at 1280×720 and at native 1920×1080
+  alike: the limit is on the CPU side, not the card.
+- The frame rate drops for a moment when the camera turns fast or the player
+  enters a new area (1% lows of about 5 fps while walking).
 - A veil in the yard flickers.
-- Series S at `VICTORY_RENDER_SCALE=1.0` stops when the game's fixed memory
-  pool runs out. An opt-in pool patch is on branch
-  `linux/3484a425-poolpatch`; it has not been tested yet.
+- Ray tracing is off. The game's ray-traced passes are skipped
+  (`VICTORY_BVH_NO_HIT=1` and the deny list in the presets); a port of
+  upstream's ray tracing is included but switched off while it is work in
+  progress.
+- In our fullscreen test runs the frame rate was lower (about 11 fps). The
+  test harness runs the game on a nested display and captures every frame,
+  which may cause it; this is not yet confirmed on a normal desktop.
 - Rarely, a race inside the game crashes it during the prologue, at the first
   3D frame (~70 s). Start again if it happens.
+- For cards with less than 12 GB, use the 8 GB preset; it is not confirmed
+  to fit in 8 GB.
 
 ## More documentation
 
