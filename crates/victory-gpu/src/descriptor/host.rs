@@ -2751,11 +2751,22 @@ impl HostHeap {
         stale
     }
 
+    /// The identity a list stores with the dynamic slots it took from this
+    /// heap ([`HostHeap::release`]).
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
     /// Gives back `n` dynamic slots from `first` (an index [`dynamic`]
-    /// returned).
+    /// returned) when they came from this heap: a title heap's address
+    /// reused by another heap must not get slots it never handed out (from
+    /// Vice-Tay #53, cwWwWwW 3fe4811 and TaynanGT 5307ba7).
     ///
     /// [`dynamic`]: HostHeap::dynamic
-    pub(crate) fn release(&self, first: u32, n: u32) {
+    pub(crate) fn release(&self, id: u64, first: u32, n: u32) {
+        if id != self.id {
+            return;
+        }
         let Some(at) = first.checked_sub(self.count) else {
             return;
         };
@@ -4977,6 +4988,25 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn dynamic_slots_are_given_back_only_to_the_heap_that_took_them() {
+        let Some(old) = HostHeap::new(false, 4) else {
+            return; // no host GPU
+        };
+        let Some(new) = HostHeap::new(false, 4) else {
+            return;
+        };
+        assert_ne!(old.id(), new.id());
+        // All of `new`'s dynamic slots taken.
+        let first = new.dynamic(new.dynamic).unwrap();
+        assert_eq!(new.dynamic(2), None);
+        // Given back with another heap's identity: still taken.
+        new.release(old.id(), first, 2);
+        assert_eq!(new.dynamic(2), None);
+        new.release(new.id(), first, 2);
+        assert_eq!(new.dynamic(2), Some(first));
+    }
+
     /// A null texture UAV keeps the title's dimension (3D for the world's
     /// wind field), and is 2D when the title names none.
     #[test]
@@ -5621,7 +5651,7 @@ mod tests {
         assert_eq!((a, b), (4, 4 + heap.dynamic - 100));
         // 40 left at the end: 50 do not fit until something is given back.
         assert_eq!(heap.dynamic(50), None);
-        heap.release(a, 50);
+        heap.release(heap.id(), a, 50);
         assert_eq!(heap.dynamic(50), Some(4));
         assert_eq!(heap.dynamic(40), Some(4 + heap.dynamic - 40));
     }
@@ -5632,12 +5662,12 @@ mod tests {
             return; // no host GPU
         };
         let first = heap.dynamic(heap.dynamic).unwrap();
-        heap.release(first, 12);
+        heap.release(heap.id(), first, 12);
         assert_eq!(heap.dynamic(12), Some(first));
 
         // The cursor is at 12 and everything is taken. Free slots 10..14:
         // the only four-slot run starts before the cursor and ends after it.
-        heap.release(first + 10, 4);
+        heap.release(heap.id(), first + 10, 4);
         assert_eq!(heap.dynamic(4), Some(first + 10));
         eprintln!("allocated the free run across the cursor");
     }
