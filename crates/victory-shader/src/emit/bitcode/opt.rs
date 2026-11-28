@@ -33,8 +33,8 @@
 use std::collections::HashMap;
 
 use super::{
-    Attr, Bin, Cast, Const, Func, MdDef, Module, Op, Term, Ty, TypeDef, V, for_each_operand, pred,
-    successors,
+    Attr, Bin, Cast, Const, Func, Inst, MdDef, Module, Op, Term, Ty, TypeDef, V, for_each_operand,
+    pred, successors,
 };
 
 /// Dead-code elimination.
@@ -241,6 +241,136 @@ impl Module {
                 self.trim_constant_tables();
             }
         }
+    }
+
+    /// `VICTORY_SHADER_ONE_LATCH=1` (`emit::shader_one_latch`): every loop
+    /// header that two or more blocks branch back to gets one latch block of
+    /// its own. Those blocks branch to the latch instead, the latch joins
+    /// the values they bring (one phi per phi of the header) and branches
+    /// back. Returns how many latches it made.
+    ///
+    /// The console's compiler closes a loop from several places (a nested
+    /// loop's exits that go round the outer loop again, `continue`s); the
+    /// lowering keeps the console's control flow, so such a header has as
+    /// many back edges. DXC never emits that (LLVM's loop form has one
+    /// latch), and the CFG structuriser in dxil-spirv assumes it does
+    /// ("For now, only support one back edge. DXIL seems to obey this."):
+    /// past the assertion, its dominator walks recurse without end. On the
+    /// D3D12 path that is vkd3d-proton's compile of the pipeline, which then
+    /// never returns (the RT shadow tracers a1b20bc47e3c9597,
+    /// e8c962358d862e3f, 559d9f0184e15fe3 and CS_Prop_BatchNoCull
+    /// fdd56d97a806bcca, 2026-11-28).
+    ///
+    /// Exact: a block between the old latches and the header that only
+    /// joins and branches changes no value and no effect.
+    pub(crate) fn one_latch_per_header(&mut self) -> usize {
+        let n = self.blocks.len();
+        if n == 0 {
+            return 0;
+        }
+        // Depth-first from the entry: an edge into a block still on the walk
+        // is a back edge (for a reducible graph, an edge to a dominator).
+        let mut state = vec![0u8; n];
+        let mut back: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut stack = vec![(0usize, 0usize)];
+        state[0] = 1;
+        while let Some(top) = stack.last_mut() {
+            let (b, k) = *top;
+            top.1 += 1;
+            match successors(self.blocks[b].term).get(k) {
+                Some(&s) => match state[s] {
+                    0 => {
+                        state[s] = 1;
+                        stack.push((s, 0));
+                    }
+                    1 => {
+                        if !back[s].contains(&b) {
+                            back[s].push(b);
+                        }
+                    }
+                    _ => {}
+                },
+                None => {
+                    state[b] = 2;
+                    stack.pop();
+                }
+            }
+        }
+        let mut made = 0;
+        for h in 0..n {
+            if back[h].len() < 2 {
+                continue;
+            }
+            let sources = std::mem::take(&mut back[h]);
+            let latch = self.new_block();
+            for &u in &sources {
+                let retarget = |t: usize| if t == h { latch } else { t };
+                self.blocks[u].term = match self.blocks[u].term {
+                    Some(Term::Br(t)) => Some(Term::Br(retarget(t))),
+                    Some(Term::CondBr(c, t, f)) => Some(Term::CondBr(c, retarget(t), retarget(f))),
+                    other => other,
+                };
+            }
+            for k in 0..self.blocks[h].phis.len() {
+                let p = self.blocks[h].phis[k] as usize;
+                let ty = self.insts[p].ty;
+                let Op::Phi(incoming) = &mut self.insts[p].op else {
+                    continue;
+                };
+                let (round, rest): (Vec<_>, Vec<_>) =
+                    incoming.drain(..).partition(|&(_, from)| sources.contains(&from));
+                *incoming = rest;
+                let joined = self.insts.len() as u32;
+                self.insts.push(Inst {
+                    ty,
+                    op: Op::Phi(round),
+                });
+                self.blocks[latch].phis.push(joined);
+                if let Op::Phi(incoming) = &mut self.insts[p].op {
+                    incoming.push((V::Inst(joined), latch));
+                }
+                if let Some(&tag) = self.tags.get(&(p as u32)) {
+                    self.tags.insert(joined, tag);
+                }
+            }
+            self.blocks[latch].term = Some(Term::Br(h));
+            self.kept_latches.push(latch);
+            back[h] = vec![latch];
+            made += 1;
+        }
+        // A block that branches back to two headers (the latch of an inner
+        // loop and of the loop around it at once) is the other case the
+        // structuriser does not take: every back edge but its first gets a
+        // block of its own, which the header's joins now name instead.
+        let mut targets: Vec<Vec<usize>> = vec![Vec::new(); self.blocks.len()];
+        for h in 0..n {
+            for &u in &back[h] {
+                targets[u].push(h);
+            }
+        }
+        for u in 0..targets.len() {
+            for &h in targets[u].iter().skip(1) {
+                let own = self.new_block();
+                let retarget = |t: usize| if t == h { own } else { t };
+                self.blocks[u].term = match self.blocks[u].term {
+                    Some(Term::Br(t)) => Some(Term::Br(retarget(t))),
+                    Some(Term::CondBr(c, t, f)) => Some(Term::CondBr(c, retarget(t), retarget(f))),
+                    other => other,
+                };
+                for k in 0..self.blocks[h].phis.len() {
+                    let p = self.blocks[h].phis[k] as usize;
+                    if let Op::Phi(incoming) = &mut self.insts[p].op {
+                        for x in incoming.iter_mut().filter(|x| x.1 == u) {
+                            x.1 = own;
+                        }
+                    }
+                }
+                self.blocks[own].term = Some(Term::Br(h));
+                self.kept_latches.push(own);
+                made += 1;
+            }
+        }
+        made
     }
 
     /// Per function: what a call of it does.
@@ -1965,6 +2095,145 @@ mod tests {
         assert_eq!(body(&m, head), 2, "the step and the test");
         assert_eq!(body(&m, exit), 1);
         m.write();
+    }
+
+    /// An inner loop inside an outer one, closed the way console code
+    /// closes them: block `c` branches back to the inner header and to the
+    /// outer one; with `both_back`, block `a` branches back to the inner
+    /// header too (two back edges into it). The bound and a bit mask are
+    /// inputs, so the paths taken differ by input.
+    fn console_loops(both_back: bool) -> Module {
+        let mut k = kit();
+        let i32t = k.m.int(32);
+        let fty = k.m.func_ty(i32t, vec![i32t, i32t]);
+        let input = k.m.function("dx.op.loadInput.i32", fty, Some(Attr::ReadNone), false);
+        let (b, writes) = (k.b, k.writes);
+        let m = &mut k.m;
+        let (zero, one, two, three, fifteen) = (m.i32(0), m.i32(1), m.i32(2), m.i32(3), m.i32(15));
+        let raw = m.call(b, input, vec![zero, zero]);
+        let mask = m.call(b, input, vec![one, zero]);
+        let bound = m.bin(b, Bin::And, raw, fifteen);
+        let [outer, inner, a, c, exit] = [(); 5].map(|()| m.new_block());
+        m.terminate(b, Term::Br(outer));
+        // outer: j, total; on while j < 3.
+        let (j, total) = (m.phi(outer, i32t), m.phi(outer, i32t));
+        let jmore = m.cmp(outer, pred::IULT, j, three);
+        m.terminate(outer, Term::CondBr(jmore, inner, exit));
+        // inner: i, acc; to `a` when i has a bit of the mask, else to `c`.
+        let (i, acc) = (m.phi(inner, i32t), m.phi(inner, i32t));
+        let bit = m.bin(inner, Bin::And, i, mask);
+        let odd = m.cmp(inner, pred::IULT, zero, bit);
+        m.terminate(inner, Term::CondBr(odd, a, c));
+        // a: i + 1, acc + i; back to inner (or on to c) below the bound, else out.
+        let ia = m.bin(a, Bin::Add, i, one);
+        let acca = m.bin(a, Bin::Add, acc, i);
+        let more_a = m.cmp(a, pred::IULT, ia, bound);
+        m.terminate(a, Term::CondBr(more_a, if both_back { inner } else { c }, exit));
+        // c: i + 2, acc ^ i; back to inner below the bound, else round the outer loop.
+        let ic = m.bin(c, Bin::Add, i, two);
+        let accc = m.bin(c, Bin::Xor, acc, i);
+        let jc = m.bin(c, Bin::Add, j, one);
+        let more_c = m.cmp(c, pred::IULT, ic, bound);
+        m.terminate(c, Term::CondBr(more_c, inner, outer));
+        m.set_phi(j, vec![(zero, b), (jc, c)]);
+        m.set_phi(total, vec![(zero, b), (accc, c)]);
+        let mut round = vec![(zero, outer), (ic, c)];
+        let mut sums = vec![(total, outer), (accc, c)];
+        if both_back {
+            round.push((ia, a));
+            sums.push((acca, a));
+        }
+        m.set_phi(i, round);
+        m.set_phi(acc, sums);
+        let r = m.phi(exit, i32t);
+        m.set_phi(r, vec![(total, outer), (acca, a)]);
+        m.call(exit, writes, vec![zero, r]);
+        m.call(exit, writes, vec![one, j]);
+        m.terminate(exit, Term::Ret);
+        k.m
+    }
+
+    /// Back edges by depth-first walk from the entry: (sources per header,
+    /// back-edge targets per block).
+    fn back_edges(m: &Module) -> (Vec<usize>, Vec<usize>) {
+        let n = m.blocks.len();
+        let (mut into, mut out) = (vec![0; n], vec![0; n]);
+        let mut state = vec![0u8; n];
+        let mut stack = vec![(0usize, 0usize)];
+        state[0] = 1;
+        let mut seen = std::collections::HashSet::new();
+        while let Some(top) = stack.last_mut() {
+            let (b, k) = *top;
+            top.1 += 1;
+            match successors(m.blocks[b].term).get(k) {
+                Some(&s) if state[s] == 0 => {
+                    state[s] = 1;
+                    stack.push((s, 0));
+                }
+                Some(&s) if state[s] == 1 && seen.insert((b, s)) => {
+                    into[s] += 1;
+                    out[b] += 1;
+                }
+                Some(_) => {}
+                None => {
+                    state[b] = 2;
+                    stack.pop();
+                }
+            }
+        }
+        (into, out)
+    }
+
+    #[test]
+    fn every_loop_header_gets_one_latch_and_nothing_changes() {
+        for both_back in [true, false] {
+            let plain = console_loops(both_back);
+            let (into, out) = back_edges(&plain);
+            assert!(
+                into.iter().any(|&k| k > 1) || out.iter().any(|&k| k > 1),
+                "the test programs have the shapes dxil-spirv does not take"
+            );
+            let mut m = console_loops(both_back);
+            let made = m.one_latch_per_header();
+            assert_eq!(made, 1, "both_back {both_back}");
+            let (into, out) = back_edges(&m);
+            assert!(into.iter().all(|&k| k <= 1), "one back edge per header: {into:?}");
+            assert!(out.iter().all(|&k| k <= 1), "one back edge per block: {out:?}");
+            for raw in 0..16u32 {
+                for mask in [0u32, 1, 2, 3, 5, 0xffff_ffff] {
+                    let inputs = [raw, mask];
+                    assert_eq!(
+                        run(&m, &inputs),
+                        run(&plain, &inputs),
+                        "both_back {both_back}, inputs {inputs:?}"
+                    );
+                }
+            }
+            // The blocks it made stay when the module is written (an empty
+            // latch with one way in is otherwise folded into it).
+            assert_eq!(m.kept_latches.len(), made);
+            m.write();
+            // Done twice, nothing more to do.
+            assert_eq!(m.one_latch_per_header(), 0);
+        }
+    }
+
+    #[test]
+    fn one_latch_leaves_random_programs_alone_or_exact() {
+        for seed in 1..=200u64 {
+            let plain = random_program(seed);
+            let mut m = random_program(seed);
+            m.optimise(ALL);
+            m.one_latch_per_header();
+            let (into, out) = back_edges(&m);
+            assert!(into.iter().all(|&k| k <= 1) && out.iter().all(|&k| k <= 1), "seed {seed}");
+            for n in 0..4u32 {
+                let inputs: Vec<u32> =
+                    (0..7u32).map(|i| (seed as u32 ^ n).wrapping_mul(0x9E37_79B9).rotate_left(i * 5)).collect();
+                assert_eq!(run(&m, &inputs), run(&plain, &inputs), "seed {seed}");
+            }
+            m.write();
+        }
     }
 
     #[test]

@@ -526,6 +526,21 @@ pub(crate) fn with_shader_fast_bits<R>(bits: u64, f: impl FnOnce() -> R) -> R {
     r
 }
 
+/// One latch per loop header (`VICTORY_SHADER_ONE_LATCH=1`, off by default
+/// so legacy output is unchanged): a header that several blocks branch back
+/// to gets a block of its own that they branch to instead, which joins their
+/// values and branches back (`bitcode::Module::one_latch_per_header`). DXC
+/// emits loops that way, and dxil-spirv's structuriser (inside vkd3d-proton)
+/// relies on it: with two back edges into one header its dominator walks
+/// recurse without end, and the pipeline's compile never returns.
+///
+/// Part of the translation: `build.rs` hashes `VICTORY_SHADER_ONE_LATCH`
+/// into [`translation_fingerprint`].
+pub fn shader_one_latch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SHADER_ONE_LATCH").is_some_and(|v| v == "1"))
+}
+
 /// Omit synthetic `count_iteration` loop-limit counters on loops whose trip
 /// count is provably bounded `<=` the stage's loop limit regardless of memory
 /// contents (`VICTORY_SHADER_BOUNDED_LOOPS=1`, off by default so legacy output
