@@ -45,13 +45,7 @@ static ENTITY_LOOKUP_MISSES: AtomicU64 = AtomicU64::new(0);
 /// other than `"0"` (matching the workspace convention where `=0` or empty
 /// disables switches).
 fn env_flag_enabled(value: Option<&std::ffi::OsStr>) -> bool {
-    value.is_some_and(|v| match v.to_str() {
-        Some(s) => {
-            let trimmed = s.trim();
-            !trimmed.is_empty() && trimmed != "0"
-        }
-        None => !v.is_empty(),
-    })
+    crate::pool_table::env_flag_enabled(value)
 }
 
 /// Returns `true` only when `VICTORY_NO_WATCHDOG` is set to a non-empty value
@@ -498,6 +492,125 @@ unsafe fn apply_entity_lookup_fix_value(
     }
 }
 
+/// Applies `VICTORY_TITLE_POOL_PATCH` from the process environment to rewrite
+/// the Series S `pool[2]` (GPU/RT) size u64 in the title's fixed pool table
+/// (`.rdata +0x6186250`, Series S record, `+0x18` -> RVA `+0x6186268`) before
+/// boot allocator init (`+0x1e1ced0` copying the record into `.bss
+/// 0x1471bf9b0`, then the `+0x1e1cf60` loop `XMemVirtualAlloc`-ing each pool)
+/// reads it. The Series X record (`+0x61862a0`) is verified but never
+/// written, so the Series X path is unaffected.
+///
+/// # Safety
+/// `base` is the mapped main image of `image_size` bytes whose original BLAKE3
+/// is `hash`, and no title code is running yet.
+pub(crate) unsafe fn apply_series_s_pool_patch(
+    base: usize,
+    image_size: usize,
+    hash: &blake3::Hash,
+) -> usize {
+    // SAFETY: forwarded from this function's contract.
+    unsafe {
+        apply_series_s_pool_patch_value(
+            base,
+            image_size,
+            hash,
+            std::env::var_os(crate::pool_table::TITLE_POOL_PATCH_ENV).as_deref(),
+            std::env::var_os(crate::pool_table::SERIES_S_POOL2_MB_ENV).as_deref(),
+        )
+    }
+}
+
+/// Applies the Series S `pool[2]` override all-or-nothing after verifying the
+/// build hash, image bounds, and the table's anchor bytes; `mb` defaults to
+/// [`crate::pool_table::DEFAULT_POOL2_MB`] when unset or empty.
+///
+/// # Safety
+/// See [`apply_series_s_pool_patch`].
+unsafe fn apply_series_s_pool_patch_value(
+    base: usize,
+    image_size: usize,
+    hash: &blake3::Hash,
+    flag: Option<&std::ffi::OsStr>,
+    mb_value: Option<&std::ffi::OsStr>,
+) -> usize {
+    use crate::pool_table as pt;
+    if !pt::env_flag_enabled(flag) {
+        return 0;
+    }
+    let mb = match pt::parse_pool2_mb(mb_value) {
+        Ok(mb) => mb,
+        Err(raw) => {
+            tracing::warn!(
+                raw,
+                "{} ignored: expected an integer MiB in 1..={}; nothing patched",
+                pt::SERIES_S_POOL2_MB_ENV,
+                pt::MAX_POOL2_MB
+            );
+            return 0;
+        }
+    };
+    if hash.to_hex().as_str() != BUILD_1_0_2_1 {
+        tracing::warn!(
+            "{} skipped: unknown title build; nothing patched",
+            pt::TITLE_POOL_PATCH_ENV
+        );
+        return 0;
+    }
+    let pool0_expect = pt::SERIES_S_POOL0_BYTES.to_le_bytes();
+    let series_x_pool2_expect = pt::SERIES_X_POOL2_BYTES.to_le_bytes();
+    let signatures = [
+        Signature {
+            what: "pool table: Series S pool[0] anchor (+0x6186258)",
+            rva: pt::SERIES_S_POOL0_RVA,
+            expect: &pool0_expect,
+        },
+        Signature {
+            what: "pool table: Series X pool[2] anchor (+0x61862b8, never patched)",
+            rva: pt::SERIES_X_POOL2_RVA,
+            expect: &series_x_pool2_expect,
+        },
+    ];
+    // SAFETY: forwarded from this function's contract.
+    if let Err(what) = unsafe { verify_signatures(base, image_size, &signatures) } {
+        tracing::warn!(
+            what,
+            "{} skipped: expected bytes not found or out of bounds; nothing patched",
+            pt::TITLE_POOL_PATCH_ENV
+        );
+        return 0;
+    }
+    let (expect, new) = pt::pool2_patch_bytes(mb);
+    let patches = [Patch {
+        what: "pool table: Series S pool[2] GPU/RT size (+0x6186268)",
+        rva: pt::SERIES_S_POOL2_RVA,
+        expect: &expect,
+        new: &new,
+    }];
+    // SAFETY: forwarded from this function's contract.
+    match unsafe { apply_all_checked(base, image_size, &patches) } {
+        Ok(applied) => {
+            tracing::info!(
+                applied,
+                mb,
+                old_bytes = pt::SERIES_S_POOL2_DEFAULT_BYTES,
+                new_bytes = mb << 20,
+                patched = "+0x6186268 (Series S record pool[2] GPU/RT); Series X record +0x61862b8 untouched",
+                "title Series S pool table patch ({})",
+                pt::TITLE_POOL_PATCH_ENV
+            );
+            applied
+        }
+        Err(what) => {
+            tracing::warn!(
+                what,
+                "{} skipped: expected bytes not found or out of bounds; nothing patched",
+                pt::TITLE_POOL_PATCH_ENV
+            );
+            0
+        }
+    }
+}
+
 /// Computes a signed 32-bit RIP-relative displacement from `next_ip` to
 /// `target`, returning `None` if it does not fit in `i32`.
 fn checked_rel32(next_ip: usize, target: usize) -> Option<i32> {
@@ -772,15 +885,17 @@ unsafe fn apply(base: usize, p: &Patch<'_>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        ENTITY_LOOKUP_EARLY_RETURN_EXPECT, ENTITY_LOOKUP_EARLY_RETURN_RVA,
+        BUILD_1_0_2_1, ENTITY_LOOKUP_EARLY_RETURN_EXPECT, ENTITY_LOOKUP_EARLY_RETURN_RVA,
         ENTITY_LOOKUP_INNER_TAIL_EXPECT, ENTITY_LOOKUP_INNER_TAIL_RVA,
         ENTITY_LOOKUP_LOOP_HEAD_EXPECT, ENTITY_LOOKUP_LOOP_HEAD_RVA, ENTITY_LOOKUP_PATCH_EXPECT,
         ENTITY_LOOKUP_PATCH_RVA, MissLogTracker, OWN_UPSCALER_MAX_EXPECT, OWN_UPSCALER_MAX_NEW,
         OWN_UPSCALER_MAX_RVA, OWN_UPSCALER_MIN_INSN_RVA, Patch, RenderScaleEnv, Signature, apply,
-        apply_all_checked, apply_entity_lookup_fix_value, apply_render_scale_value, checked_rel32,
-        disarm_watchdog, encode_entity_lookup_jump, encode_entity_lookup_trampoline,
-        parse_render_scale, render_scale_min_bytes, verify_signatures,
+        apply_all_checked, apply_entity_lookup_fix_value, apply_render_scale_value,
+        apply_series_s_pool_patch_value, checked_rel32, disarm_watchdog,
+        encode_entity_lookup_jump, encode_entity_lookup_trampoline, parse_render_scale,
+        render_scale_min_bytes, verify_signatures,
     };
+    use crate::pool_table as pt;
 
     const PATCH: Patch<'static> = Patch {
         what: "test: local buffer",
@@ -1124,5 +1239,109 @@ mod tests {
         assert_eq!(tracker.poll(1), None);
         assert_eq!(tracker.poll(42), Some((42, 41)));
         assert_eq!(tracker.poll(42), None);
+    }
+
+    /// Decodes [`BUILD_1_0_2_1`] into a `blake3::Hash` so tests can exercise
+    /// the matching-build path.
+    fn title_build_hash() -> blake3::Hash {
+        let hex = BUILD_1_0_2_1.as_bytes();
+        let mut bytes = [0u8; 32];
+        for (i, pair) in hex.chunks(2).enumerate() {
+            let hi = (pair[0] as char).to_digit(16).unwrap();
+            let lo = (pair[1] as char).to_digit(16).unwrap();
+            bytes[i] = ((hi << 4) | lo) as u8;
+        }
+        blake3::Hash::from_bytes(bytes)
+    }
+
+    #[test]
+    fn series_s_pool_patch_is_inert_without_flag_or_with_bad_values() {
+        use std::ffi::OsStr;
+        let buf = [0u8; 16];
+        let title = title_build_hash();
+        let foreign = blake3::hash(b"not the title");
+        // Flag unset/empty/"0": no read, no write, even with a good hash+mb.
+        for flag in [None, Some(OsStr::new("")), Some(OsStr::new("0"))] {
+            // SAFETY: a disabled flag returns before any byte is read.
+            assert_eq!(
+                unsafe {
+                    apply_series_s_pool_patch_value(
+                        buf.as_ptr() as usize,
+                        buf.len(),
+                        &title,
+                        flag,
+                        Some(OsStr::new("4096")),
+                    )
+                },
+                0
+            );
+        }
+        // Flag on but the MiB value is invalid: nothing patched.
+        // SAFETY: an invalid value returns before any byte is read.
+        assert_eq!(
+            unsafe {
+                apply_series_s_pool_patch_value(
+                    buf.as_ptr() as usize,
+                    buf.len(),
+                    &title,
+                    Some(OsStr::new("1")),
+                    Some(OsStr::new("lots")),
+                )
+            },
+            0
+        );
+        // Flag on, valid mb, but a foreign build hash: nothing patched.
+        // SAFETY: a foreign hash returns before any byte is read.
+        assert_eq!(
+            unsafe {
+                apply_series_s_pool_patch_value(
+                    buf.as_ptr() as usize,
+                    buf.len(),
+                    &foreign,
+                    Some(OsStr::new("1")),
+                    Some(OsStr::new("4096")),
+                )
+            },
+            0
+        );
+    }
+
+    #[test]
+    fn series_s_pool_patch_bytes_round_trip_through_apply_all_checked() {
+        // Place the Series S pool[2] expect bytes at a small buffer offset and
+        // patch them with the real pool2_patch_bytes output.
+        let (expect, new) = pt::pool2_patch_bytes(4096);
+        assert_eq!(expect, pt::SERIES_S_POOL2_DEFAULT_BYTES.to_le_bytes());
+        let patches = [Patch {
+            what: "pool table: Series S pool[2] GPU/RT size",
+            rva: 8,
+            expect: &expect,
+            new: &new,
+        }];
+        let mut buf = [0xCCu8; 32];
+        buf[8..16].copy_from_slice(&expect);
+        let before = buf;
+        // Mismatched surroundings do not matter; only the patch bytes are
+        // verified. A second pass must refuse (bytes already patched).
+        // SAFETY: `buf` covers `buf.len()` bytes.
+        assert_eq!(
+            unsafe { apply_all_checked(buf.as_mut_ptr() as usize, buf.len(), &patches) },
+            Ok(1)
+        );
+        assert_eq!(&buf[8..16], &new);
+        assert_eq!(&buf[..8], &before[..8]);
+        assert_eq!(&buf[16..], &before[16..]);
+        assert_eq!(u64::from_le_bytes(new), 4096u64 << 20);
+        // SAFETY: as above.
+        assert!(unsafe { apply_all_checked(buf.as_mut_ptr() as usize, buf.len(), &patches) }.is_err());
+
+        // A flipped expect byte leaves the buffer untouched (all-or-nothing).
+        let mut buf = [0xCCu8; 32];
+        buf[8..16].copy_from_slice(&expect);
+        buf[10] ^= 0xFF;
+        let before = buf;
+        // SAFETY: as above.
+        assert!(unsafe { apply_all_checked(buf.as_mut_ptr() as usize, buf.len(), &patches) }.is_err());
+        assert_eq!(buf, before);
     }
 }
