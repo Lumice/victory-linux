@@ -2280,13 +2280,17 @@ mod tests {
                     .is_none()
             );
         }
-        // Every page in the run is still recorded in `shown_at`.
+        // Every page in the run is still recorded in `shown_at` (which joins
+        // the two runs when the reservations happen to be adjacent).
         assert_eq!(
             shown_at(&pages, 0, N * PAGE),
             {
-                let mut expected = vec![(a as usize, N * PAGE), (b as usize, N * PAGE)];
-                expected.sort_unstable();
-                expected
+                let (lo, hi) = ((a as usize).min(b as usize), (a as usize).max(b as usize));
+                if lo + N * PAGE == hi {
+                    vec![(lo, 2 * N * PAGE)]
+                } else {
+                    vec![(lo, N * PAGE), (hi, N * PAGE)]
+                }
             }
         );
         for k in 0..N {
