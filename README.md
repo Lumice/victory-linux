@@ -1,3 +1,50 @@
+# Lumice's victory-linux — GTA VI (retail Xbox build) on Linux/NVIDIA
+
+A public fork of [`meeyao/victory-8gb-linux`](https://github.com/meeyao/victory-8gb-linux):
+a VIctory-family D3D12 runtime that runs the **retail Xbox build of GTA VI** on
+Linux through **Wine / GE-Proton 11-14 + vkd3d-proton** on NVIDIA GPUs. Tested on
+an **RTX 5070 (12 GB)**; the 8 GB VRAM target means RTX 3070-class cards and up
+should work.
+
+**This repository contains no game files, dumps or screenshots.** The game is
+read-only input at runtime; you need your own copy of the title. Licensed
+**GPL-3.0**, same as upstream ([LICENSE](LICENSE)).
+
+## Current state (2026-11-28)
+
+Base: branch [`linux/3484a425-next8`](BRANCHES.md) @ `13c1bac4`, staged exe
+`c001b5a86310`. Measured in retail trial run `ge-meeyao-next8-walk-r1`
+(600 s, Series S, 1280×720 internal at `VICTORY_RENDER_SCALE=0.667`, patched
+GE-Proton11-14 wineserver; see [BRANCHES.md](BRANCHES.md) for the evidence trail):
+
+| | |
+|---|---|
+| Frame rate | **11.25 static / 11.17 moving true fps** (1% low 8.20 / 6.25) |
+| Crashes | **0** (timeout end, no exceptions) |
+| Milestones reached | Account Picker → intro movie → controllable player in the cell → leaves cell → corridor → Social Room (~580 s) |
+| VRAM | peak 8,624 MiB (median 8,206) of 12,227 MiB |
+
+See [BRANCHES.md](BRANCHES.md) for the full branch map (which branch is the
+current base, integration candidates, experiments, retained checkpoints),
+[OUR-FORK.md](OUR-FORK.md) for what this fork is and its base-and-patch policy,
+and [CONTRIBUTING.md](CONTRIBUTING.md) for how to contribute.
+
+## Build
+
+Offline toolchain (paths relative to the workspace root that contains this repo):
+
+```sh
+set -x PATH "$PWD/xcl-trial/offline-toolchain-cache/toolchain/bin" $PATH
+set -x CARGO_HOME "$PWD/victory-trial/build/cargo-home"
+
+# in this repo:
+cargo build --offline --release --bin victory --target x86_64-pc-windows-gnu
+# -> target/x86_64-pc-windows-gnu/release/victory.exe
+# stage it with Microsoft d3dcompiler_47.dll 10.0.26100 (no DXC) into a bin dir
+```
+
+## Upstream README (2026-11-26, historical)
+
 # VIctory on Linux — NVIDIA 8 GB, ready to run
 
 A VIctory build tuned for **8 GB NVIDIA cards on Linux under Proton**, plus the
