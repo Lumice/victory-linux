@@ -889,7 +889,7 @@ fn writes_into_with_detail(
                     detail.as_deref_mut(),
                 );
                 let remap_after = REMAP_SEQ.load(std::sync::atomic::Ordering::SeqCst);
-                if let Some(d) = detail.as_deref_mut() {
+                if let Some(d) = detail {
                     d.remap_after = remap_after;
                 }
                 #[cfg(feature = "diagnostics")]
@@ -1087,7 +1087,7 @@ fn watch_regions_split(
 fn failed_asking(start: usize, end: usize) {
     use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 2048 != 0 {
+    if !N.fetch_add(1, std::sync::atomic::Ordering::Relaxed).is_multiple_of(2048) {
         return;
     }
     // SAFETY: plain data filled in by the query.

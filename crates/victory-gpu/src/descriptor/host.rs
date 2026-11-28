@@ -1412,11 +1412,11 @@ pub(crate) fn commit_partial_clamps(ready_fence: u64) {
         let mut all = VIEW_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
         let mut live = Vec::with_capacity(all.len());
         all.retain(|w| {
-            if let Some(h) = w.upgrade() {
-                if h.is_alive() {
-                    live.push(h);
-                    return true;
-                }
+            if let Some(h) = w.upgrade()
+                && h.is_alive()
+            {
+                live.push(h);
+                return true;
             }
             false
         });
@@ -3154,14 +3154,12 @@ impl HostHeap {
             && key != 0
             && self.made.get(index) == Some(key)
             && let Some(view) = view_at(i, generation)
-        {
-            if !allow_clamp_remake
+            && (!allow_clamp_remake
                 || self.sampler
                 || !crate::partial_minlod::enabled()
-                || self.made.get_clamp(index) == desired_view_clamp(&view).pack()
-            {
-                return Some(view);
-            }
+                || self.made.get_clamp(index) == desired_view_clamp(&view).pack())
+        {
+            return Some(view);
         }
         let keep_level = crate::descriptor_fence::keep_shown();
         let retry_frames = if !self.sampler && keep_level > 0 {
@@ -3220,12 +3218,11 @@ impl HostHeap {
                 && !self.sampler
                 && crate::partial_minlod::enabled()
                 && self.made.get_clamp(index) != desired_view_clamp(&view).pack()
+                && let Some((kept, applied_clamp)) = make_with_clamp(&view, self.cpu(index))
             {
-                if let Some((kept, applied_clamp)) = make_with_clamp(&view, self.cpu(index)) {
-                    self.keep(index, kept);
-                    self.made.set_clamp(index, applied_clamp.pack());
-                    crate::partial_minlod::note_view_remade(applied_clamp);
-                }
+                self.keep(index, kept);
+                self.made.set_clamp(index, applied_clamp.pack());
+                crate::partial_minlod::note_view_remade(applied_clamp);
             }
             return Some(view);
         }

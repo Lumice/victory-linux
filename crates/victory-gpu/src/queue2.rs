@@ -881,7 +881,7 @@ void main() {
 
         assert!(!done, "a removed copy fence must not report completion");
         assert_eq!(waited.unwrap_err().code(), removed.code());
-        assert_eq!(lane.list().err().expect("the lane was removed").code(), removed.code());
+        assert_eq!(lane.list().expect_err("the lane was removed").code(), removed.code());
         eprintln!("WARP reported device removal for the pending copy job");
     }
 

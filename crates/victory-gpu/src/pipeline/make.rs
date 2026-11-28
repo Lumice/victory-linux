@@ -2657,9 +2657,9 @@ mod tests {
 
         let container = b"deny-test-shader";
         let sh = super::super::shader("compute", container);
-        assert_eq!(match_denied(&[sh.clone()], &parsed), None);
+        assert_eq!(match_denied(std::slice::from_ref(&sh), &parsed), None);
         let list = parse_deny_hashes(&sh.hash.to_ascii_uppercase());
-        assert_eq!(match_denied(&[sh.clone()], &list), Some(sh.hash.as_str()));
+        assert_eq!(match_denied(std::slice::from_ref(&sh), &list), Some(sh.hash.as_str()));
     }
 
     #[test]

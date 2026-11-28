@@ -1230,7 +1230,7 @@ fn scatter_with(
                 let mut run = 1;
                 while i + run < n
                     && base.checked_add(run * PAGE) == Some(addrs[i + run] as usize)
-                    && page_nums.map_or(true, |s| s[i + run] == 0)
+                    && page_nums.is_none_or(|s| s[i + run] == 0)
                 {
                     run += 1;
                 }
