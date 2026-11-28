@@ -389,6 +389,13 @@ impl Memory {
         // Pulled once their work has run: what the shaders stored there is
         // in the copy, and (unless a list declared it and copied it back)
         // not in title memory, where the title reads results back.
+        // `VICTORY_BVH_QUARANTINE=1`: nothing shaders wrote by address goes
+        // back into title memory (the pages are still learned, so lists do
+        // not refresh over them); a pull would undo the quarantine.
+        if crate::pipeline::quarantine_on() {
+            self.pulls.clear();
+            return;
+        }
         let frame = self.frame;
         let mut keep = Vec::new();
         for (n, page, seen) in std::mem::take(&mut self.pulls) {
