@@ -114,6 +114,8 @@ fn main() {
     let mut by_op: BTreeMap<(&str, u32), usize> = BTreeMap::new();
     let mut hit_list: Vec<(String, &str, usize)> = Vec::new();
     let mut sgpr_refused: Vec<(String, &str)> = Vec::new();
+    // Every VOP1 without a source, by (name, src0): what the field holds.
+    let mut no_source: BTreeMap<(&str, u32), usize> = BTreeMap::new();
     for file in files {
         let Ok(data) = fs::read(&file) else {
             eprintln!("warning: cannot read {}", file.display());
@@ -139,6 +141,9 @@ fn main() {
                         let mut n = 0;
                         for inst in &insts {
                             let src0 = inst.words[0] & 0x1FF;
+                            if inst.encoding == Encoding::Vop1 && matches!(inst.opcode, 0x000 | 0x01B | 0x041) {
+                                *no_source.entry((inst.name().unwrap_or("?"), src0)).or_default() += 1;
+                            }
                             if inst.encoding == Encoding::Vop1
                                 && matches!(inst.opcode, 0x000 | 0x01B | 0x041)
                                 && matches!(src0, 0xFF | 0xF9 | 0xFA | 0xE9 | 0xEA)
@@ -174,6 +179,16 @@ fn main() {
     hit_list.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)));
     for (h, st, n) in hit_list.iter().take(list) {
         println!("  hit {h} {st} x{n}");
+    }
+    let mut ns: Vec<_> = no_source.iter().collect();
+    ns.sort_by(|a, b| b.1.cmp(a.1));
+    println!(
+        "VOP1s without a source: {} ({} distinct src0 values); most common:",
+        no_source.values().sum::<usize>(),
+        ns.len()
+    );
+    for ((name, src0), n) in ns.iter().take(8) {
+        println!("  {name} src0={src0:#05x}: {n}");
     }
     println!("SGPR destination >= 128 (now refused): {}", sgpr_refused.len());
     for (h, st) in sgpr_refused.iter().take(list) {
