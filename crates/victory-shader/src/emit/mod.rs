@@ -1341,7 +1341,23 @@ pub struct UserData {
 /// with that on for every program, 8,551 pixel programs of the title that
 /// already translated came out changed (an extra evaluation in each), for
 /// the sake of 9 that did not translate.
+///
+/// With `VICTORY_LIVE_QUADS=1`, a pixel program whose killed lanes, going on
+/// with their live quad ([`structure`]), reach a lane test of a constant mask
+/// the lowering cannot make is translated once more with them leaving at the
+/// kill, as before (`structure::without_live_quads`; Slaktarn700/SlaktarnVI).
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
+    match translate_paired(container) {
+        Err(ShaderError::Unsupported { what, .. })
+            if what == lower::CONSTANT_MASK && structure::live_quads_on() =>
+        {
+            structure::without_live_quads(|| translate_paired(container))
+        }
+        other => other,
+    }
+}
+
+fn translate_paired(container: &[u8]) -> Result<HostShader, ShaderError> {
     match translate_plain(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
             lower::with_first_half_pairs(|| translate_plain(container))
