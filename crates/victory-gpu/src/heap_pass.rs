@@ -500,7 +500,7 @@ mod tests {
         let slots = [0u64; 4];
         let handle = slots.as_ptr() as u64;
         let fake_res = 0x7777_1234usize as crate::object::This;
-        crate::descriptor::create_srv(std::ptr::null(), fake_res, std::ptr::null(), handle);
+        crate::descriptor::record_srv(fake_res, handle);
         let rec = crate::descriptor::record_at(handle);
         let entry_id = crate::descriptor::record_entry(rec).expect("descriptor table entry");
 

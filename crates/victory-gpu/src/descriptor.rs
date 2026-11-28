@@ -1517,6 +1517,14 @@ pub(crate) extern "system" fn create_srv(
     record(handle, View::Shader(resource as usize, words(desc)));
 }
 
+/// [`create_srv`] without its resource bookkeeping, for tests whose
+/// resource is a made-up address (on Windows `create_srv` reads the
+/// resource behind it).
+#[cfg(test)]
+pub(crate) fn record_srv(resource: This, handle: u64) {
+    record(handle, View::Shader(resource as usize, None));
+}
+
 /// Device method.
 pub(crate) extern "system" fn create_uav(
     _: This,
@@ -2031,15 +2039,14 @@ mod tests {
     /// resource at the same address is a new record.
     #[test]
     fn views_die_with_their_resource() {
-        let null = std::ptr::null();
         let slots = [0u64; 2 * 4];
         let (a, b) = (slots.as_ptr() as u64, slots.as_ptr() as u64 + 32);
         let resource = 0x7777_0000usize as This;
-        create_srv(null, resource, std::ptr::null(), a);
+        record_srv(resource, a);
         assert_eq!(view(a), Some(View::Shader(0x7777_0000, None)));
         forget(0x7777_0000);
         assert_eq!(view(a), None, "stale after release");
-        create_srv(null, resource, std::ptr::null(), b);
+        record_srv(resource, b);
         assert_eq!(view(b), Some(View::Shader(0x7777_0000, None)));
         // SAFETY: both slots are in `slots`.
         let (old, new) = unsafe { (*(a as *const [u32; 3]), *(b as *const [u32; 3])) };
