@@ -11059,9 +11059,10 @@ impl<'a> Lower<'a> {
                 // half (`v_permlanex16`). The pick stays inside a half, so a
                 // console wave of 64 run as two host waves of 32 needs no
                 // exchange.
-                // shortcut: a source lane with EXEC clear is read as the host
-                // gives it (the console keeps vdst unless op_sel's fetch
-                // inactive bit is set).
+                // shortcut (unless `VICTORY_SHADER_PERMLANE_FI=1`,
+                // [`super::shader_permlane_fi`]): a source lane with EXEC clear
+                // is read as the host gives it (the console keeps vdst unless
+                // op_sel's fetch inactive bit is set).
                 self.cross_lane(false)?;
                 let x = s(self, 0)?;
                 let (s1, s2) = (s(self, 1)?, s(self, 2)?);
@@ -11088,6 +11089,40 @@ impl<'a> Lower<'a> {
                 };
                 let from = self.s.m.bin(c, Bin::Or, row, pick);
                 let r = self.read_lane(x, from);
+                // OP_SEL[0] fetch inactive: the source lane is read whatever its EXEC bit (here,
+                // where guards are selects, it computed `x` too). Else a source lane outside EXEC
+                // (guard clear, or a lane that is elsewhere) supplies nothing: the lane keeps
+                // its old destination, or gets 0 with OP_SEL[1] bound_ctrl.
+                let (fetch_inactive, bound_ctrl) = (v.opsel & 1 != 0, v.opsel & 2 != 0);
+                let r = if super::shader_permlane_fi() && !fetch_inactive && self.twin.is_none() {
+                    let here = guard.unwrap_or_else(|| self.s.m.bool(true));
+                    let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+                    let ballot = self.s.op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[here]);
+                    let (lo, hi) = (self.s.m.extract(c, ballot, 0), self.s.m.extract(c, ballot, 1));
+                    let (k31, k32, one) = (self.s.m.i32(31), self.s.m.i32(32), self.s.m.i32(1));
+                    let upper = self.s.m.cmp(c, pred::IUGE, from, k32);
+                    let word = self.s.m.select(c, upper, hi, lo);
+                    let bit = self.s.m.bin(c, Bin::And, from, k31);
+                    let bit = self.s.m.bin(c, Bin::LShr, word, bit);
+                    let bit = self.s.m.bin(c, Bin::And, bit, one);
+                    let z = self.s.m.i32(0);
+                    let active = self.s.m.cmp(c, pred::NE, bit, z);
+                    let otherwise = if bound_ctrl {
+                        z
+                    } else {
+                        let Some(Operand::Vector { reg, .. }) = v.dst else {
+                            return Err("a permute result outside a VGPR");
+                        };
+                        match inst.read(Reg::V(reg)).map(|o| self.i32_of(o)) {
+                            Some(Ok(old)) => old,
+                            // (no value before: the validator refuses reads of undef)
+                            _ => z,
+                        }
+                    };
+                    self.s.m.select(c, active, r, otherwise)
+                } else {
+                    r
+                };
                 int(self, r)
             }
             "v_cvt_f32_i32" | "v_cvt_f32_u32" | "v_cvt_f32_ubyte0" | "v_cvt_f32_ubyte1"

@@ -951,6 +951,37 @@ pub(crate) fn with_shader_writelane_all<R>(on: bool, f: impl FnOnce() -> R) -> R
     r
 }
 
+/// `v_permlane16_b32` / `v_permlanex16_b32` follow their OP_SEL modifiers (TuxBox `b2f39b3`,
+/// idea only): without fetch-inactive (OP_SEL[0]) a source lane outside EXEC supplies nothing
+/// and the lane keeps its old destination, or 0 with bound_ctrl (OP_SEL[1]); with
+/// fetch-inactive the source lane is read whatever its EXEC bit, as the lowering already does
+/// for the lanes in the block (guards are selects). `VICTORY_SHADER_PERMLANE_FI=1`: on; off by
+/// default so legacy output is unchanged (every source read as the host has it).
+///
+/// Part of the translation: `build.rs` hashes `VICTORY_SHADER_PERMLANE_FI` into
+/// [`translation_fingerprint`].
+pub fn shader_permlane_fi() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_PERMLANE_FI.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SHADER_PERMLANE_FI").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_PERMLANE_FI: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_shader_permlane_fi<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let prev = TEST_PERMLANE_FI.replace(Some(on));
+    let r = f();
+    TEST_PERMLANE_FI.set(prev);
+    r
+}
+
 /// Branches on an empty or non-empty EXEC or VCC decided for the whole wave, as the console
 /// decides them (TuxBox `8724e8f`, idea only): `s_cbranch_vccz` does not change EXEC, so a
 /// lane whose VCC bit is clear still runs the block when another lane's is set, where the

@@ -395,6 +395,72 @@ fn v_permlane16_and_x16_read_the_lanes_their_selectors_pick() {
     }
 }
 
+/// What lane `lane` of `v_permlane16_b32` (`cross` false) / `v_permlanex16_b32` holds on the
+/// console after the permute of v0 (each lane's number) into a VGPR that held `old`, with EXEC
+/// `exec` and OP_SEL `opsel` (bit 0 fetch inactive, bit 1 bound_ctrl).
+fn permlane_console(lane: u32, exec: u32, s1: u32, s2: u32, cross: bool, opsel: u32, old: u32) -> u32 {
+    if exec >> lane & 1 == 0 {
+        return old;
+    }
+    let src = permlane_source(lane, s1, s2, cross);
+    if opsel & 1 != 0 || exec >> src & 1 != 0 {
+        src
+    } else if opsel & 2 != 0 {
+        0
+    } else {
+        old
+    }
+}
+
+/// `VICTORY_SHADER_PERMLANE_FI=1`: under a partial EXEC, a permute whose source lane is outside
+/// EXEC keeps the old destination, gives 0 with bound_ctrl, and reads the source with fetch
+/// inactive, as on the console. Off, the source is read whatever its EXEC bit; at least one
+/// case here tells the two apart.
+#[test]
+fn v_permlane_modifiers_follow_the_source_lanes_exec_bit() {
+    const OLD: u32 = 7;
+    let selectors: [(u32, u32); 2] = [
+        (0x7654_3210, 0xfedc_ba98), // identity within the row
+        (0x89ab_cdef, 0x0123_4567), // reversed
+    ];
+    let mut told_apart = false;
+    for (op, cross) in [(0x377u16, false), (0x378, true)] {
+        for exec in [0x0000_FFFFu32, 0x5555_5555, 0xFFFF_0FF0] {
+            for opsel in 0..4u32 {
+                for read in [0u8, 5, 15, 16, 22, 31] {
+                    let mut body = vec![vop1(0x001, 1, 128 + OLD as u16)]; // v_mov_b32 v1, 7
+                    body.extend_from_slice(&[s_mov_b32(126, 0xFF), exec]); // s_mov_b32 exec_lo, exec
+                    let mut permute = vop3(op, 1, vgpr(0), sgpr(0), sgpr(1));
+                    permute[0] |= opsel << 11;
+                    body.extend_from_slice(&permute);
+                    body.push(s_mov_b32(126, 193)); // s_mov_b32 exec_lo, -1
+                    // v_readlane_b32 s12, v1, read; v_mov_b32 v0, s12
+                    body.extend_from_slice(&vop3(0x360, 12, vgpr(1), 128 + u16::from(read), 0));
+                    body.push(vop1(0x001, 0, sgpr(12)));
+                    let inputs: Vec<[u32; 4]> = selectors.iter().map(|&(a, b)| [a, b, 0, 0]).collect();
+                    for on in [true, false] {
+                        let shader = super::with_shader_permlane_fi(on, || build_cs(&body, 32, 0));
+                        run_cases_on(&shader, &inputs, &[("hardware", false)], |backend, _, inp, got| {
+                            let want =
+                                permlane_console(u32::from(read), exec, inp[0], inp[1], cross, opsel, OLD);
+                            if on {
+                                assert_eq!(
+                                    got, want,
+                                    "{backend}: op {op:#x} exec {exec:#x} op_sel {opsel} selectors \
+                                     {inp:08x?}, lane {read}"
+                                );
+                            } else {
+                                told_apart |= got != want;
+                            }
+                        });
+                    }
+                }
+            }
+        }
+    }
+    assert!(told_apart, "no case tells the modifiers apart from reading every source");
+}
+
 #[test]
 fn v_med3_f32_matches_rdna2_with_nan() {
     // v_med3_f32 v0, v1, v2, v3 (VOP3 opcode 0x157)
