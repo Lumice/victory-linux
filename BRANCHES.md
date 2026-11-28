@@ -1,0 +1,94 @@
+# Branch map
+
+Every local branch `linux/<upstream-sha8>-<slug>` in this fork: `<sha8>` is the
+tracked upstream base (`<remote>/<sha8>`, read-only remotes), `<slug>` is our
+patch stack. "Our commits" = `git log --oneline <base>..<branch>` (newest
+first; integration branches contain merge commits of the experiment lines).
+"exe" = staged `victory.exe` sha256[:12] in the matching
+`victory-trial/<line>-<slug>/bin/` (`-` = nothing staged). "Verdict" = latest
+trial verdict from `../victory-trial/LOG.md` and the workspace `README.md`.
+
+**A fresh clone should build `linux/3484a425-next8`** (current base, see below).
+
+## 1. Current base — build this
+
+- `linux/3484a425-next8` @ `13c1bac4` — base meeyao/3484a425 — 121 commits — exe `c001b5a86310` — **CURRENT BASE**: best run `ge-meeyao-next8-walk-r1` static **11.25** / moving **11.17** true fps, 1% low 8.20/6.25, 0 crashes, VRAM peak 8,624/12,227 MiB, walked cell → corridor → Social Room by ~585 s (LOG 2026-11-28). Open: dark social-room floor (texture path), yard-veil flicker. Top: merge ambient2 into next8 (partialfix + full ambient bundle); stop the partial-texture re-upload churn; +118 more.
+
+## 2. Integration candidates (next bases, in order)
+
+- `linux/3484a425-next9` @ `02c738cd` — meeyao/3484a425 — 130 commits — exe `74e705b3738b` — **IN TRIAL**: next8 + razda + tuxports + hairfix. `ge-meeyao-next9-walk-r1` (cold) 11.48/11.25 true fps, 0 crashes; `ge-meeyao-next9-cold-r2` (fresh cache) 11.34/10.47; warm reruns queued (HANDOFF 2026-11-28).
+- `linux/3484a425-next7` @ `5b666b28` — meeyao/3484a425 — 110 commits — exe `957731980a4f` — keep / base candidate: `ge-meeyao-next7-walk-r1` 10.85/10.78 true fps, 0 crashes, next6 black-wall regression fixed.
+- `linux/3484a425-next6` @ `e4e83717` — meeyao/3484a425 — 102 commits — exe `ed2964879eab` — **do not promote**: blotchy black corridor/Social-Room walls in `ge-meeyao-next6-walk-r1` (10.81/10.41, host-loaded).
+- `linux/3484a425-next5` @ `177bcdba` — meeyao/3484a425 — 97 commits — exe `ec144e12b23c` — keep: `ge-meeyao-next5-walk-r1` 11.96 static / 11.32 moving (+12.7% static vs `ge-meeyao-base2-ref-r1`); r2 hit a title cutscene null-deref.
+- `linux/3484a425-next` @ `45c43e02` — meeyao/3484a425 — 85 commits — exe `0ee3842d81ab` staged (reference builds `de72f0b9f0e2`) — reference line: `ge-meeyao-next4-walk-r1` 11.15/8.25; + patched wineserver `ge-meeyao-next4-viewtree-r1` 10.00 static / **11.96 moving**, 0 frames >250 ms.
+
+## 3. Experiment branches (one change each, meeyao/3484a425 base)
+
+- `linux/3484a425-s2b` @ `2efbd726` — 122 commits — exe `2c992b4a997e` — **DROP vs next8**: `ge-meeyao-s2b-walk-r2` data-exact (0 mismatches in 21k checks), WHY_READ 10.8/10.2 → 0.0 ms, but moving 10.82 vs 11.17 (−3.1%), 1% low 4.18 vs 5.08 (sawtooth, cb +18 ms w/ CHECK=64); r1 hit the known prologue race at 69 s.
+- `linux/3484a425-vram` @ `5d3e6ff1` — 111 commits — exe `3feebb05a2b6` — experiment (G1 VRAM windows `VICTORY_CARD_WINDOWS_MB`); trials `ge-meeyao-vram-walk-r1` / `-plain0-r1` queued, not yet run (README queue).
+- `linux/3484a425-razda` @ `d0f516a7` — 122 commits — exe `23e0080ea1f0` — RAZDA4A-XEN CPU-side ports (own-list heap sync, unlocked settle, async bury/sweep); merged into next9, in trial.
+- `linux/3484a425-tuxports` @ `276d8499` — 123 commits — exe `9dc7a5319a5a` — TuxBox ports (count-buffer barrier before counted ExecuteIndirect, deriv quads); merged into next9, in trial.
+- `linux/3484a425-hairfix` @ `96f9b52e` — 124 commits — exe `198cea776cc0` — paired LDS sync + writelane-all lowering checks; merged into next9, in trial.
+- `linux/3484a425-cfgfix` @ `02c738cd` — 130 commits — exe `-` — parked: dxil-spirv crash shader `60ab0fc40445.cs` (HANDOFF); head == next9 merge.
+- `linux/3484a425-partialfix` @ `a6c6cbe6` — 111 commits — exe `1af7b94ab680` — partial-upload churn fix; merged into next8.
+- `linux/3484a425-ambient2` @ `93830a59` — 94 commits — exe `5d8ca7f4dd7a` — **KEEP, major visual win** (`ge-meeyao-ambient2-walk-r1`: Miss stand-in ran 5,118 frames, 0 missing depth; silhouette blocks/glowing eyes/floor glare gone, real SSR kept, 0 crashes); merged into next8. (`linux/3484a425-ambient` @ `efa55141`, 93 commits, exe `faa3d234fdd8`: crashed 134.6 s at image+0x4ebd74a, superseded by ambient2.)
+- `linux/3484a425-blackfix2` @ `98e75c08` — 93 commits — exe `f25d71589efc` — keep (`ge-meeyao-blackfix2-walk-r1`: placement throttle 13.4× cut, 0 black faces/walls/flashes); merged into next7. (`linux/3484a425-blackfix` @ `a790decd`, 89 commits, exe `4a5c43d1bf1b`: keep all 7 switches, `ge-meeyao-blackfix-walk-r1` 0 black faces in 475 shots, flicker −55%; merged into next6+.)
+- `linux/3484a425-lanefix` @ `64a2ebb3` — 87 commits — exe `4be84c5e636f` — drop `BPERMUTE_HALF` (+73–98% ShadowMask_5p cost, no visual win), keep `QUAD_READ`/`LDS_FLAGS` (neutral; hair mosaic unchanged); merged into next7.
+- `linux/3484a425-upstream1` @ `ccbf0f5f` — 92 commits — exe `5834f6a64170` — keep all 8 switches visually; MESH_LAUNCH cut cascade shadows 9.1 → 1.1 ms (−88%); merged into next5.
+- `linux/3484a425-cullscope` @ `6358163c` — 86 commits — exe `dbf7183f302a` — **keep** `VICTORY_CULL_NONE=rectlist` (`ge-meeyao-cullscope-walk-r1`: no missing geometry, z-fighting gone, 79% culling restored); merged into next5.
+- `linux/3484a425-memstats` @ `5255034a` — 86 commits — exe `e467e5828819` — keep 0.667 scale (sharper, −7.7% static); 1.0 falsifier confirmed (title int3 +0x2219650); merged into next5.
+- `linux/3484a425-watchfix` @ `2edea36e` — 81 commits — exe `bd3943462f2a` — write-watch boundary split fixed the NOT_WATCHED latch (`ge-meeyao-watchfix-r1`: 0.0 all run); merged into next.
+- `linux/3484a425-coldstart2` @ `c15f776f` — 81 commits — exe `1c3b1493c248` — cold cache fully correct, longest cold frame 15.1 s (`ge-meeyao-coldstart2-cold-r1`); merged into next.
+- `linux/3484a425-s2` @ `04507d73` — 67 commits — exe `85121481d8c5` — WHY_STALE −16.5 ms static but +9.8 ms prep, not a net win (`ge-meeyao-s2-gpucopy-r1`, 0 mismatches); tracking continued in s2b; default OFF in next.
+- `linux/3484a425-playfix` @ `7fccae6c` — 53 commits — exe `9387f32a8abd` — kept; GUARDS re-entrant deadlock fixed, no freeze through 600 s (`ge-meeyao-playfix2-r1`); merged into next.
+- `linux/3484a425-shaderopt` @ `1ec50d3e` — 49 commits — exe `218cc868a3ff` — fixed (WIDE_SBUF exact-only etc.) and merged into next (`a2b5707e`); cold-start damage was the pipeline-drop bug fixed by `13b51e39`.
+- `linux/3484a425-gpucopy` @ `ac4ef397` — 42 commits — exe `b71122879283` — byte-exact (2,161 checks, 0 mismatches, `ge-meeyao-gpucopy-r1`) but 9.9 vs 11.5 fps; S1 kept opt-in, S1b/S1c in next line.
+- `linux/3484a425-drawdebug` @ `0925bf7b` — 38 commits — exe `7999502d0251` — tooling kept (`VICTORY_SHOT_AT`/`VICTORY_SHOT_TARGETS`/`VICTORY_SKIP_PIPELINES`/PSO names); merged into next.
+- `linux/3484a425-gpucuts-fix` @ `683fab88` — 38 commits — exe `-` — fixed the +7.6 ms prelude regression of gpucuts `c89b2a6e`; merged into next.
+- `linux/3484a425-meter` @ `dc20632a` — 32 commits — exe `79d307f50851` — diagnostic card meter (gaps/preludes/ambient/clamps); on the gpucuts line.
+- `linux/3484a425-combo4` @ `a95bad6c` — 30 commits — exe `5d5fcf7101eb` — kept as meter base (heaps + warmfix).
+- `linux/3484a425-warmfix` @ `54b92d9e` — 27 commits — exe `-` — warm-up hardening; merged into combo4/next.
+- `linux/3484a425-combo3` @ `854311cb` — 25 commits — exe `d56664f671ed` — card buffers caused corruption, dropped; CPU cuts kept (`ge-meeyao-combo3-r2-nocard` clean).
+- `linux/3484a425-cpucuts` @ `c7ecb216` — 24 commits — exe `8214d95b26de` — CPU cuts kept (prep 35 → 22.6 ms in combo3 bisect).
+- `linux/3484a425-visuals` @ `bc3338d1` — 14 commits — exe `-` — opt-in visual bundle; superseded by cullscope/upstream1 ports.
+- `linux/3484a425-combo2` @ `93fe247b` — 20 commits — exe `554923c000a0` — `ge-meeyao-combo2-r3-mronly` kept (MERGE_RUNS=4096); r2 crash was a title allocator race, not the switches.
+- `linux/3484a425-remap` @ `7dff19fb` — 10 commits — exe `-` — coalescing caused the combo1 dstorage crash; kept behind `VICTORY_REMAP_COALESCE=0` in combo2+.
+- `linux/3484a425-bootwarm` @ `25da0fd9` — 9 commits — exe `4d205438be32` — froze at frame 1,794 (title livelock, `ge-meeyao-bootwarm-r1`); superseded by coldstart2.
+- `linux/3484a425-movieplane` @ `bb46ef0c` — 8 commits — exe `-` — movie locked at 30 fps in combo1; merged.
+- `linux/3484a425-requeue-fix` @ `b034c369` — 7 commits — exe `-` — worker recovery + deny list + warm overrides; merged into next (first next runs).
+- `linux/3484a425-renderscale` @ `987485bf` — 10 commits — exe `-` — ported; Series S ≤ 0.667 (1.0 = title OOM int3).
+- `linux/3484a425-combo1` @ `f3e92e5d` — 11 commits — exe `760335f4bfcc` — crashed ~31 s (zlib inflate into reserved page, `ge-meeyao-combo1-r1`); dropped.
+- `linux/3484a425-lookupfix` @ `a6b2d664` — 11 commits — exe `-` — entity-lookup hook applied=1 in every later run; merged into combos.
+- `linux/3484a425-heaps` @ `0173a4f2` — 28 commits — exe `8de148c3e729` — all three kept (`ge-meeyao-heaps-r1-cell`: SYNC_HEAPS_MT 9.6→3.8 ms, HEAP_PASS_MARKED 22.5→9.0 ms).
+- `linux/3484a425-maskpatch` @ `4c5ed5f6` — 34 commits — exe `e6b99099061e` — dropped/parked: no fps gain + cutscene damage (`ge-meeyao-maskpatch2-r1`).
+- `linux/3484a425-remapdiag` @ `14b61b23` — 103 commits — exe `5972e0458192` — no crash; title-race theory not supported (`ge-meeyao-remapdiag-walk-r2`).
+- `linux/3484a425-mmdevapi` @ `fac6282f` — 2 commits — exe `b5f4dd52ecf4` — cleared the story-loading stall (`ge-meeyao-mmdevapi-r1`: 72,671 page writes); kept.
+- `linux/3484a425-dstorage-hold` @ `282160a9` — 2 commits — exe `-` — ruled out for the r2 stall (`ge-meeyao-dshold-r1`, held=0); kept as opt-in.
+- `linux/3484a425-nowatchdog` @ `bbbdf399` — 1 commit — exe `1496eafdb1d4` — first watchdog bypass; ported everywhere.
+- `linux/3484a425-stalldump` @ `522a984f` — 3 commits — exe `-` — release stall dumper, builds; held until a freeze recurs.
+
+## 4. Retained checkpoints — do not mutate
+
+- `linux/3484a425-gpucuts` @ `c89b2a6e` — meeyao/3484a425 — 37 commits — exe `512952bf98a1` — deny-r1 keep (12.07 MH best at the time); `SEGMENT_SYNC=writes` r2 ~13.2 fps but cutscene damage; uav crashed once; deny+recheck switches carried into the next line.
+- `linux/3484a425-blobfix` @ `dbfd3f2` — meeyao/3484a425 — 3 commits — exe `35983ccf78e3` — ID3DBlob UAF fix; `ge-meeyao-blobfix-r2-warm` reached controllable player, clamp errors gone; review 0 P0/P1 (promote); superseded by the next line.
+- `linux/e4245f3c-12-gameplay-visuals` @ `d82fb10` — fxceless/e4245f3c — 5 commits — exe `3046b5e55f75` — old Phase 12 line; r3 reached the first 3D world frame then title int3; superseded by the meeyao line.
+
+## 5. Legacy fxceless-base lines (superseded by the meeyao/3484a425 line; kept for history)
+
+- `linux/085ee7c4-10a` @ `1d024507` — fxceless/085ee7c4 — 1 commit — exe `68b6dc402912` (staged `fxceless-085ee7c4/bin`) — Phase 10A Linux/GE-Proton overlay + watchdog hooks.
+- `linux/085ee7c4-10b-pr1043-ambient` — fxceless/085ee7c4 — 5 commits — exe `68b6dc402912` — Phase 10B/10C ambient + pr-1043 ports.
+- `linux/085ee7c4-10c-heap-pass-marked` — fxceless/085ee7c4 — 2 commits — exe `e5cfa9fe692c` — marked heap-pass port.
+- `linux/085ee7c4-10c-nvidia-fixes` — fxceless/085ee7c4 — 9 commits — exe `d4231b13fc4c` — Phase 10C R3–R5 worker/heap fixes.
+- `linux/085ee7c4-10c-sync-batch` — fxceless/085ee7c4 — 3 commits — exe `ea11554a79dd` — card sync batching.
+- `linux/085ee7c4-11-visible-shaders` — fxceless/085ee7c4 — 19 commits — exe `8d81e6666c8b` — Phase 11 stale-view/partial-write fixes.
+- `linux/4e17478b-9d` — fxceless/4e17478b — 9 commits — exe `30da7f306eae` (staged `fxceless-4e17478b/bin`) — Phase 9D memory-sync ports.
+- `linux/4e17478b-9e` — fxceless/4e17478b — 11 commits — exe `8e84d20a50f7` — Phase 9E world/heap-sync ports.
+- `linux/4e17478b-9f` — fxceless/4e17478b — 13 commits — exe `846154f9ee3c` — Phase 9F fast-world ports.
+- `linux/main` @ `1d024507` — fxceless/085ee7c4 — 1 commit — same head as `linux/085ee7c4-10a` (Phase 10A overlay).
+
+---
+
+Notes: all branches are local; none pushed. `linux/3484a425-docs` carries this
+documentation set (BRANCHES.md, OUR-FORK.md, CONTRIBUTING.md, README.md). Base
+choice and evidence: workspace `HANDOFF.md`; run evidence: `../victory-trial/LOG.md`
+and `../victory-trial/runs/<run-id>/result.json`.
