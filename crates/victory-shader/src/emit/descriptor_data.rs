@@ -120,8 +120,19 @@ impl<'a> Lower<'a> {
                     let tabled = self.table_entry(&src).is_some_and(|d| {
                         d.kind == crate::native::KIND_TYPED_BUFFER
                     });
+                    // At a place shown as an integer view (`uint_places`), unsigned.
+                    let integer = self
+                        .table_place(&src)
+                        .is_some_and(|p| self.uint_places.contains(&p));
                     let props = if tabled {
-                        (10 | u, if un.starts_with("buffer_atomic_") { 0x105 } else { 0x409 })
+                        let element = if un.starts_with("buffer_atomic_") {
+                            0x105
+                        } else if integer {
+                            0x405
+                        } else {
+                            0x409
+                        };
+                        (10 | u, element)
                     } else if un.starts_with("buffer_load_format")
                         || un.starts_with("buffer_store_format")
                     {

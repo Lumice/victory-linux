@@ -259,6 +259,40 @@ pub(crate) fn with_sdwa_sext<R>(on: bool, f: impl FnOnce() -> R) -> R {
     r
 }
 
+/// `VICTORY_UINT_ATOMIC_VIEWS=1` (opt-in, off by default; needs
+/// `VICTORY_DESC_TABLE=1`): the table places of typed buffer UAVs that a
+/// program changes with typed atomics are reported in
+/// [`HostShader::uint_views`], and every typed access there moves 32-bit
+/// integers. The host makes those draws' tables afresh with the title's
+/// R32_UINT/SINT view kept as it is (the title's own slot keeps its R32_FLOAT
+/// view for every other program).
+///
+/// Part of the translation: the switch scan in `build.rs` hashes
+/// `VICTORY_UINT_ATOMIC_VIEWS` into [`translation_fingerprint`].
+pub fn uint_atomic_views() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_UINT_ATOMIC_VIEWS.get() {
+        return on && desc_table();
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_UINT_ATOMIC_VIEWS").is_some_and(|v| v == "1"))
+        && desc_table()
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_UINT_ATOMIC_VIEWS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with [`uint_atomic_views`] forced to `on` (tests).
+#[cfg(test)]
+pub(crate) fn with_uint_atomic_views<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let prev = TEST_UINT_ATOMIC_VIEWS.replace(Some(on));
+    let r = f();
+    TEST_UINT_ATOMIC_VIEWS.set(prev);
+    r
+}
+
 #[cfg(test)]
 thread_local! {
     /// [`half_views`] for the tests of one thread.
@@ -1365,6 +1399,12 @@ pub struct HostShader {
     /// buffer the shader reads or writes sixteen bits a channel as unsigned
     /// integers (`VICTORY_HALF_VIEWS=1`; empty when off).
     pub half_views: Vec<(u8, u32)>,
+    /// Table descriptors (root parameter, dword offset) of typed buffer UAVs
+    /// the shader changes with typed atomics (`VICTORY_UINT_ATOMIC_VIEWS=1`
+    /// with `VICTORY_DESC_TABLE=1`; empty when off): the host shows their
+    /// R32_UINT/SINT views there as they are, where it otherwise makes them
+    /// R32_FLOAT, which integer atomics cannot change.
+    pub uint_views: Vec<(u8, u32)>,
 }
 
 impl HostShader {
@@ -2171,6 +2211,7 @@ fn emit_program(
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
         half_views: l.half_views,
+        uint_views: l.uint_views,
     };
     Ok((shader, wave_size))
 }
@@ -2672,6 +2713,7 @@ mod tests {
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
             half_views: Vec::new(),
+            uint_views: Vec::new(),
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
@@ -2685,6 +2727,7 @@ mod tests {
                 root_uavs: Vec::new(),
                 root_indexed_views: Vec::new(),
                 half_views: Vec::new(),
+                uint_views: Vec::new(),
             })
         };
         let ps = file("VICTORY_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
@@ -2976,6 +3019,7 @@ mod tests {
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
                 half_views: l.half_views,
+                uint_views: l.uint_views,
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let inputs: Vec<u32> = [

@@ -103,8 +103,9 @@ fn main() {
                 match victory_shader::emit::translate(blob) {
                     // A fingerprint of the result, to tell which translations a switch changes.
                     Ok(shader) => eprintln!(
-                        "TRANSLATE-OK {}",
-                        &blake3::hash(&shader.dxil).to_hex()[..16]
+                        "TRANSLATE-OK {} uint_views={:?}",
+                        &blake3::hash(&shader.dxil).to_hex()[..16],
+                        shader.uint_views
                     ),
                     Err(e) => eprintln!("TRANSLATE-ERR {e}"),
                 }

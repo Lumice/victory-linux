@@ -228,3 +228,80 @@ fn a_cube_array_sampled_as_a_2d_array_is_sampled_as_a_cube_array() {
     // A table that says 2D array keeps it.
     assert_eq!(views(&lowered(&n, true, vec![entry(4, 0, 7)])), [7]);
 }
+
+/// `typed_atomic_program`'s descriptor read first with `buffer_load_format_x
+/// v2, v0, s[8:11], 0 idxen`, then changed with the atomic.
+fn typed_load_and_atomic_program() -> NativeProgram {
+    let atomic_add = 0x32; // MUBUF buffer_atomic_add
+    native(
+        &[
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], null (at 4)
+            S_WAITCNT_LGKM0,
+            0xE000_2000, // buffer_load_format_x (opcode 0), idxen
+            0x8002_0200, // vaddr v0, vdata v2, s[8:11], soffset 0
+            0xE000_0000 | atomic_add << 18 | 1 << 13,
+            0x8002_0100, // vaddr v0, vdata v1
+        ],
+        vec![range(ResourceType::Uav, 0, 4, 4)],
+    )
+}
+
+/// [`lowered`] with `VICTORY_UINT_ATOMIC_VIEWS` at `uint`.
+fn lowered_uint(native: &NativeProgram, uint: bool, loads: Vec<DescLoad>) -> Lowered {
+    super::with_uint_atomic_views(uint, || lowered(native, true, loads))
+}
+
+#[test]
+fn typed_atomics_report_their_places_for_integer_views() {
+    let n = typed_load_and_atomic_program();
+    assert_eq!(
+        crate::gfx10::decode(&n.code)
+            .unwrap()
+            .iter()
+            .map(|i| i.name().unwrap_or("?"))
+            .collect::<Vec<_>>(),
+        [
+            "s_mov_b32",
+            "s_load_dwordx4",
+            "s_waitcnt",
+            "buffer_load_format_x",
+            "buffer_atomic_add",
+            "s_endpgm"
+        ]
+    );
+    let table = vec![entry(4, CLASS_UAV, KIND_TYPED_BUFFER)];
+    // Off: no places; the typed load reads floats (the host's R32_FLOAT view).
+    let off = lowered_uint(&n, false, table.clone());
+    assert!(off.uint_views.is_empty());
+    assert!(
+        off.inspect.handle_props.contains(&(10 | UAV, 0x409)),
+        "{:?}",
+        off.inspect.handle_props
+    );
+    // On: the table's place (root slot 0, dword 0), and every typed access
+    // there moves integers (the host's R32_UINT view).
+    let on = lowered_uint(&n, true, table);
+    assert_eq!(on.uint_views, [(0, 0)]);
+    assert!(
+        on.inspect.handle_props.contains(&(10 | UAV, 0x105)),
+        "{:?}",
+        on.inspect.handle_props
+    );
+    assert!(
+        on.inspect.handle_props.contains(&(10 | UAV, 0x405)),
+        "{:?}",
+        on.inspect.handle_props
+    );
+    assert!(
+        !on.inspect.handle_props.contains(&(10 | UAV, 0x409)),
+        "{:?}",
+        on.inspect.handle_props
+    );
+    // Without the table (or with `VICTORY_DESC_TABLE` off) there is nothing to report.
+    assert!(lowered_uint(&n, true, vec![]).uint_views.is_empty());
+    let no_table = super::with_uint_atomic_views(true, || {
+        lowered(&n, false, vec![entry(4, CLASS_UAV, KIND_TYPED_BUFFER)])
+    });
+    assert!(no_table.uint_views.is_empty());
+}

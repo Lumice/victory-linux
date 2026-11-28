@@ -78,6 +78,8 @@ pub(crate) struct Lowered {
     pub root_uavs: Vec<u8>,
     /// See [`super::HostShader::half_views`].
     pub half_views: Vec<(u8, u32)>,
+    /// See [`super::HostShader::uint_views`].
+    pub uint_views: Vec<(u8, u32)>,
     pub user_data: Vec<UserData>,
     pub samplers: Vec<[u32; 4]>,
     /// The wave size the shader requires of the host, if any.
@@ -264,6 +266,10 @@ struct Lower<'a> {
     half_views: std::collections::BTreeSet<(u8, u32)>,
     /// [`Self::places_read_as_halves`], found before the code is lowered.
     halves_only: std::collections::BTreeSet<(u8, u32)>,
+    /// Table places the program changes with typed atomics
+    /// ([`super::HostShader::uint_views`], `VICTORY_UINT_ATOMIC_VIEWS=1`):
+    /// every typed access there moves 32-bit integers.
+    uint_places: std::collections::BTreeSet<(u8, u32)>,
     samplers: Vec<[u32; 4]>,
     descriptors: HashMap<(Site, bool), &'a Source>,
     scalar: HashMap<Site, Address>,
@@ -4139,6 +4145,7 @@ impl<'a> Lower<'a> {
             user_reads: BTreeMap::new(),
             half_views: Default::default(),
             halves_only: Default::default(),
+            uint_places: Default::default(),
             samplers: Vec::new(),
             descriptors: x
                 .res
@@ -5277,6 +5284,7 @@ impl<'a> Lower<'a> {
     fn run(mut self) -> Result<Lowered, Stop> {
         let p = self.x.p;
         self.halves_only = self.places_read_as_halves();
+        self.uint_places = self.places_with_typed_atomics();
         let order = crate::ir::reverse_postorder(&p.blocks);
         for (n, &b) in order.iter().enumerate() {
             self.rpo[b] = n;
@@ -5465,6 +5473,7 @@ impl<'a> Lower<'a> {
         let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let half_views = std::mem::take(&mut self.half_views).into_iter().collect();
+        let uint_views = self.uint_places.iter().copied().collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
         #[cfg(test)]
@@ -5484,6 +5493,7 @@ impl<'a> Lower<'a> {
             root_srvs,
             root_uavs,
             half_views,
+            uint_views,
             #[cfg(test)]
             nonuniform_handles,
             #[cfg(test)]
@@ -10194,6 +10204,34 @@ impl<'a> Lower<'a> {
     /// entry describes (a range of several descriptors starts before most
     /// of them). `None` for a descriptor picked at run time, built in the
     /// code or chosen by control flow.
+    /// The table places of typed buffer UAVs (by the compiler's table) that
+    /// the program changes with `buffer_atomic_*`, when
+    /// `VICTORY_UINT_ATOMIC_VIEWS=1`: the host shows their R32 integer views
+    /// there as they are, not as the float ones of the same layout it makes
+    /// everywhere else (`victory-gpu` `descriptor::host::bit_exact_format`).
+    fn places_with_typed_atomics(&self) -> std::collections::BTreeSet<(u8, u32)> {
+        if !super::uint_atomic_views() {
+            return Default::default();
+        }
+        self.x
+            .res
+            .descriptors
+            .iter()
+            .filter(|d| d.role == Role::Resource)
+            .filter(|d| {
+                self.x.p.blocks[d.site.0].insts[d.site.1]
+                    .name()
+                    .starts_with("buffer_atomic_")
+            })
+            .filter(|d| {
+                self.table_entry(&d.source).is_some_and(|t| {
+                    t.class == crate::native::CLASS_UAV && t.kind == crate::native::KIND_TYPED_BUFFER
+                })
+            })
+            .filter_map(|d| self.table_place(&d.source))
+            .collect()
+    }
+
     fn table_place(&self, src: &Source) -> Option<(u8, u32)> {
         let Source::Loaded { load, first } = src else {
             return None;
@@ -10204,7 +10242,6 @@ impl<'a> Lower<'a> {
             .then(|| (rp.slot, a.offset / 4 + u32::from(*first)))
     }
 
-    /// The used-resource entry a descriptor loaded from a table falls in.
     /// The compiler's table entry of the load `src` reads, if it lists it.
     pub(super) fn table_entry(&self, src: &Source) -> Option<crate::native::DescLoad> {
         let Source::Loaded { load, .. } = src else {
@@ -10217,6 +10254,7 @@ impl<'a> Lower<'a> {
         self.table.get(&(inst.machine.offset as u32)).copied()
     }
 
+    /// The used-resource entry a descriptor loaded from a table falls in.
     fn used_kind(&self, src: &Source) -> Option<&'a UsedResource> {
         if let Source::Phi { args, .. } | Source::Select { args, .. } | Source::Lanes { args, .. } =
             src
@@ -15177,7 +15215,14 @@ impl<'a> Lower<'a> {
         let place = typed.then(|| self.table_place(src)).flatten().filter(|p| {
             self.halves_only.contains(p) && (d16 || self.format_load_read_as_halves(inst))
         });
-        let halves = place.is_some();
+        // A typed access at a place shown as a 32-bit integer view (see
+        // `uint_places`) moves integers too: i32 loads and stores, unconverted.
+        let uint_place = typed
+            && !d16
+            && self
+                .table_place(src)
+                .is_some_and(|p| self.uint_places.contains(&p));
+        let halves = place.is_some() || uint_place;
         if let Some(place) = place {
             self.half_views.insert(place);
         }
