@@ -2874,6 +2874,76 @@ mod stale_tests {
     }
 }
 
+/// `runs` (from, to, whether the copy never took it), with the runs of
+/// pages taken before cut to the 4 KiB parts of each page written since
+/// (`pages`: page number and the asking it was taken at, in page order, as
+/// those runs hold them; `parts`: a bit for each part, in the same order).
+/// Runs never taken stay whole. From VIctory `3ead56e`
+/// ([`crate::watch::parts_on`]).
+fn by_parts(runs: Vec<(usize, usize, bool)>, pages: &[(usize, u64)], parts: &[u16]) -> Vec<(usize, usize, bool)> {
+    const PART: usize = PAGE / 16;
+    if parts.iter().all(|&p| p == crate::watch::WHOLE) {
+        return runs;
+    }
+    let mut out: Vec<(usize, usize, bool)> = Vec::with_capacity(runs.len() + pages.len());
+    let mut pages = pages.iter().zip(parts).peekable();
+    for (from, to, fresh) in runs {
+        if fresh {
+            out.push((from, to, fresh));
+            continue;
+        }
+        while let Some((&(page, _), &parts)) = pages.next_if(|((page, _), _)| page * PAGE < to) {
+            for k in (0..16).filter(|k| parts >> k & 1 != 0) {
+                let (a, b) = ((page * PAGE + k * PART).max(from), (page * PAGE + (k + 1) * PART).min(to));
+                if a >= b {
+                    continue;
+                }
+                match out.last_mut() {
+                    Some((_, end, false)) if *end == a => *end = b,
+                    _ => out.push((a, b, false)),
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod parts_tests {
+    use super::{PAGE, by_parts};
+
+    #[test]
+    fn runs_are_cut_to_the_parts_written() {
+        const P: usize = PAGE / 16;
+        let at = |page: usize, part: usize| page * PAGE + part * P;
+        // Pages 10 and 11 taken before (from the middle of 10's part 1 on),
+        // 12 never taken, 14 taken before.
+        let runs = vec![
+            (at(10, 1) + 100, at(12, 0), false),
+            (at(12, 0), at(13, 0), true),
+            (at(14, 0), at(14, 9) + 7, false),
+        ];
+        let pages = [(10, 5), (11, 5), (14, 6)];
+        assert_eq!(by_parts(runs.clone(), &pages, &[u16::MAX; 3]), runs);
+        assert_eq!(
+            by_parts(runs, &pages, &[0b1000_0000_0000_0011, 0b11, 0b10_0000_0000]),
+            [
+                (at(10, 1) + 100, at(10, 2), false),
+                (at(10, 15), at(11, 2), false),
+                (at(12, 0), at(13, 0), true),
+                (at(14, 9), at(14, 9) + 7, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_page_with_no_part_written_since_is_left_out() {
+        let runs = vec![(3 * PAGE, 5 * PAGE, false)];
+        let pages = [(3, 1), (4, 1)];
+        assert_eq!(by_parts(runs, &pages, &[0, 1 << 15]), [(5 * PAGE - PAGE / 16, 5 * PAGE, false)]);
+    }
+}
+
 /// Copies of windows outside buffers let go since the start, and their
 /// bytes.
 static LET_GO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -4971,15 +5041,12 @@ impl Shadow {
         // The run of stale pages gathered: its first page, and whether the
         // copy never took its pages (those are taken whole, not compared).
         let mut run: Option<(usize, bool)> = None;
-        // The runs to compare, each `[from, to)`, and the bytes taken whole.
-        let (mut compared, mut bytes): (Vec<(usize, usize)>, usize) = (Vec::new(), 0);
-        let mut take = |from: usize, to: usize, fresh: bool| {
-            if compare && !fresh {
-                compared.push((from, to));
-            } else {
-                bytes += self.copy(from, to);
-            }
-        };
+        // The stale runs, each `[from, to)` with whether it was never taken.
+        let mut runs: Vec<(usize, usize, bool)> = Vec::new();
+        // Pages taken before and written since, in page order, with the
+        // asking they were taken at ([`crate::watch::parts_on`]).
+        let mut again_at: Vec<(usize, u64)> = Vec::new();
+        let parts = crate::watch::parts_on();
         let last = (to - 1) / PAGE;
         for page in from / PAGE..=last {
             let write = match writes.peek() {
@@ -4992,6 +5059,9 @@ impl Shadow {
             let at = &mut copied[page - base];
             if *at == 0 || write > *at {
                 let fresh = *at == 0;
+                if parts && !fresh {
+                    again_at.push((page, *at));
+                }
                 // A page only partly in the range is copied in part: it
                 // stays stale for the rest.
                 let (start, end) = (self.start as usize, (self.start + self.len) as usize);
@@ -5001,22 +5071,35 @@ impl Shadow {
                 match run {
                     Some((_, was)) if was == fresh => {}
                     Some((first, was)) => {
-                        take((first * PAGE).max(from), (page * PAGE).min(to), was);
+                        runs.push(((first * PAGE).max(from), (page * PAGE).min(to), was));
                         run = Some((page, fresh));
                     }
                     None => run = Some((page, fresh)),
                 }
             } else if let Some((first, fresh)) = run.take() {
-                take((first * PAGE).max(from), (page * PAGE).min(to), fresh);
+                runs.push(((first * PAGE).max(from), (page * PAGE).min(to), fresh));
             }
         }
         // Cut to the range: next to it shaders may be writing the copy.
         if let Some((first, fresh)) = run {
-            take((first * PAGE).max(from), ((last + 1) * PAGE).min(to), fresh);
+            runs.push(((first * PAGE).max(from), ((last + 1) * PAGE).min(to), fresh));
+        }
+        if !again_at.is_empty() {
+            runs = by_parts(runs, &again_at, &crate::watch::parts_written(&again_at));
+        }
+        // The runs to compare, each `[from, to)`, and the bytes taken whole.
+        let (mut compared, mut bytes): (Vec<(usize, usize)>, usize) = (Vec::new(), 0);
+        for (a, b, fresh) in runs {
+            if compare && !fresh {
+                compared.push((a, b));
+            } else {
+                bytes += self.copy(a, b);
+            }
         }
         if !compared.is_empty() {
             bytes += self.copy_changed_runs(&compared);
         }
+        drop(copied);
         bytes
     }
 
