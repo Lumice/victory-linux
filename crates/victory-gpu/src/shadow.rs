@@ -100,6 +100,9 @@ pub(crate) struct Shadow {
     card: Option<Card>,
     /// A window of title memory outside buffers, not a title buffer's copy.
     window: bool,
+    /// Of a window with a side on the card: made by an ask outside buffer
+    /// objects ([`WindowKind::Plain`]), counted in [`WINDOW_PLAIN_BYTES`].
+    window_plain: bool,
     /// With `crate::inplace`: not a copy at all. `buffer` is placed in a
     /// heap opened on the title memory itself, so shaders read and write
     /// the title's own bytes and nothing is copied either way. The heap,
@@ -244,13 +247,15 @@ fn card_room_kept_on() -> bool {
 static CARD_REFUSED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// The bytes of the card's memory the texture queue leaves free for card
-/// copies of title buffers not made yet ([`card_room_kept_on`]): 0 with
-/// the switch off or without card copies.
+/// copies of title buffers not made yet ([`card_room_kept_on`]), and for
+/// windows on the card up to [`window_card_most`]: 0 with the switch off
+/// or without card copies.
 pub(crate) fn card_room_kept() -> u64 {
     if !card_room_kept_on() || !cards() {
         return 0;
     }
     card_limits().1.saturating_sub(CARD_BYTES[0].load(Ordering::Relaxed) + CARD_REFUSED[1].load(Ordering::Relaxed))
+        + window_room_kept()
 }
 
 /// The copies in the card's memory, by the copy's address (no other copy
@@ -381,6 +386,24 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
 /// card later windows stay where they are. The CPU's side stays in the PC's
 /// memory, so the memory shared with the card does not shrink by this
 /// alone; what moves is what shaders read.
+///
+/// Since small title buffers fold into windows (`VICTORY_FOLD_BUFFERS`),
+/// shaders do write windows: run ge-meeyao-next6-walk-r1 compared 31.7 MB
+/// a frame in 216 ranges of windows on the CPU. A window on the card takes
+/// the protocol of every card copy for that, exactly as a big title buffer
+/// does: the declared ranges are hashed and compared on the card after the
+/// submission and only the 64 KiB pieces that differ are fetched and
+/// merged into title memory (their "before" hashes: 16 bytes a piece). The
+/// write-combining experiment (`VICTORY_SKIP_WC_COMPARE`,
+/// `VICTORY_SKIP_WC_BACK`) leaves windows out: what shaders write in a
+/// window always comes back (`crate::census::wc_uncompared`), since the
+/// title's CPU reads small results there (counters, exposure).
+///
+/// With `VICTORY_CARD_ROOM_FOR_BUFFERS` (on by default) the texture queue
+/// leaves this number less what windows hold free ([`card_room_kept`]),
+/// and windows go to the card up to 97 hundredths of the budget, as title
+/// buffers do; [`window_plain_most`] keeps a part of it for windows that
+/// hold title buffers. Measure with the frame line [`window_card_line`].
 fn window_card_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
@@ -388,12 +411,107 @@ fn window_card_most() -> u64 {
     })
 }
 
-/// Bytes alive of windows' card sides ([`window_card_most`]).
+/// Bytes alive of windows' card sides ([`window_card_most`]); of them,
+/// the bytes of plain windows ([`WindowKind::Plain`]).
 static WINDOW_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
+static WINDOW_PLAIN_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// The most bytes of [`window_card_most`] that plain windows may take
+/// (`VICTORY_CARD_WINDOWS_PLAIN_MB`; unset: no part of their own, as
+/// before), so that the rest is there for windows that hold title buffers.
+///
+/// Two kinds of window share the card's room ([`WindowKind`]). A window
+/// made because a small title buffer folded into it
+/// (`VICTORY_FOLD_BUFFERS`) holds the title's own GPU buffer objects: the
+/// unordered access buffers, counters and indirect arguments its compute
+/// passes write with atomics (run ge-meeyao-drawdebug-measure-r1's shot
+/// frame: 284 such ranges under 1 MiB in 73 windows; the heaviest
+/// low-register passes, 12 ms a frame, wait on them over the bus). A plain
+/// window is the title's allocator memory, asked for by address: vertices,
+/// indices, constants, read by draws. Windows are made in the order they
+/// are first asked for, and without a part of their own the plain windows
+/// made from the boot on may hold all the room by the time the world's
+/// buffers fold in.
+fn window_plain_most() -> Option<u64> {
+    static MOST: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("VICTORY_CARD_WINDOWS_PLAIN_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).map(|mb| mb << 20)
+    })
+}
+
+/// What a window is made for ([`window_plain_most`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowKind {
+    /// Asked for by a title address outside buffer objects.
+    Plain,
+    /// Made as the copy of a small title buffer folded into it.
+    Buffers,
+}
+
+/// Where [`window_place`] puts a window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowPlace {
+    /// On the card.
+    Card,
+    /// In the PC's memory: the card has too little of its budget free.
+    NoRoom,
+    /// In the PC's memory: windows on the card hold [`window_card_most`].
+    Full,
+    /// In the PC's memory: plain windows hold their part
+    /// ([`window_plain_most`]).
+    PlainFull,
+}
+
+/// Windows made since the start by where they went (index of
+/// [`WindowPlace`]: card, no room, full, plain part full), and of those on
+/// the card the plain ones; small title buffers folded into a window on the
+/// card and into one in the PC's memory; windows on the card that shaders
+/// or GPU-side copies wrote, counted when they go.
+static WINDOW_PLACED: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+/// Where a window of `size` bytes goes ([`window_card_most`]), with the
+/// windows alive on the card holding `alive` bytes, `alive_plain` of them
+/// plain ones, and the card's budget and use (`None`: not known) of which
+/// a window may take the card up to `hundredths`.
+#[allow(clippy::too_many_arguments)]
+fn window_place(
+    size: u64,
+    kind: WindowKind,
+    alive: u64,
+    alive_plain: u64,
+    most: u64,
+    plain_most: Option<u64>,
+    video: Option<(u64, u64)>,
+    hundredths: u64,
+) -> WindowPlace {
+    if alive + size > most {
+        return WindowPlace::Full;
+    }
+    if kind == WindowKind::Plain
+        && let Some(part) = plain_most
+        && alive_plain + size > part
+    {
+        return WindowPlace::PlainFull;
+    }
+    if let Some((budget, used)) = video
+        && used + size > budget / 100 * hundredths
+    {
+        return WindowPlace::NoRoom;
+    }
+    WindowPlace::Card
+}
+
+/// The part of the card's budget a window may take the card up to: as for
+/// title buffers (`card_for`), 97 hundredths when the texture queue keeps
+/// room for the windows ([`card_room_kept`]), else four fifths.
+fn window_hundredths() -> u64 {
+    if card_room_kept_on() { 97 } else { 80 }
+}
 
 /// A buffer in the card's memory for a window of `size` bytes, if it is to
-/// be there ([`window_card_most`]).
-fn window_card_for(size: u64) -> Option<ID3D12Resource> {
+/// be there ([`window_card_most`], [`window_place`]). Called with
+/// [`LOOSE`]'s lock held, so windows are placed one at a time.
+fn window_card_for(size: u64, kind: WindowKind) -> Option<ID3D12Resource> {
     let most = window_card_most();
     if most == 0 || !cards() {
         return None;
@@ -402,20 +520,71 @@ fn window_card_for(size: u64) -> Option<ID3D12Resource> {
     if !host.card_ready() {
         return None;
     }
-    if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 10 * 8
-    {
-        return None;
-    }
-    if WINDOW_CARD_BYTES.fetch_add(size, Ordering::Relaxed) + size > most {
-        WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
+    let video = host.video_memory().map(|[budget, used, ..]| (budget, used));
+    let place = window_place(
+        size,
+        kind,
+        WINDOW_CARD_BYTES.load(Ordering::Relaxed),
+        WINDOW_PLAIN_BYTES.load(Ordering::Relaxed),
+        most,
+        window_plain_most(),
+        video,
+        window_hundredths(),
+    );
+    WINDOW_PLACED[place as usize].fetch_add(1, Ordering::Relaxed);
+    if place != WindowPlace::Card {
         return None;
     }
     let buffer = host.uav_buffer(size);
     if buffer.is_none() {
-        WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
+        WINDOW_PLACED[WindowPlace::Card as usize].fetch_sub(1, Ordering::Relaxed);
+        WINDOW_PLACED[WindowPlace::NoRoom as usize].fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    WINDOW_CARD_BYTES.fetch_add(size, Ordering::Relaxed);
+    if kind == WindowKind::Plain {
+        WINDOW_PLAIN_BYTES.fetch_add(size, Ordering::Relaxed);
+        WINDOW_PLACED[4].fetch_add(1, Ordering::Relaxed);
     }
     buffer
+}
+
+/// The bytes of [`window_card_most`] no window on the card holds yet: with
+/// [`card_room_kept_on`], the texture queue leaves them free as it does for
+/// card copies of title buffers. 0 without windows on the card.
+fn window_room_kept() -> u64 {
+    window_card_most().saturating_sub(WINDOW_CARD_BYTES.load(Ordering::Relaxed))
+}
+
+/// With the frame line: where windows went ([`window_card_most`]).
+/// Nothing without windows on the card.
+pub(crate) fn window_card_line() {
+    let most = window_card_most();
+    if most == 0 || !cards() {
+        return;
+    }
+    let n = |i: usize| WINDOW_PLACED[i].load(Ordering::Relaxed);
+    tracing::info!(
+        "windows outside buffers on the card (VICTORY_CARD_WINDOWS_MB={}, VICTORY_CARD_WINDOWS_PLAIN_MB={}): {} MB alive, {} MB of \
+         them plain; made since the start: {} on the card ({} plain), in the PC's memory {} for want of the card's budget \
+         (line {} %), {} with the windows' room full, {} with the plain windows' part full; small title buffers folded into a \
+         window on the card {}, into one in the PC's memory {}; windows on the card shaders wrote, let go so far: {}; room the \
+         texture queue keeps for windows: {} MB",
+        most >> 20,
+        window_plain_most().map_or_else(|| "unset".to_string(), |b| (b >> 20).to_string()),
+        WINDOW_CARD_BYTES.load(Ordering::Relaxed) >> 20,
+        WINDOW_PLAIN_BYTES.load(Ordering::Relaxed) >> 20,
+        n(0),
+        n(4),
+        n(1),
+        window_hundredths(),
+        n(2),
+        n(3),
+        n(5),
+        n(6),
+        n(7),
+        if card_room_kept_on() { window_room_kept() >> 20 } else { 0 }
+    );
 }
 
 /// The copies in the card's memory whose CPU side changed since they were
@@ -2410,10 +2579,17 @@ impl Drop for Shadow {
         if self.kept.get_mut().unwrap_or_else(|e| e.into_inner()).1 {
             KEPT_BYTES.fetch_sub(self.len, Ordering::Relaxed);
         }
-        let window = self.window;
+        let (window, plain) = (self.window, self.window_plain);
+        let written = self.written.load(Ordering::Relaxed);
         if let Some(card) = &mut self.card {
             if window {
                 WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
+                if plain {
+                    WINDOW_PLAIN_BYTES.fetch_sub(card.size, Ordering::Relaxed);
+                }
+                if written {
+                    WINDOW_PLACED[7].fetch_add(1, Ordering::Relaxed);
+                }
             } else {
                 CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
             }
@@ -2699,6 +2875,12 @@ impl Shadow {
         self.start
     }
 
+    /// Whether this is a window of title memory outside buffers (small
+    /// title buffers fold into windows), not a title buffer's own copy.
+    pub(crate) fn is_window(&self) -> bool {
+        self.window
+    }
+
     /// The host GPU address of a title address inside the buffer.
     pub(crate) fn gpu(&self, address: u64) -> u64 {
         self.gpu + (address - self.start)
@@ -2798,6 +2980,7 @@ impl Shadow {
             },
             card: None,
             window: false,
+            window_plain: false,
             place: None,
         }
     }
@@ -5235,7 +5418,7 @@ fn lookup(
             Some(_) => {}
             None => {
                 drop(map);
-                return loose(address, end, len <= 1, any, range);
+                return loose(address, end, len <= 1, any, range, WindowKind::Plain);
             }
         }
     }
@@ -5248,7 +5431,7 @@ fn lookup(
         .map(|(k, _)| *k);
     let Some(key) = key else {
         drop(map);
-        return loose(address, end, len <= 1, any, range);
+        return loose(address, end, len <= 1, any, range, WindowKind::Plain);
     };
     let entry = map.get_mut(&key)?;
     if let Some(own) = exact_for(range, address - key.0) {
@@ -5274,8 +5457,9 @@ fn lookup(
         if !big
             && fold_buffers()
             && size <= window()
-            && let Some((window, _)) = loose(key.0, entry.end, false, false, None)
+            && let Some((window, _)) = loose(key.0, entry.end, false, false, None, WindowKind::Buffers)
         {
+            WINDOW_PLACED[if window.carded() { 5 } else { 6 }].fetch_add(1, Ordering::Relaxed);
             if FOLDED.fetch_add(1, Ordering::Relaxed) < 8 {
                 tracing::info!(
                     start = format_args!("{:#x}", key.0),
@@ -5496,6 +5680,7 @@ fn loose(
     unsized_ask: bool,
     any: bool,
     range: Option<&ExactRange<'_>>,
+    kind: WindowKind,
 ) -> Option<(Arc<Shadow>, bool)> {
     let (cell, _) = window_of(address, end, WINDOW);
     let named = window_of(address, end, if unsized_ask { WINDOW } else { window() });
@@ -5557,7 +5742,7 @@ fn loose(
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
     // With room for windows on the card (`window_card_most`): shaders get a
     // buffer there, and the one just made is the CPU's side.
-    let (buffer, card) = match window_card_for(len) {
+    let (buffer, card) = match window_card_for(len, kind) {
         Some(on_card) => {
             crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} on the card"));
             let card = Card {
@@ -5581,6 +5766,7 @@ fn loose(
     );
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
+    shadow.window_plain = card.is_some() && kind == WindowKind::Plain;
     shadow.card = card;
     let shadow = Arc::new(shadow);
     if shadow.card.is_some() {
@@ -5665,6 +5851,54 @@ pub(crate) fn exact_line(frames: f64) {
         asked as f64 / frames,
         made as f64 / frames
     );
+}
+
+#[cfg(test)]
+mod window_place_tests {
+    use super::{WindowKind, WindowPlace, window_place};
+
+    const MB: u64 = 1 << 20;
+    const W: u64 = 4 * MB;
+
+    /// A window fits while the windows on the card and it stay within the
+    /// number, the last byte included.
+    #[test]
+    fn a_window_goes_to_the_card_up_to_the_number() {
+        let at = |alive| window_place(W, WindowKind::Buffers, alive, 0, 64 * MB, None, None, 97);
+        assert_eq!(at(0), WindowPlace::Card);
+        assert_eq!(at(60 * MB), WindowPlace::Card);
+        assert_eq!(at(60 * MB + 1), WindowPlace::Full);
+        assert_eq!(at(64 * MB), WindowPlace::Full);
+    }
+
+    /// Plain windows stop at their part; windows that hold title buffers
+    /// take the rest; without a part plain windows take all of it.
+    #[test]
+    fn plain_windows_keep_to_their_part() {
+        let place = |kind, alive, plain, part| window_place(W, kind, alive, plain, 64 * MB, part, None, 97);
+        assert_eq!(place(WindowKind::Plain, 16 * MB, 16 * MB, Some(16 * MB)), WindowPlace::PlainFull);
+        assert_eq!(place(WindowKind::Plain, 16 * MB, 12 * MB, Some(16 * MB)), WindowPlace::Card);
+        assert_eq!(place(WindowKind::Buffers, 16 * MB, 16 * MB, Some(16 * MB)), WindowPlace::Card);
+        assert_eq!(place(WindowKind::Plain, 56 * MB, 56 * MB, None), WindowPlace::Card);
+        // The whole number is the first test, for both kinds.
+        assert_eq!(place(WindowKind::Plain, 64 * MB, 0, Some(16 * MB)), WindowPlace::Full);
+        assert_eq!(place(WindowKind::Plain, 0, 0, Some(0)), WindowPlace::PlainFull);
+    }
+
+    /// The card's budget: a window may take the card up to the line, and
+    /// with no budget known only the numbers count.
+    #[test]
+    fn the_card_keeps_its_budget_line() {
+        let budget = 10_000 * MB;
+        let place = |used, hundredths| {
+            window_place(W, WindowKind::Buffers, 0, 0, 1024 * MB, None, Some((budget, used)), hundredths)
+        };
+        assert_eq!(place(budget / 100 * 97 - W, 97), WindowPlace::Card);
+        assert_eq!(place(budget / 100 * 97 - W + 1, 97), WindowPlace::NoRoom);
+        assert_eq!(place(budget / 100 * 80 - W + 1, 80), WindowPlace::NoRoom);
+        assert_eq!(place(budget / 100 * 80, 97), WindowPlace::Card);
+        assert_eq!(window_place(W, WindowKind::Plain, 0, 0, 1024 * MB, None, None, 97), WindowPlace::Card);
+    }
 }
 
 #[cfg(test)]
