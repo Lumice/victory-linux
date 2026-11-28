@@ -74,12 +74,14 @@ pub(crate) extern "system" fn add_ref(this: This) -> u32 {
 /// Adds a reference to an object that has one; false if it has none any
 /// more (its last one is being released).
 #[cfg(windows)]
+#[allow(deprecated)] // fetch_update: its new name, try_update, may be newer than the pinned toolchain
 pub(crate) fn add_ref_alive(this: This) -> bool {
     // SAFETY: `this` is one of our objects, not freed yet.
     let refs = &unsafe { &*this }.refs;
     refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n > 0).then(|| n + 1)).is_ok()
 }
 
+#[allow(deprecated)] // fetch_update: its new name, try_update, may be newer than the pinned toolchain
 pub(crate) extern "system" fn release(this: This) -> u32 {
     // SAFETY: `this` is one of our objects.
     let refs = &unsafe { &*this }.refs;
@@ -137,6 +139,7 @@ pub(crate) fn hand_out<T>(
 }
 
 /// Release for objects made by [`hand_out`]: the last reference frees it.
+#[allow(deprecated)] // fetch_update: its new name, try_update, may be newer than the pinned toolchain
 pub(crate) fn release_boxed<T>(this: This) -> u32 {
     // SAFETY: `this` is the header of a boxed `T`.
     let refs = &unsafe { &*this }.refs;

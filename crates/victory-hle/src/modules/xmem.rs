@@ -1230,7 +1230,7 @@ fn scatter_with(
                 let mut run = 1;
                 while i + run < n
                     && base.checked_add(run * PAGE) == Some(addrs[i + run] as usize)
-                    && page_nums.map_or(true, |s| s[i + run] == 0)
+                    && page_nums.is_none_or(|s| s[i + run] == 0)
                 {
                     run += 1;
                 }
@@ -1870,6 +1870,7 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
 
 /// Hands title memory (standard, in 2 MiB pages) to the system. The other
 /// transfers involve tools memory, which a retail console has none of.
+#[allow(deprecated)] // fetch_update: its new name, try_update, may be newer than the pinned toolchain
 pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
     const TITLE_TO_SYSTEM: u32 = 0;
     tracing::info!(kind, size, "XMemTransferMemory");
@@ -2279,13 +2280,17 @@ mod tests {
                     .is_none()
             );
         }
-        // Every page in the run is still recorded in `shown_at`.
+        // Every page in the run is still recorded in `shown_at` (which joins
+        // the two runs when the reservations happen to be adjacent).
         assert_eq!(
             shown_at(&pages, 0, N * PAGE),
             {
-                let mut expected = vec![(a as usize, N * PAGE), (b as usize, N * PAGE)];
-                expected.sort_unstable();
-                expected
+                let (lo, hi) = ((a as usize).min(b as usize), (a as usize).max(b as usize));
+                if lo + N * PAGE == hi {
+                    vec![(lo, 2 * N * PAGE)]
+                } else {
+                    vec![(lo, N * PAGE), (hi, N * PAGE)]
+                }
             }
         );
         for k in 0..N {

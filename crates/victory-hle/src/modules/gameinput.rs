@@ -677,6 +677,8 @@ impl State {
         for (slot, pad) in pads.into_iter().enumerate() {
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
+        // Without the scripted input the closure is a bare value, but with it the closure returns early.
+        #[allow(clippy::unnecessary_lazy_evaluations)]
         let fallback = (!any_pad).then(|| {
             #[cfg(any(test, feature = "diagnostics"))]
             if !scripted.is_empty() {

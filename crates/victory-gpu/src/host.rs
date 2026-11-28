@@ -3365,6 +3365,9 @@ struct Flight {
 }
 
 /// One thing in the line of what waits for the card, in order.
+// Flights are moved in and out of the line on the submission path; boxing them would add an
+// allocation per flight.
+#[allow(clippy::large_enum_variant)]
 enum Late {
     Run(Flight),
     /// A bottom-of-pipe write of the flight before it: address, what, bytes.

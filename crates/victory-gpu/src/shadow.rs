@@ -4795,11 +4795,11 @@ impl Shadow {
                     {
                         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
                         for page in from / PAGE..to.div_ceil(PAGE) {
-                            if let Some(at) = copied.get_mut(page - base) {
-                                if *at != 0 {
-                                    had_copied = true;
-                                    *at = 0;
-                                }
+                            if let Some(at) = copied.get_mut(page - base)
+                                && *at != 0
+                            {
+                                had_copied = true;
+                                *at = 0;
                             }
                         }
                     }
@@ -5107,7 +5107,7 @@ impl Shadow {
             COPY_CHANGED[1].fetch_add(sent as u64, Ordering::Relaxed);
             COPY_CHANGED[2].fetch_add(stretches.len() as u64, Ordering::Relaxed);
             let calls = COPY_CHANGED[3].fetch_add(1, Ordering::Relaxed) + 1;
-            if calls % 65536 == 0 {
+            if calls.is_multiple_of(65536) {
                 tracing::info!(
                     "copies in the card's memory, refreshed by what differs (VICTORY_COPY_CHANGED=1), since the start: {calls} refreshes read {} MB of title memory the title had written to; {} MB of it differed from the copy and went on to the card, in {} stretches",
                     COPY_CHANGED[0].load(Ordering::Relaxed) >> 20,
@@ -5519,9 +5519,7 @@ pub(crate) fn find_small_registered(address: u64, len: u64, max_buf_len: u64) ->
             .rev()
             .take(64)
             .filter(|(_, e)| e.end >= end);
-        let Some((k, e)) = covering.next() else {
-            return None;
-        };
+        let (k, e) = covering.next()?;
         if e.shadow.is_some() || e.end.saturating_sub(k.0) > max_buf_len {
             return None;
         }

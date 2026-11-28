@@ -3916,10 +3916,10 @@ impl<'a> Lower<'a> {
                                 exchange = Some((s.lds_dwords, group <= 32, all));
                                 if super::shader_wave64() != 0 && group > 32 {
                                     // Reserve 1 dword for `halves` (`wave_base`) below.
-                                    if s.lds_dwords + 10 * waves + 1 <= 8192 {
+                                    if s.lds_dwords + 10 * waves < 8192 {
                                         exchange_mode = ExchangeMode::PingPongPair;
                                         s.lds_dwords += 10 * waves;
-                                    } else if s.lds_dwords + 4 * waves + 1 <= 8192 {
+                                    } else if s.lds_dwords + 4 * waves < 8192 {
                                         exchange_mode = ExchangeMode::PairOnly;
                                         s.lds_dwords += 4 * waves;
                                     } else {
@@ -15528,8 +15528,7 @@ impl<'a> Lower<'a> {
                         let lo = self.s.m.cast(c, Cast::FpTrunc, f0, half);
                         let hi = if 2 * k + 1 < count {
                             let f1 = self.s.m.extract(c, r, 2 * k + 1);
-                            let hi = self.s.m.cast(c, Cast::FpTrunc, f1, half);
-                            hi
+                            self.s.m.cast(c, Cast::FpTrunc, f1, half)
                         } else {
                             self.s.m.f16(0)
                         };

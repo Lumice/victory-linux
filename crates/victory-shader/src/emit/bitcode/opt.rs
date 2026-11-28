@@ -1507,8 +1507,7 @@ impl Module {
             Op::Bin(Bin::UDiv, a, b) => {
                 let (la, ha, _) = self.u32_range(*a, memo, visiting);
                 let (lb, hb, _) = self.u32_range(*b, memo, visiting);
-                if lb > 0 {
-                    let hi = ha / lb;
+                if let Some(hi) = ha.checked_div(lb) {
                     (la / hb.max(1), hi, mask_up_to(hi))
                 } else {
                     full

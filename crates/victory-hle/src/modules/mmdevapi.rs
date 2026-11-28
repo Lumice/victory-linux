@@ -2068,7 +2068,7 @@ mod tests {
             assert_eq!(unknown_enum, enumerator);
             assert_eq!(call_release(unknown_enum), 1);
 
-            let mut bogus: *mut c_void = 1 as *mut c_void;
+            let mut bogus: *mut c_void = std::ptr::dangling_mut::<c_void>();
             assert_eq!(call_qi(enumerator, &IID_ISPATIAL_AUDIO_CLIENT, &mut bogus), E_NOINTERFACE);
             assert!(bogus.is_null());
 
@@ -2531,7 +2531,7 @@ mod tests {
                 _pad: 0,
                 p_blob_data: odd_p2_bad.cast(),
             });
-            let mut stream_bad: *mut c_void = 1 as *mut c_void;
+            let mut stream_bad: *mut c_void = std::ptr::dangling_mut::<c_void>();
             assert_eq!(act_stream(spatial, odd_pv2_bad, odd_iid, &mut stream_bad), E_INVALIDARG);
             assert!(stream_bad.is_null());
 
@@ -2673,15 +2673,15 @@ mod tests {
             };
 
             let pv_ok = make_pv(&base_params);
-            let mut out: *mut c_void = 1 as *mut c_void;
+            let mut out: *mut c_void = std::ptr::dangling_mut::<c_void>();
             assert_eq!(act_stream(spatial, std::ptr::null(), &IID_ISPATIAL_AUDIO_OBJECT_RENDER_STREAM, &mut out), E_POINTER);
             assert!(out.is_null());
-            out = 1 as *mut c_void;
+            out = std::ptr::dangling_mut::<c_void>();
             assert_eq!(act_stream(spatial, &pv_ok, std::ptr::null(), &mut out), E_POINTER);
             assert!(out.is_null());
             assert_eq!(act_stream(spatial, &pv_ok, &IID_ISPATIAL_AUDIO_OBJECT_RENDER_STREAM, std::ptr::null_mut()), E_POINTER);
 
-            out = 1 as *mut c_void;
+            out = std::ptr::dangling_mut::<c_void>();
             assert_eq!(act_stream(spatial, &pv_ok, &IID_IAUDIO_CLIENT, &mut out), E_NOINTERFACE);
             assert!(out.is_null());
 
@@ -2801,11 +2801,11 @@ mod tests {
             assert_eq!(st_avail_dyn(stream, &mut dyn_count), S_OK);
             assert_eq!(dyn_count, 0);
 
-            let mut svc: *mut c_void = 1 as *mut c_void;
+            let mut svc: *mut c_void = std::ptr::dangling_mut::<c_void>();
             assert_eq!(st_service(stream, std::ptr::null(), &mut svc), E_POINTER);
             assert!(svc.is_null());
             assert_eq!(st_service(stream, &IID_IUNKNOWN, std::ptr::null_mut()), E_POINTER);
-            svc = 1 as *mut c_void;
+            svc = std::ptr::dangling_mut::<c_void>();
             assert_eq!(st_service(stream, &IID_IUNKNOWN, &mut svc), E_NOINTERFACE);
             assert!(svc.is_null());
 
@@ -2816,7 +2816,7 @@ mod tests {
             assert_eq!(st_begin(stream, &mut avail, &mut frames), SPTLAUDCLNT_E_OUT_OF_ORDER);
             assert_eq!(st_end(stream), SPTLAUDCLNT_E_OUT_OF_ORDER);
             assert_eq!(st_act_obj(stream, AUDIO_OBJECT_TYPE_FRONT_LEFT, std::ptr::null_mut()), E_POINTER);
-            let mut obj_pre: *mut c_void = 1 as *mut c_void;
+            let mut obj_pre: *mut c_void = std::ptr::dangling_mut::<c_void>();
             assert_eq!(st_act_obj(stream, AUDIO_OBJECT_TYPE_FRONT_LEFT, &mut obj_pre), SPTLAUDCLNT_E_OUT_OF_ORDER);
             assert!(obj_pre.is_null());
 
@@ -2836,7 +2836,7 @@ mod tests {
             assert_eq!(st_begin(stream, &mut avail, &mut frames), SPTLAUDCLNT_E_OUT_OF_ORDER);
 
             // ActivateSpatialAudioObject validation during update.
-            let mut tmp_obj: *mut c_void = 1 as *mut c_void;
+            let mut tmp_obj: *mut c_void = std::ptr::dangling_mut::<c_void>();
             assert_eq!(st_act_obj(stream, AUDIO_OBJECT_TYPE_NONE, &mut tmp_obj), E_INVALIDARG);
             assert!(tmp_obj.is_null());
             assert_eq!(
@@ -2881,7 +2881,7 @@ mod tests {
             assert_eq!(obj_get_type(obj_l, &mut kind), S_OK);
             assert_eq!(kind, AUDIO_OBJECT_TYPE_FRONT_LEFT);
 
-            let (mut buf, mut len) = (1 as *mut u8, 99u32);
+            let (mut buf, mut len) = (std::ptr::dangling_mut::<u8>(), 99u32);
             assert_eq!(obj_get_buf(obj_l, std::ptr::null_mut(), &mut len), E_POINTER);
             assert_eq!(len, 0);
             assert_eq!(obj_get_buf(obj_l, &mut buf, std::ptr::null_mut()), E_POINTER);
@@ -2939,7 +2939,7 @@ mod tests {
             assert_eq!(st_end(stream), SPTLAUDCLNT_E_OUT_OF_ORDER);
             assert_eq!(obj_is_active(obj_l2, &mut active), S_OK);
             assert_eq!(active, 1);
-            buf = 1 as *mut u8;
+            buf = std::ptr::dangling_mut::<u8>();
             len = 5;
             assert_eq!(obj_get_buf(obj_l2, &mut buf, &mut len), SPTLAUDCLNT_E_OUT_OF_ORDER);
             assert!(buf.is_null() && len == 0);
@@ -2967,7 +2967,7 @@ mod tests {
             assert_eq!(st_begin(stream, &mut avail, &mut frames), S_OK);
             assert_eq!(obj_is_active(obj_l2, &mut active), S_OK);
             assert_eq!(active, 0);
-            buf = 1 as *mut u8;
+            buf = std::ptr::dangling_mut::<u8>();
             len = 5;
             assert_eq!(obj_get_buf(obj_l2, &mut buf, &mut len), SPTLAUDCLNT_E_RESOURCES_INVALIDATED);
             assert!(buf.is_null() && len == 0);
@@ -2989,7 +2989,7 @@ mod tests {
             assert_eq!(call_release(stream), 0);
             assert_eq!(obj_is_active(obj_l3, &mut active), S_OK);
             assert_eq!(active, 0);
-            buf = 1 as *mut u8;
+            buf = std::ptr::dangling_mut::<u8>();
             len = 5;
             assert_eq!(obj_get_buf(obj_l3, &mut buf, &mut len), SPTLAUDCLNT_E_DESTROYED);
             assert!(buf.is_null() && len == 0);

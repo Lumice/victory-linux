@@ -1127,11 +1127,8 @@ fn try_unwind_epilog(
     }
 
     let mut pops = [(0usize, 0u64); 16];
-    let mut npops = 0usize;
-    for _ in 0..16 {
-        let Some(b0) = image.read_u8(pos) else {
-            return None;
-        };
+    for npops in 0..16 {
+        let b0 = image.read_u8(pos)?;
         if b0 == 0xC3 || (b0 == 0xF3 && image.read_u8(pos + 1) == Some(0xC3)) {
             let mut sp = tmp[4];
             for &(reg_idx, val) in &pops[..npops] {
@@ -1167,7 +1164,6 @@ fn try_unwind_epilog(
             return Some(false);
         };
         pops[npops] = (reg, val);
-        npops += 1;
         pos += step;
     }
     None
@@ -1178,6 +1174,7 @@ fn try_unwind_epilog(
 /// (`(ver_flags >> 3) & 0x04`). Returns `Some(true)` if unwound through a
 /// `UWOP_PUSH_MACHFRAME` (so the next `rip` is an interrupted IP rather than a
 /// call return address), `Some(false)` for a normal return, or `None` on error.
+#[allow(clippy::too_many_arguments)] // the unwinder's state, passed as it is threaded through
 fn unwind_frame_from_table(
     image: &mut ImageView,
     entry_rva: usize,
@@ -1227,18 +1224,10 @@ fn unwind_frame_from_table(
             && check_epilog
             && lookup_rip_rva >= begin_rva
             && (lookup_rip_rva - begin_rva) >= usize::from(prolog)
+            && let Some(done) =
+                try_unwind_epilog(image, lookup_rip_rva, f_reg_u8, rip, regs, orig_rsp, snapshot)
         {
-            if let Some(done) = try_unwind_epilog(
-                image,
-                lookup_rip_rva,
-                f_reg_u8,
-                rip,
-                regs,
-                orig_rsp,
-                snapshot,
-            ) {
-                return done.then_some(false);
-            }
+            return done.then_some(false);
         }
 
         let count = usize::from(count_codes);
@@ -1609,10 +1598,12 @@ mod tests {
     fn parse_process_threads_filters_self_sorts_and_handles_bounds() {
         let mut buf = vec![0u8; PROC_SIZE * 2 + THREAD_SIZE * 4];
         // Process 1: pid 100 (should be skipped).
-        let mut p1 = SYSTEM_PROCESS_INFORMATION::default();
-        p1.NextEntryOffset = (PROC_SIZE + THREAD_SIZE) as u32;
-        p1.NumberOfThreads = 1;
-        p1.UniqueProcessId = 100usize as HANDLE;
+        let p1 = SYSTEM_PROCESS_INFORMATION {
+            NextEntryOffset: (PROC_SIZE + THREAD_SIZE) as u32,
+            NumberOfThreads: 1,
+            UniqueProcessId: 100usize as HANDLE,
+            ..Default::default()
+        };
         // SAFETY: `buf` is large enough for `p1`.
         unsafe {
             buf.as_mut_ptr()
@@ -1622,10 +1613,12 @@ mod tests {
 
         // Process 2: pid 42 with 3 threads: tid 30, tid 10 (self), tid 20.
         let p2_off = PROC_SIZE + THREAD_SIZE;
-        let mut p2 = SYSTEM_PROCESS_INFORMATION::default();
-        p2.NextEntryOffset = 0;
-        p2.NumberOfThreads = 3;
-        p2.UniqueProcessId = 42usize as HANDLE;
+        let p2 = SYSTEM_PROCESS_INFORMATION {
+            NextEntryOffset: 0,
+            NumberOfThreads: 3,
+            UniqueProcessId: 42usize as HANDLE,
+            ..Default::default()
+        };
         // SAFETY: `p2_off + PROC_SIZE <= buf.len()`.
         unsafe {
             buf.as_mut_ptr()
