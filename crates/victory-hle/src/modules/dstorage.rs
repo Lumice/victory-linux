@@ -376,6 +376,10 @@ struct Lanes {
     /// for one call of the title's; gfx41.)
     held_waits: (u64, u64, u64, u64),
     held_line: Option<std::time::Instant>,
+    /// When a read last finished, and when each running read started (by
+    /// sequence number): for the stall line ([`watch_stalls`]).
+    last_finish: Option<std::time::Instant>,
+    started: HashMap<u64, std::time::Instant>,
 }
 
 /// A queue's requests in the scheduler.
@@ -440,6 +444,8 @@ fn scheduler() -> Option<&'static Scheduler> {
                     since: None,
                     held_waits: Default::default(),
                     held_line: None,
+                    last_finish: None,
+                    started: HashMap::new(),
                 }),
                 work: Condvar::new(),
                 finished: Condvar::new(),
@@ -457,8 +463,36 @@ fn scheduler() -> Option<&'static Scheduler> {
             })
             .count();
         tracing::info!(workers = started, "dstorage: workers");
+        let _ = std::thread::Builder::new()
+            .name("dstorage watch".into())
+            .spawn(|| watch_stalls(scheduler));
     });
     Some(scheduler)
+}
+
+/// No read finished for this long while some are submitted: a stall.
+const STALL: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Every 5 s: if submitted reads or status entries wait and no read has
+/// finished for [`STALL`], one warning (at most every 30 s) with each such
+/// lane's counts. A title that polls a status entry that never completes
+/// keeps presenting frames (a loading screen forever, ge-meeyao-nv1-walk-r3),
+/// so the present stall dump never fires; this line says whether the disk
+/// side is where it waits.
+fn watch_stalls(scheduler: &'static Scheduler) {
+    let mut warned: Option<std::time::Instant> = None;
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        let lanes = scheduler.lock();
+        let line = lanes.stall_line(std::time::Instant::now());
+        drop(lanes);
+        if let Some(line) = line
+            && warned.is_none_or(|w| w.elapsed() >= std::time::Duration::from_secs(30))
+        {
+            warned = Some(std::time::Instant::now());
+            tracing::warn!("dstorage: no read finished for {line}");
+        }
+    }
 }
 
 impl Scheduler {
@@ -606,6 +640,7 @@ impl Lanes {
         }
         lane.reads.pop_front();
         lane.running.insert(seq);
+        self.started.insert(seq, std::time::Instant::now());
         self.staged += staging;
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
         self.now = self.clock[class];
@@ -622,6 +657,8 @@ impl Lanes {
 
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
         self.staged -= job.staging;
+        self.started.remove(&job.seq);
+        self.last_finish = Some(std::time::Instant::now());
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
             lane.running.remove(&job.seq);
             if let Err(hr) = result {
@@ -703,6 +740,55 @@ impl Lanes {
             w.3 = w.3.max(us);
         }
         self.held_line(now);
+    }
+
+    /// The stall warning's text, if reads or status entries were submitted
+    /// and none finished for [`STALL`] (since the last finish, or since the
+    /// oldest running read started).
+    fn stall_line(&self, now: std::time::Instant) -> Option<String> {
+        let waiting = |l: &Lane| !l.reads.is_empty() || !l.statuses.is_empty() || !l.running.is_empty();
+        if !self.lanes.values().any(waiting) {
+            return None;
+        }
+        let oldest = self.started.values().min().copied();
+        let since = match (self.last_finish, oldest) {
+            (Some(f), Some(o)) => f.max(o),
+            (f, o) => f.or(o)?,
+        };
+        let quiet = now.saturating_duration_since(since);
+        if quiet < STALL {
+            return None;
+        }
+        let mut line = format!(
+            "{:.1} s; staging {} of {} bytes{}",
+            quiet.as_secs_f64(),
+            self.staged,
+            self.staging,
+            if self.starved { " (a start waits for staging)" } else { "" }
+        );
+        let mut ids: Vec<_> = self.lanes.iter().filter(|(_, l)| waiting(l)).collect();
+        ids.sort_by_key(|(id, _)| **id);
+        for (id, l) in ids {
+            let first_status = l.statuses.front().map(|s| s.0);
+            let first_read = l.reads.front().map(|r| r.0);
+            let running_since = l
+                .running
+                .iter()
+                .filter_map(|seq| self.started.get(seq))
+                .min()
+                .map(|t| now.saturating_duration_since(*t).as_secs_f64());
+            line.push_str(&format!(
+                "; queue {id}: {} unsubmitted, {} held, {} reads waiting (first #{first_read:?}), {} status entries (first #{first_status:?}), {} running (first #{:?}, oldest {running_since:.1?} s), {} failures",
+                l.unsubmitted.len(),
+                l.held.len(),
+                l.reads.len(),
+                l.statuses.len(),
+                l.running.len(),
+                l.running.first(),
+                l.failures.len(),
+            ));
+        }
+        Some(line)
     }
 
     /// Every 5 s while it has something: [`Lanes::held_waits`] as one line.
@@ -1621,6 +1707,8 @@ mod tests {
             since: None,
             held_waits: Default::default(),
             held_line: None,
+            last_finish: None,
+            started: HashMap::new(),
         }
     }
 
@@ -1704,6 +1792,29 @@ mod tests {
         assert_eq!(results(), (E_PENDING, E_PENDING));
         l.finish(&jobs[1], Err(INVALID_DATA));
         assert_eq!(results(), (INVALID_DATA, S_OK));
+    }
+
+    #[test]
+    fn a_stalled_read_is_named_after_ten_quiet_seconds() {
+        let mut l = lanes(STAGING);
+        l.lanes.insert(3, Lane::new(0, 64));
+        read(&mut l, 3, 0, 16);
+        read(&mut l, 3, 0, 16);
+        l.submit(3);
+        let now = std::time::Instant::now();
+        assert_eq!(l.stall_line(now), None, "nothing started: not quiet yet");
+        let first = l.start().unwrap();
+        let _second = l.start().unwrap();
+        let later = now + std::time::Duration::from_secs(11);
+        assert!(l.stall_line(now).is_none(), "just started");
+        let line = l.stall_line(later).expect("quiet for 11 s");
+        assert!(line.contains("queue 3:"), "{line}");
+        assert!(line.contains("2 running (first #Some(0)"), "{line}");
+        // One finishes now: quiet again from here.
+        l.finish(&first, Ok(()));
+        assert!(l.stall_line(std::time::Instant::now()).is_none());
+        let line = l.stall_line(std::time::Instant::now() + std::time::Duration::from_secs(12)).unwrap();
+        assert!(line.contains("1 running (first #Some(1)"), "{line}");
     }
 
     #[test]
