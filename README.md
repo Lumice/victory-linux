@@ -19,21 +19,23 @@ Licensed GPL-3.0, the same as upstream ([LICENSE](LICENSE)).
 ## Current state (2026-11-28)
 
 Branch to build: `main`, the default branch. It always points at the current
-recommended build, now [`linux/3484a425-next12`](BRANCHES.md).
-next12 is next11 plus opt-in borderless fullscreen and mouse look, and
-shader translator fixes ported from SlaktarnVI. The numbers below come
-from next12's local confirming runs (600 s, Series S, RTX 5070 12 GB,
+recommended build, now [`linux/3484a425-next13`](BRANCHES.md).
+next13 is next12 plus shader resources typed from each shader's own
+descriptor table, seven fixes ported from victory-nvidia, an async-wait race
+fix, a boot warm-up that no longer waits on a pipeline the driver never
+finishes, and the pool patches in both presets. The numbers below come
+from next13's local confirming runs (600 s, Series S, RTX 5070 12 GB,
 patched GE-Proton11-14 wineserver). Run ids are the maintainer's local test-run ids; the logs are not
 part of this repo.
 
 | | 12 GB preset (recommended) | 8 GB preset |
 |---|---|---|
-| Internal resolution | 1920×1080 (`VICTORY_RENDER_SCALE=1.0` + pool patches) | 1280×720 (`VICTORY_RENDER_SCALE=0.667`) |
-| Frame rate | 13.92 fps standing, 13.31 walking (1% low 10.91 / 4.78) | 14.37 fps standing, 13.54 walking (1% low 11.83 / 5.23) |
-| VRAM | peak 9,830 MiB of 12,227 | peak 8,844 MiB of 12,227 |
-| Test run | `ge-meeyao-next12-q12-r1` | `ge-meeyao-next12-walk-r3` |
+| Internal resolution | 1920×1080 (`VICTORY_RENDER_SCALE=1.0` + pool patches) | 1280×720 (`VICTORY_RENDER_SCALE=0.667` + pool patches) |
+| Frame rate | 14.63 fps standing, 13.85 walking (1% low 6.88 / 4.76) | 14.41 fps standing, 13.61 walking (1% low 11.71 / 5.61) |
+| VRAM | peak 9,553 MiB of 12,227 | peak 8,546 MiB of 12,227 |
+| Test run | `ge-meeyao-next13-q12-r2` | `ge-meeyao-next13-walk-r2` |
 
-Both runs: 0 crashes (each ended at its time limit), and the player walked
+All five confirming runs ended at their time limit with 0 crashes, and the player walked
 from the cell through the corridor to the Social Room (~580 s). Native
 1080p costs no frame rate on this card: the GPU is about 36-52 % busy, so
 the limit is on the CPU side. The picture is lit and textured, with no
@@ -114,7 +116,7 @@ export STEAM_COMPAT_DATA_PATH="$HOME/.local/share/victory/compat"
 export STEAM_COMPAT_CLIENT_INSTALL_PATH="$HOME/.steam/steam"
 
 set -a
-. ./scripts/next12-env.sh       # 12 GB preset; next12-env-8gb.sh for smaller cards
+. ./scripts/next13-env.sh       # 12 GB preset; next13-env-8gb.sh for smaller cards
 set +a
 
 "$PROTON/proton" run "$HOME/victory-bin/victory.exe" \
@@ -131,8 +133,8 @@ the example above:
 
 | Script | For | Internal resolution |
 |---|---|---|
-| [scripts/next12-env.sh](scripts/next12-env.sh) | 12 GB cards (recommended) | 1920×1080 |
-| [scripts/next12-env-8gb.sh](scripts/next12-env-8gb.sh) | cards with less VRAM | 1280×720 |
+| [scripts/next13-env.sh](scripts/next13-env.sh) | 12 GB cards (recommended) | 1920×1080 |
+| [scripts/next13-env-8gb.sh](scripts/next13-env-8gb.sh) | cards with less VRAM | 1280×720 |
 
 They hold the runtime switches used for the measurements above, without the
 maintainer's diagnostics. The 8 GB script reads the 12 GB one and then
@@ -225,10 +227,8 @@ slower.
   3D frame (~70 s). Start again if it happens.
 - For cards with less than 12 GB, use the 8 GB preset; it is not confirmed
   to fit in 8 GB.
-- The 8 GB preset runs without the pool patches, and the game's Series S GPU
-  pool is then about 96 % full. One of three 8 GB-preset test runs crashed
-  during boot (~28 s) with the pool that full. The 12 GB preset has room to
-  spare. Start again if it happens; a fix is being tested.
+- Rarely (about one boot in four in our tests), a race in the game's job
+  system crashes it in the first minute. Start again if it happens.
 
 ## More documentation
 

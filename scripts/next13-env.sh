@@ -1,11 +1,11 @@
-# Runtime settings for branch linux/3484a425-next12: the recommended
+# Runtime settings for branch linux/3484a425-next13: the recommended
 # 12 GB preset (native 1920x1080 internal on Series S), as used for the
 # measurements in README.md. Source it from the repository root with
 # exporting turned on:
 #
-#   set -a; . ./scripts/next12-env.sh; set +a
+#   set -a; . ./scripts/next13-env.sh; set +a
 #
-# For cards with less VRAM, source scripts/next12-env-8gb.sh instead.
+# For cards with less VRAM, source scripts/next13-env-8gb.sh instead.
 # Pass `--console series-s` to victory.exe as well (see README.md, Run).
 # The maintainer's diagnostics (frame logs, stall dumps, GPU meters, MangoHud)
 # and test-harness keys are left out. Most VICTORY_* switches here are off by
@@ -57,7 +57,13 @@ VICTORY_CULL_NONE=rectlist
 # The game's 30-second GPU watchdog fires during slow loading; turn it off.
 VICTORY_NO_WATCHDOG=1
 
-# Pipelines that hang the NVIDIA driver are never compiled.
+# Shader resources typed from each shader's own descriptor table, and
+# integer views for the shaders that use typed integer atomics.
+VICTORY_DESC_TABLE=1
+VICTORY_UINT_ATOMIC_VIEWS=1
+
+# Pipelines that hang the NVIDIA driver compiler are never compiled
+# (fdd56d97a806bcca's compile never returns).
 VICTORY_DENY_PIPELINES='fdd56d97a806bcca,a1b20bc47e3c9597,e8c962358d862e3f,559d9f0184e15fe3'
 # 1,000 CS_RaytracingResolve pipelines that draw nothing with BVH_NO_HIT=1;
 # skipping them saves compile time. Source this file from the repository root.
