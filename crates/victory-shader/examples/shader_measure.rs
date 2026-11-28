@@ -313,13 +313,13 @@ fn load_inputs(paths: &[PathBuf], only: &HashSet<String>, limit: Option<usize>) 
 fn collect_files(path: &Path, out: &mut Vec<PathBuf>) {
     if path.is_file() {
         out.push(path.to_path_buf());
-    } else if path.is_dir() {
-        if let Ok(entries) = fs::read_dir(path) {
-            let mut kids: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-            kids.sort();
-            for kid in kids {
-                collect_files(&kid, out);
-            }
+    } else if path.is_dir()
+        && let Ok(entries) = fs::read_dir(path)
+    {
+        let mut kids: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        kids.sort();
+        for kid in kids {
+            collect_files(&kid, out);
         }
     }
 }
@@ -390,12 +390,15 @@ fn load_sgd5(
             let n = u32::from_le_bytes(data[i - 4..i].try_into().unwrap()) as usize;
             let n2 = u32::from_le_bytes(data[i + 4..i + 8].try_into().unwrap()) as usize;
             let unpacked = u32::from_le_bytes(data[i + 8..i + 12].try_into().unwrap()) as usize;
-            if n == n2 && n >= 12 && unpacked <= MAX_SGD5_UNPACKED && i + n <= data.len() {
-                if let Some(bytes) = inflate_raw_deflate(&data[i + 12..i + n], unpacked) {
-                    push_container(bytes, only, seen, out);
-                    i += n;
-                    continue;
-                }
+            if n == n2
+                && n >= 12
+                && unpacked <= MAX_SGD5_UNPACKED
+                && i + n <= data.len()
+                && let Some(bytes) = inflate_raw_deflate(&data[i + 12..i + n], unpacked)
+            {
+                push_container(bytes, only, seen, out);
+                i += n;
+                continue;
             }
         }
         i += 1;
@@ -480,12 +483,11 @@ fn analyze_rdna(bytes: &[u8]) -> (String, u8, [u32; RDNA_KINDS.len()]) {
         {
             counts[17] += 1;
         }
-        if let Fields::Sopp { imm } = fields {
-            if name.starts_with("s_branch") || name.starts_with("s_cbranch") {
-                if (imm as i16) < 0 {
-                    counts[18] += 1;
-                }
-            }
+        if let Fields::Sopp { imm } = fields
+            && (name.starts_with("s_branch") || name.starts_with("s_cbranch"))
+            && (imm as i16) < 0
+        {
+            counts[18] += 1;
         }
     }
     (stage, wave64, counts)
@@ -506,10 +508,9 @@ fn validate_dxv(dxv: &Path, dxil: &[u8], hash: &str) -> String {
         .parent()
         .and_then(|p| p.parent())
         .map(|p| p.join("lib"))
+        && lib_dir.is_dir()
     {
-        if lib_dir.is_dir() {
-            cmd.env("LD_LIBRARY_PATH", lib_dir);
-        }
+        cmd.env("LD_LIBRARY_PATH", lib_dir);
     }
     let res = cmd.output();
     let _ = fs::remove_file(&path);
@@ -799,7 +800,7 @@ fn print_summary(rows: &[Row], heavy: &HashMap<String, f64>, top_n: usize, elaps
     if !heavy_rows.is_empty() {
         println!("\nTop {} heavy cardmeter shaders ({} matched):", top_n, heavy_rows.len());
         println!(
-            "{:<16} {:>6} {:>3} {:>3} {:>6} {:>7} {:>5} {:>6} {:>5} {:>5} {:>5} {:>5} {:>4} {:>4} {:>5} {:>5} {:>4} {}",
+            "{:<16} {:>6} {:>3} {:>3} {:>6} {:>7} {:>5} {:>6} {:>5} {:>5} {:>5} {:>5} {:>4} {:>4} {:>5} {:>5} {:>4} dxv",
             "hash",
             "listms",
             "stg",
@@ -816,8 +817,7 @@ fn print_summary(rows: &[Row], heavy: &HashMap<String, f64>, top_n: usize, elaps
             "loop",
             "c_f16",
             "c_pk",
-            "c_mm",
-            "dxv"
+            "c_mm"
         );
         for (ms, r) in heavy_rows.iter().take(top_n) {
             let ratio = if r.rdna[0] > 0 {
@@ -1005,8 +1005,8 @@ fn compare_tsvs(before_path: &Path, after_path: &Path, heavy: &HashMap<String, f
             top_n, hb, ha, hd, hp
         );
         println!(
-            "{:<16} {:>6} {:>3} {:>7} {:>7} {:>7} {:>7} {:>5} {:>5} {:>4} {:>4} {:>4} {}",
-            "hash", "listms", "stg", "before", "after", "delta", "pct", "blive", "alive", "buav", "auav", "pair", "dxv"
+            "{:<16} {:>6} {:>3} {:>7} {:>7} {:>7} {:>7} {:>5} {:>5} {:>4} {:>4} {:>4} dxv",
+            "hash", "listms", "stg", "before", "after", "delta", "pct", "blive", "alive", "buav", "auav", "pair"
         );
         for (ms, br, ar) in heavy_list.iter().take(top_n) {
             let d = i64::from(ar.dxil[0]) - i64::from(br.dxil[0]);

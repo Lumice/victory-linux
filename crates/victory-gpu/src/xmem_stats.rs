@@ -585,7 +585,7 @@ mod tests {
             0,
             UsageSnapshot {
                 virtual_gpu_optimal_bytes: 11 * 1024 * MIB,
-                virtual_standard_bytes: 1 * 1024 * MIB,
+                virtual_standard_bytes: 1024 * MIB,
                 ..Default::default()
             },
         );

@@ -1413,9 +1413,9 @@ mod tests {
         assert!(list.contains("731a39171b568298"));
 
         let s = shader("compute", b"leave-out-test-shader");
-        assert_eq!(match_leave_out(&[s.clone()], &list), None);
+        assert_eq!(match_leave_out(std::slice::from_ref(&s), &list), None);
         let mut with_s = list.clone();
         with_s.insert(s.hash.clone());
-        assert_eq!(match_leave_out(&[s.clone()], &with_s), Some(s.hash.as_str()));
+        assert_eq!(match_leave_out(std::slice::from_ref(&s), &with_s), Some(s.hash.as_str()));
     }
 }

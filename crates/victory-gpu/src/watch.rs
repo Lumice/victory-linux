@@ -1297,6 +1297,7 @@ impl Blocks {
     }
 
     /// The set's blocks in `range`, in order.
+    #[allow(dead_code)] // no caller yet
     fn range(&self, range: std::ops::Range<usize>) -> impl Iterator<Item = usize> + '_ {
         let first = range.start / 64;
         let last = (range.end.max(range.start + 1) - 1) / 64;
