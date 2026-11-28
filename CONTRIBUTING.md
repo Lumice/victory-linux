@@ -1,74 +1,63 @@
-# Contributing / how we work
+# Contributing
 
-Short version: **many cheap experiments, few expensive ceremonies.** One
-hypothesis per iteration: change → build → stage → trial → one log line → keep
-or drop. Reviews and write-ups are for builds we promote. Details of the
-runtime loop live in the workspace `WORKFLOW.md`; the branch map in
-[BRANCHES.md](BRANCHES.md).
+Bug reports and pull requests are welcome. Please read the
+[asset policy](docs/asset-policy.md) first: nothing from the game may ever
+enter this repository, its issues or its pull requests.
 
-## Fast loop (the default)
+## Reporting a bug
 
-1. **Change.** Work in your own worktree branch `linux/<sha8>-<slug>`
-   (`git worktree add victory-trial/wt/<task> -b linux/<sha8>-<slug>`), one
-   change per commit. Or pick one upstream commit from another fork.
-2. **Build** (offline toolchain, see [OUR-FORK.md](OUR-FORK.md)):
-   `cargo build --offline --release --bin victory --target x86_64-pc-windows-gnu`.
-3. **Stage** `target/x86_64-pc-windows-gnu/release/victory.exe` + the sidecar
-   `d3dcompiler_47.dll` (Microsoft 10.0.26100, no DXC) into
-   `victory-trial/<slug>/bin/`.
-4. **Trial** — one at a time on the RTX 5070 via `gpu run`, always with a fresh
-   run id:
-   `victory-trial/trial.sh --bin-dir victory-trial/<slug>/bin --profile victory-trial/profiles/<line>.env --run-id ge-<slug>-<n> --timeout 480|600|900 --commit $(git -C victory-linux rev-parse HEAD)`
-5. **Read the result**: `runs/<id>/result.json`, a few screenshots, the first
-   fatal line in `console.log`.
-6. **Log one line** in `victory-trial/LOG.md`:
-   `date | run id | exe sha12 | change | furthest milestone | fps | end`.
-7. **Keep or drop.** Helped or harmless → commit with the measurement;
-   otherwise revert.
+Open an issue with the bug report template. Include:
 
-Progress metric: furthest milestone on the ladder
-boot → Account Picker → intro movie → first 3D world frame → controllable
-player → leaves the cell → first boat mission → 30 crash-free minutes, plus fps
-at a fixed scene. A change that moves neither doesn't count.
+- GPU model and VRAM, driver version, and kernel/distribution.
+- Proton version (for example GE-Proton11-14), and whether the wineserver is
+  patched.
+- The branch and commit you built (`git rev-parse HEAD`).
+- Your settings: which `scripts/next8-env.sh` values you changed, the
+  `--console` flag, and `VICTORY_RENDER_SCALE`.
+- What happened and where in the game (for example "after the intro movie,
+  in the cell"), and how long into the run.
+- A short excerpt of the console log around the first error, as text.
 
-## Trial rules
+Never attach game files, executables, memory dumps, shader dumps or
+screenshots of the game. A short text description of what is on screen is
+enough.
 
-- **One GPU trial at a time** on the RTX 5070, launched only through
-  `gpu run --no-wait` (exit 75 = busy). Check `gpu status` first.
-- Every retail launch opens a **visible window** — announce it before launching.
-  The runner wakes the monitors, holds an idle inhibitor, and refuses to start
-  if an old window is still open.
-- **No builds or CPU-heavy work while a trial runs** (parallel builds skewed
-  earlier fps A/Bs). Build between trials.
-- **Never edit the runner mid-run** (`trial.sh`/`run.py` are read by a running
-  bash; check for a running trial first and wait).
-- Trials run network-isolated in a bwrap sandbox with the game mounted
-  **read-only**; never overwrite run evidence — use a new run id each time.
-- Trial length: `--timeout 480` for visual checks, `600` (default) for fps A/Bs,
-  `900` only when later scenes or promotion need them.
+## Pull requests
 
-## Promotion loop (only when a build beats the baseline)
+- One change per commit. State the measured effect in the commit message:
+  fps before and after in the same scene, or which visual problem is gone,
+  and on which GPU.
+- Keep the change small and say how you tested it.
+- Code from another fork: say which fork and commit it comes from.
+- Fill in the pull request template.
 
-1. One review of the diff since the last promoted branch; P0/P1 findings
-   (crashes, use-after-free, races, descriptor aliasing, broken visibility
-   gate) are fixed and re-run in the fast loop first.
-2. HW suites on the 5070 through `gpu run`; required: `OVERALL_HW_RC=0`.
-3. One confirming trial with the same profile.
-4. Name the branch, update HANDOFF (base, branch, exe sha12, profile, best run,
-   next step). Keep the previous promoted branch as the fallback.
+## Asset policy check
 
-## Commit style
+The pre-commit hook in `.githooks/` runs `cargo xtask policy --staged`, which
+refuses files that are binary, too large, not on the file-type allowlist, or
+contain long hex/base64 runs. Install it once:
 
-- **One change per commit**, with its measured effect in the message.
-- Commit as the repo owner — the identity is configured globally
-  (`Lumice <89531268+Lumice@users.noreply.github.com>`); **never override it**.
+```sh
+cargo xtask install-hooks
+```
 
-## Hard rules
+You can also run the check on the whole tree with `cargo xtask policy`.
 
-- **Retail data is read-only.** The game directory is input only; never modify,
-  commit, upload or copy retail binaries, dumps or screenshots outside the
-  workspace — and never into this repo.
-- **No uploads of workspace content.** Trials run network-isolated; upstream
-  fetches are fine.
-- **Pushing and upstream PRs need the owner's approval** — branches stay local
-  until then.
+## Tests
+
+Run the checks for the crate you changed before you open a pull request:
+
+```sh
+cargo check --target x86_64-pc-windows-gnu -p <crate> --tests
+cargo xtask policy
+```
+
+CI runs clippy and `cargo test --workspace` on Windows for every pull
+request. Tests that need real game files read their paths from environment
+variables and skip when those are unset.
+
+## How the maintainer tests
+
+The maintainer's fast loop and promotion steps are described in
+[OUR-FORK.md](OUR-FORK.md#maintainer-process). They use a local test harness
+that is not part of this repository.

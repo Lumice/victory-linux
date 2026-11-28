@@ -1,22 +1,25 @@
 # Branch map
 
-Every local branch `linux/<upstream-sha8>-<slug>` in this fork: `<sha8>` is the
-tracked upstream base (`<remote>/<sha8>`, read-only remotes), `<slug>` is our
-patch stack. "Our commits" = `git log --oneline <base>..<branch>` (newest
-first; integration branches contain merge commits of the experiment lines).
-"exe" = staged `victory.exe` sha256[:12] in the matching
-`victory-trial/<line>-<slug>/bin/` (`-` = nothing staged). "Verdict" = latest
-trial verdict from `../victory-trial/LOG.md` and the workspace `README.md`.
+Every branch `linux/<upstream-sha8>-<slug>` in this fork. `<sha8>` is the
+upstream commit the branch is based on and `<slug>` names our patch stack.
+The commit count is `git log --oneline <base>..<branch>`; integration
+branches contain merge commits of the experiment lines.
+
+"exe" is the first 12 hex digits of the sha256 of the `victory.exe` the
+maintainer built and tested from that branch (`-` = not built). Run ids such
+as `ge-meeyao-next8-walk-r1` and the verdicts come from the maintainer's
+local test harness and run log, which are not part of this repository.
 
 **A fresh clone should build `linux/3484a425-next8`** (current base, see below).
 
 ## 1. Current base — build this
 
-- `linux/3484a425-next8` @ `13c1bac4` — base meeyao/3484a425 — 121 commits — exe `c001b5a86310` — **CURRENT BASE**: best run `ge-meeyao-next8-walk-r1` static **11.25** / moving **11.17** true fps, 1% low 8.20/6.25, 0 crashes, VRAM peak 8,624/12,227 MiB, walked cell → corridor → Social Room by ~585 s (LOG 2026-11-28). Open: dark social-room floor (texture path), yard-veil flicker. Top: merge ambient2 into next8 (partialfix + full ambient bundle); stop the partial-texture re-upload churn; +118 more.
+- `linux/3484a425-next8` @ `13c1bac4` — base meeyao/3484a425 — 121 commits — exe `c001b5a86310` — **CURRENT BASE**: best run `ge-meeyao-next8-walk-r1` static **11.25** / moving **11.17** true fps, 1% low 8.20/6.25, 0 crashes, VRAM peak 8,624/12,227 MiB, walked cell → corridor → Social Room by ~585 s (2026-11-28). Open: dark social-room floor (texture path), yard-veil flicker. Top: merge ambient2 into next8 (partialfix + full ambient bundle); stop the partial-texture re-upload churn; +118 more.
 
 ## 2. Integration candidates (next bases, in order)
 
-- `linux/3484a425-next9` @ `02c738cd` — meeyao/3484a425 — 130 commits — exe `74e705b3738b` — **IN TRIAL**: next8 + razda + tuxports + hairfix. `ge-meeyao-next9-walk-r1` (cold) 11.48/11.25 true fps, 0 crashes; `ge-meeyao-next9-cold-r2` (fresh cache) 11.34/10.47; warm reruns queued (HANDOFF 2026-11-28).
+- `linux/3484a425-next10` @ `4461a428` — meeyao/3484a425 — next9 + G1 VRAM placement (`linux/3484a425-vram`) — exe `6d7ca9e7c0c2` — **NOT YET TESTED**: built, victory-gpu unit tests pass; no game run yet.
+- `linux/3484a425-next9` @ `02c738cd` — meeyao/3484a425 — 130 commits — exe `74e705b3738b` — **KEEP, next base candidate**: next8 + razda + tuxports + hairfix. `ge-meeyao-next9-walk-r3` (warm) 11.56/11.23 true fps; `ge-meeyao-next9-walk-r1` (cold) 11.48/11.25; `ge-meeyao-next9-cold-r2` (fresh cache) 11.34/10.47; 0 crashes in 3 runs (2026-11-28).
 - `linux/3484a425-next7` @ `5b666b28` — meeyao/3484a425 — 110 commits — exe `957731980a4f` — keep / base candidate: `ge-meeyao-next7-walk-r1` 10.85/10.78 true fps, 0 crashes, next6 black-wall regression fixed.
 - `linux/3484a425-next6` @ `e4e83717` — meeyao/3484a425 — 102 commits — exe `ed2964879eab` — **do not promote**: blotchy black corridor/Social-Room walls in `ge-meeyao-next6-walk-r1` (10.81/10.41, host-loaded).
 - `linux/3484a425-next5` @ `177bcdba` — meeyao/3484a425 — 97 commits — exe `ec144e12b23c` — keep: `ge-meeyao-next5-walk-r1` 11.96 static / 11.32 moving (+12.7% static vs `ge-meeyao-base2-ref-r1`); r2 hit a title cutscene null-deref.
@@ -25,11 +28,12 @@ trial verdict from `../victory-trial/LOG.md` and the workspace `README.md`.
 ## 3. Experiment branches (one change each, meeyao/3484a425 base)
 
 - `linux/3484a425-s2b` @ `2efbd726` — 122 commits — exe `2c992b4a997e` — **DROP vs next8**: `ge-meeyao-s2b-walk-r2` data-exact (0 mismatches in 21k checks), WHY_READ 10.8/10.2 → 0.0 ms, but moving 10.82 vs 11.17 (−3.1%), 1% low 4.18 vs 5.08 (sawtooth, cb +18 ms w/ CHECK=64); r1 hit the known prologue race at 69 s.
-- `linux/3484a425-vram` @ `5d3e6ff1` — 111 commits — exe `3feebb05a2b6` — experiment (G1 VRAM windows `VICTORY_CARD_WINDOWS_MB`); trials `ge-meeyao-vram-walk-r1` / `-plain0-r1` queued, not yet run (README queue).
-- `linux/3484a425-razda` @ `d0f516a7` — 122 commits — exe `23e0080ea1f0` — RAZDA4A-XEN CPU-side ports (own-list heap sync, unlocked settle, async bury/sweep); merged into next9, in trial.
-- `linux/3484a425-tuxports` @ `276d8499` — 123 commits — exe `9dc7a5319a5a` — TuxBox ports (count-buffer barrier before counted ExecuteIndirect, deriv quads); merged into next9, in trial.
-- `linux/3484a425-hairfix` @ `96f9b52e` — 124 commits — exe `198cea776cc0` — paired LDS sync + writelane-all lowering checks; merged into next9, in trial.
-- `linux/3484a425-cfgfix` @ `02c738cd` — 130 commits — exe `-` — parked: dxil-spirv crash shader `60ab0fc40445.cs` (HANDOFF); head == next9 merge.
+- `linux/3484a425-vram` @ `5d3e6ff1` — 111 commits — exe `3feebb05a2b6` — **KEEP** (G1 VRAM windows `VICTORY_CARD_WINDOWS_MB`, with `PLAIN_MB=192`): `ge-meeyao-vram-walk-r1` 12.93/12.22 true fps on its next7 base, 0 crashes; merged into next10.
+- `linux/3484a425-poolpatch` @ `80decea5` — 123 commits, on next8 code `13c1bac4` — exe `4894aa0d2490` — opt-in `VICTORY_TITLE_POOL_PATCH`: enlarges the game's Series S pool so `VICTORY_RENDER_SCALE=1.0` may fit; **NOT YET TESTED**.
+- `linux/3484a425-razda` @ `d0f516a7` — 122 commits — exe `23e0080ea1f0` — RAZDA4A-XEN CPU-side ports (own-list heap sync, unlocked settle, async bury/sweep); merged into next9 (tested there).
+- `linux/3484a425-tuxports` @ `276d8499` — 123 commits — exe `9dc7a5319a5a` — TuxBox ports (count-buffer barrier before counted ExecuteIndirect, deriv quads); merged into next9 (tested there).
+- `linux/3484a425-hairfix` @ `96f9b52e` — 124 commits — exe `198cea776cc0` — paired LDS sync + writelane-all lowering checks; merged into next9 (tested there).
+- `linux/3484a425-cfgfix` @ `02c738cd` — 130 commits — exe `-` — parked: dxil-spirv crash shader `60ab0fc40445.cs`; head == next9 merge.
 - `linux/3484a425-partialfix` @ `a6c6cbe6` — 111 commits — exe `1af7b94ab680` — partial-upload churn fix; merged into next8.
 - `linux/3484a425-ambient2` @ `93830a59` — 94 commits — exe `5d8ca7f4dd7a` — **KEEP, major visual win** (`ge-meeyao-ambient2-walk-r1`: Miss stand-in ran 5,118 frames, 0 missing depth; silhouette blocks/glowing eyes/floor glare gone, real SSR kept, 0 crashes); merged into next8. (`linux/3484a425-ambient` @ `efa55141`, 93 commits, exe `faa3d234fdd8`: crashed 134.6 s at image+0x4ebd74a, superseded by ambient2.)
 - `linux/3484a425-blackfix2` @ `98e75c08` — 93 commits — exe `f25d71589efc` — keep (`ge-meeyao-blackfix2-walk-r1`: placement throttle 13.4× cut, 0 black faces/walls/flashes); merged into next7. (`linux/3484a425-blackfix` @ `a790decd`, 89 commits, exe `4a5c43d1bf1b`: keep all 7 switches, `ge-meeyao-blackfix-walk-r1` 0 black faces in 475 shots, flicker −55%; merged into next6+.)
@@ -88,7 +92,6 @@ trial verdict from `../victory-trial/LOG.md` and the workspace `README.md`.
 
 ---
 
-Notes: all branches are local; none pushed. `linux/3484a425-docs` carries this
-documentation set (BRANCHES.md, OUR-FORK.md, CONTRIBUTING.md, README.md). Base
-choice and evidence: workspace `HANDOFF.md`; run evidence: `../victory-trial/LOG.md`
-and `../victory-trial/runs/<run-id>/result.json`.
+Notes: the `linux/3484a425-docs*` branches carry documentation only and are
+merged into `linux/3484a425-next8`. Test evidence (run logs, results) stays
+on the maintainer's machine and is not published.
