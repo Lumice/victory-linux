@@ -195,6 +195,14 @@ impl<'a> Lower<'a> {
                 return Err("a descriptor read only as data");
             }
         };
+        if std::env::var_os("VICTORY_DESC_KIND").is_some() {
+            eprintln!(
+                "DESC-KIND {:#x} {} sized={sized} kind={} uav={uav}",
+                inst.machine.offset,
+                inst.name(),
+                props.0 & 0xFFF
+            );
+        }
         let src = Source::Loaded { load: site, first };
         let h = self.handle(site, &src, false, props)?;
         let c = self.cur;
