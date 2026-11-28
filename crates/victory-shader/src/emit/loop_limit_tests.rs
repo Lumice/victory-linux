@@ -76,6 +76,7 @@ fn lowered(native: &NativeProgram, exits: bool) -> HostShader {
         root_uavs: r.root_uavs,
         root_indexed_views: res.root_indexed_views,
         half_views: r.half_views,
+        uint_views: r.uint_views,
     }
 }
 

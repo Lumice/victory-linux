@@ -548,7 +548,7 @@ fn tables_of(fssm: &[u8]) -> Result<Vec<Vec<DescLoad>>, ShaderError> {
             break;
         };
         let size = size as usize;
-        if offset != (mark + 24) as u64 || tag != TABLE_TAG || size % TABLE_ENTRY != 0 {
+        if offset != (mark + 24) as u64 || tag != TABLE_TAG || !size.is_multiple_of(TABLE_ENTRY) {
             continue;
         }
         let Some(entries) = payload.get(mark + 24..mark + 24 + size) else {

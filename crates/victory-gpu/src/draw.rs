@@ -4222,6 +4222,7 @@ impl State {
     /// with that view kept in its integer format
     /// (`descriptor::host::with_integer_views`); the title's own slot keeps
     /// the R32_FLOAT view every other program is shown.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn tables(
         &mut self,
         list: &HostList,
