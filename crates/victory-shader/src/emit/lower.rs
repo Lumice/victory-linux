@@ -10254,6 +10254,17 @@ impl<'a> Lower<'a> {
                 if let Some(&h) = self.handles.get(&key) {
                     return Ok(h);
                 }
+                if std::env::var_os("VICTORY_DESC_KIND").is_some() {
+                    // The view kind each heap descriptor load gets, for
+                    // checks against the console compiler's own table.
+                    eprintln!(
+                        "DESC-KIND {:#x} sampler={} kind={} uav={}",
+                        self.x.p.blocks[load.0].insts[load.1].machine.offset,
+                        u8::from(sampler),
+                        props.0 & 0xFFF,
+                        u8::from(props.0 & 0x1000 != 0)
+                    );
+                }
                 let index = self.heap_index(*load, *first, sampler)?;
                 // A waterfall loop's load at the first lane's offset reads
                 // each lane's own entry (see `resource::Waterfall`).
