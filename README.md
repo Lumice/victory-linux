@@ -1,4 +1,4 @@
-# victory-8gb-linux-fork: GTA VI (retail Xbox build) on Linux and NVIDIA
+# victory-linux: GTA VI (retail Xbox build) on Linux and NVIDIA
 
 This is a fork of [`meeyao/victory-8gb-linux`](https://github.com/meeyao/victory-8gb-linux).
 It is a VIctory-family runtime that runs the retail Xbox build of GTA VI on
@@ -69,8 +69,8 @@ Install the cross linker. Package names by distribution:
 Then, from a fresh clone:
 
 ```sh
-git clone https://github.com/Lumice/victory-8gb-linux-fork.git
-cd victory-8gb-linux-fork
+git clone https://github.com/Lumice/victory-linux.git
+cd victory-linux
 rustup toolchain install        # the version in rust-toolchain.toml
 rustup target add x86_64-pc-windows-gnu
 cargo build --release --bin victory --target x86_64-pc-windows-gnu
