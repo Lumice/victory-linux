@@ -21,18 +21,17 @@ Licensed GPL-3.0, the same as upstream ([LICENSE](LICENSE)).
 Branch to build: `main`, the default branch. It always points at the current
 recommended build, now [`linux/3484a425-next12`](BRANCHES.md).
 next12 is next11 plus opt-in borderless fullscreen and mouse look, and
-shader translator fixes ported from SlaktarnVI. The numbers below were
-measured on next11 in local test runs (600 s, Series S, RTX 5070 12 GB,
-patched GE-Proton11-14 wineserver); next12's own confirming runs are in
-progress. Run ids are the maintainer's local test-run ids; the logs are not
+shader translator fixes ported from SlaktarnVI. The numbers below come
+from next12's local confirming runs (600 s, Series S, RTX 5070 12 GB,
+patched GE-Proton11-14 wineserver). Run ids are the maintainer's local test-run ids; the logs are not
 part of this repo.
 
 | | 12 GB preset (recommended) | 8 GB preset |
 |---|---|---|
 | Internal resolution | 1920×1080 (`VICTORY_RENDER_SCALE=1.0` + pool patches) | 1280×720 (`VICTORY_RENDER_SCALE=0.667`) |
-| Frame rate | 13.66 fps standing, 13.20 walking (1% low 10.08 / 4.68) | 13.72 fps standing, 13.14 walking (1% low 10.44 / 5.24) |
-| VRAM | peak 9,533 MiB of 12,227 | peak 8,759 MiB of 12,227 |
-| Test run | `ge-meeyao-next11-q12-r1` | `ge-meeyao-next11-walk-r1` |
+| Frame rate | 13.92 fps standing, 13.31 walking (1% low 10.91 / 4.78) | 14.37 fps standing, 13.54 walking (1% low 11.83 / 5.23) |
+| VRAM | peak 9,830 MiB of 12,227 | peak 8,844 MiB of 12,227 |
+| Test run | `ge-meeyao-next12-q12-r1` | `ge-meeyao-next12-walk-r3` |
 
 Both runs: 0 crashes (each ended at its time limit), and the player walked
 from the cell through the corridor to the Social Room (~580 s). Native
@@ -226,6 +225,10 @@ slower.
   3D frame (~70 s). Start again if it happens.
 - For cards with less than 12 GB, use the 8 GB preset; it is not confirmed
   to fit in 8 GB.
+- The 8 GB preset runs without the pool patches, and the game's Series S GPU
+  pool is then about 96 % full. One of three 8 GB-preset test runs crashed
+  during boot (~28 s) with the pool that full. The 12 GB preset has room to
+  spare. Start again if it happens; a fix is being tested.
 
 ## More documentation
 
