@@ -43,6 +43,9 @@ VICTORY_NO_WATCHDOG=1
 
 # Pipelines that hang the NVIDIA driver are never compiled.
 VICTORY_DENY_PIPELINES='fdd56d97a806bcca,a1b20bc47e3c9597,e8c962358d862e3f,559d9f0184e15fe3'
+# 1,000 CS_RaytracingResolve pipelines that draw nothing with BVH_NO_HIT=1;
+# skipping them saves compile time. Source this file from the repository root.
+VICTORY_DENY_PIPELINES_FILE="$PWD/scripts/deny-raytracing-resolve.txt"
 
 # Draws, views and video planes.
 VICTORY_PIPELINE_WAIT_MS=0
