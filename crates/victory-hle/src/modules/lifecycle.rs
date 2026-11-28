@@ -397,6 +397,14 @@ extern "system" fn window_proc(
             return result;
         }
     }
+    // A held mouse is let go when the window stops being the active one
+    // (Alt+Tab, another window clicked), not only at the next input poll.
+    if (message == wm::WM_KILLFOCUS
+        || (message == wm::WM_ACTIVATE && wparam & 0xFFFF == wm::WA_INACTIVE as usize))
+        && super::gameinput::mouse_held()
+    {
+        super::gameinput::let_go();
+    }
     // While the mouse turns the camera its pointer is held in the window's
     // middle; hidden there.
     if message == wm::WM_SETCURSOR
