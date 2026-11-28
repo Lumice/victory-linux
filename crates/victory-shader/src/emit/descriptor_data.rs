@@ -91,19 +91,38 @@ impl<'a> Lower<'a> {
                 // A ray-tracing structure in a buffer of the host: read raw.
                 Fields::Image { .. } if un.starts_with("image_bvh") => ((11, 0), None),
                 Fields::Image { dim, .. } => {
-                    let kind = match dim {
-                        0 => 1,
-                        1 => 2,
-                        2 => 4,
-                        4 => 6,
-                        5 => 7,
+                    // A cube (array) the code samples as a 2D array, by the compiler's
+                    // table (`VICTORY_DESC_TABLE=1`): its handle is the cube's (`image`).
+                    let cube = (*dim == 5 && !uav)
+                        .then(|| self.table_entry(&src))
+                        .flatten()
+                        .map(|d| u32::from(d.kind))
+                        .filter(|&k| {
+                            k == u32::from(crate::native::KIND_CUBE)
+                                || k == u32::from(crate::native::KIND_CUBE_ARRAY)
+                        });
+                    let kind = match (cube, dim) {
+                        (Some(k), _) => k,
+                        (None, 0) => 1,
+                        (None, 1) => 2,
+                        (None, 2) => 4,
+                        (None, 4) => 6,
+                        (None, 5) => 7,
                         _ => return Err("an image dimension (cube or MSAA)"),
                     };
                     ((kind | u, 0x409), Some(kind))
                 }
                 Fields::Buffer { idxen, format, .. } => {
                     let stride = used.map_or(0, |u| u.stride);
-                    let props = if un.starts_with("buffer_load_format")
+                    // A typed buffer by the compiler's table (`VICTORY_DESC_TABLE=1`):
+                    // typed as its other uses are (`buffer`), one uint32 per element
+                    // where the code changes it with atomics.
+                    let tabled = self.table_entry(&src).is_some_and(|d| {
+                        d.kind == crate::native::KIND_TYPED_BUFFER
+                    });
+                    let props = if tabled {
+                        (10 | u, if un.starts_with("buffer_atomic_") { 0x105 } else { 0x409 })
+                    } else if un.starts_with("buffer_load_format")
                         || un.starts_with("buffer_store_format")
                     {
                         (10 | u, 0x409)
@@ -213,10 +232,17 @@ impl<'a> Lower<'a> {
             Some(kind) => {
                 let one = self.s.m.i32(1);
                 let w = field(self, 0);
+                // A cube's faces are its layers: 6 a cube.
+                let six = self.s.m.i32(6);
                 let (height, depth) = match kind {
                     1 => (one, one),
                     2 => (field(self, 1), one),
+                    5 => (field(self, 1), six),
                     6 => (one, field(self, 1)),
+                    9 => {
+                        let cubes = field(self, 2);
+                        (field(self, 1), self.s.m.bin(c, Bin::Mul, cubes, six))
+                    }
                     _ => (field(self, 1), field(self, 2)),
                 };
                 let levels = if uav { one } else { field(self, 3) };
@@ -240,7 +266,7 @@ impl<'a> Lower<'a> {
                 let hi = self.s.m.bin(c, Bin::And, hi, mask);
                 let ht = self.s.m.bin(c, Bin::Shl, height, k14);
                 let d2 = self.s.m.bin(c, Bin::Or, hi, ht);
-                let ty = [0, 8, 9, 0, 10, 0, 12, 13][kind as usize];
+                let ty = [0, 8, 9, 0, 10, 11, 12, 13, 0, 11][kind as usize];
                 let base = k(self, 0xFAC | ty << 28);
                 let last = self.s.m.bin(c, Bin::Shl, levels, k16);
                 let d3 = self.s.m.bin(c, Bin::Or, base, last);

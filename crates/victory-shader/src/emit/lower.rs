@@ -217,6 +217,9 @@ fn half_shift(width: u32) -> u32 {
 struct Lower<'a> {
     s: Shader,
     x: &'a Parts<'a>,
+    /// The console compiler's descriptor-load table by `s_load` offset
+    /// (`VICTORY_DESC_TABLE=1`, [`super::desc_loads`]).
+    table: HashMap<u32, crate::native::DescLoad>,
     bad: &'a HashMap<Value, Why>,
     lane_fail: HashMap<Value, Why>,
     vals: HashMap<Value, Val>,
@@ -4110,6 +4113,7 @@ impl<'a> Lower<'a> {
         Lower {
             s,
             x,
+            table: super::desc_loads().into_iter().map(|d| (d.offset, d)).collect(),
             bad,
             lane_fail: HashMap::new(),
             vals: HashMap::new(),
@@ -10201,6 +10205,18 @@ impl<'a> Lower<'a> {
     }
 
     /// The used-resource entry a descriptor loaded from a table falls in.
+    /// The compiler's table entry of the load `src` reads, if it lists it.
+    pub(super) fn table_entry(&self, src: &Source) -> Option<crate::native::DescLoad> {
+        let Source::Loaded { load, .. } = src else {
+            return None;
+        };
+        let inst = self.x.p.blocks.get(load.0)?.insts.get(load.1)?;
+        if !matches!(inst.fields, Fields::Smem { .. }) {
+            return None;
+        }
+        self.table.get(&(inst.machine.offset as u32)).copied()
+    }
+
     fn used_kind(&self, src: &Source) -> Option<&'a UsedResource> {
         if let Source::Phi { args, .. } | Source::Select { args, .. } | Source::Lanes { args, .. } =
             src
@@ -14240,6 +14256,29 @@ impl<'a> Lower<'a> {
             || self
                 .used_kind(src)
                 .is_some_and(|u| u.kind == ResourceType::Uav);
+        // A cube or cube array the code samples as a 2D array (layer = 6 x
+        // index + face, face coordinates in 0..1), by the compiler's table
+        // (`VICTORY_DESC_TABLE=1`): sampled as the cube (array) it is, so the
+        // handle matches the cube view the host keeps in its slot.
+        let cube_layers = (*dim == 5
+            && !*unorm
+            && matches!(
+                name,
+                "image_sample"
+                    | "image_sample_cl"
+                    | "image_sample_lz"
+                    | "image_sample_l"
+                    | "image_sample_b"
+                    | "image_sample_b_cl"
+                    | "image_sample_c"
+                    | "image_sample_c_cl"
+                    | "image_sample_c_lz"
+            ))
+        .then(|| self.table_entry(src))
+        .flatten()
+        .map(|d| d.kind)
+        .filter(|&k| k == crate::native::KIND_CUBE || k == crate::native::KIND_CUBE_ARRAY);
+        let kind = cube_layers.map_or(kind, u32::from);
         let props = (kind | if uav { 0x1000 } else { 0 }, 0x409);
         if let Some(op) = name.strip_prefix("image_atomic_") {
             // GLC returns the old value. DXIL implements subtraction by adding
@@ -14512,7 +14551,24 @@ impl<'a> Lower<'a> {
                 let x = addr_packed(self, coord_base, k)?;
                 *slot = to_float(self, x);
             }
-            if kind == 5 {
+            if cube_layers.is_some() {
+                // The layer rounds to the nearest whole one (even on a tie);
+                // its face is the layer mod 6, the cube the rest.
+                let k = |l: &mut Self, v: f32| l.s.m.f32(v.to_bits());
+                let (one, half, six) = (k(self, 1.0), k(self, 0.5), k(self, 6.0));
+                let layer = self.unary(26, cs[2]);
+                let up = self.s.m.bin(c, Bin::Add, layer, half);
+                let sixths = self.s.m.bin(c, Bin::SDiv, up, six);
+                let cube = self.unary(27, sixths);
+                let whole = self.s.m.bin(c, Bin::Mul, cube, six);
+                let face = self.s.m.bin(c, Bin::Sub, layer, whole);
+                // Face coordinates as a cube sample has them (1..2).
+                let s_ = self.s.m.bin(c, Bin::Add, cs[0], one);
+                let t_ = self.s.m.bin(c, Bin::Add, cs[1], one);
+                let dir = self.cube_direction(s_, t_, face);
+                cs[..3].copy_from_slice(&dir);
+                cs[3] = if kind == 9 { cube } else { fu };
+            } else if kind == 5 {
                 let dir = self.cube_direction(cs[0], cs[1], cs[2]);
                 cs[..3].copy_from_slice(&dir);
             }
@@ -14555,7 +14611,7 @@ impl<'a> Lower<'a> {
                 }
                 return Ok(());
             }
-            let offsets = if kind == 5 {
+            let offsets = if kind == 5 || kind == 9 {
                 0
             } else {
                 (coords - usize::from(kind == 6 || kind == 7)).min(3)
@@ -15133,6 +15189,25 @@ impl<'a> Lower<'a> {
         if let Some(x) = extra {
             off = self.s.m.bin(c, Bin::Add, off, x);
         }
+        // An atomic on a typed buffer UAV (`RWBuffer<uint>`) by the compiler's
+        // table (`VICTORY_DESC_TABLE=1`): the host keeps the title's typed
+        // view in that slot, so a raw or structured access would read a
+        // descriptor of another type. Its element: the index plus the byte
+        // offset in dwords (typed atomics are on 32-bit single-channel
+        // formats, whose elements are 4 bytes).
+        let typed_atomic = (atomic.is_some()
+            && !typed
+            && self.table_entry(src).is_some_and(|d| {
+                d.class == crate::native::CLASS_UAV && d.kind == crate::native::KIND_TYPED_BUFFER
+            }))
+        .then(|| {
+            let two = self.s.m.i32(2);
+            let dwords = self.s.m.bin(c, Bin::LShr, off, two);
+            match index {
+                Some(i) => self.s.m.bin(c, Bin::Add, i, dwords),
+                None => dwords,
+            }
+        });
         // A buffer the program picks from the view heap by an index it
         // computes: no used-resource entry gives its stride, the host's
         // table by heap slot does; the access becomes a raw one at the
@@ -15296,21 +15371,26 @@ impl<'a> Lower<'a> {
         if let Some(op) = atomic {
             let d = data.as_ref().ok_or("buffer atomic data")?;
             let vals = self.vgprs(inst, d, if op == u32::MAX { 2 } else { 1 })?;
-            let (h, coords) = match index {
-                // A raw buffer (stride 1) read by index: the index is the byte.
-                Some(index) if used.is_some_and(|u| u.stride == 1) => {
-                    let byte = self.s.m.bin(c, Bin::Add, index, off);
-                    (self.handle(site, src, false, (11 | u, 0))?, [byte, iu, iu])
-                }
-                Some(index) => {
-                    let stride = used.map_or(0, |u| u.stride);
-                    if stride < 4 || !stride.is_multiple_of(4) {
-                        return Err("a structured buffer of unknown stride");
+            // One uint32 per element of a typed view (see `typed_atomic`).
+            let (h, coords) = if let Some(element) = typed_atomic {
+                (self.handle(site, src, false, (10 | 0x1000, 0x105))?, [element, iu, iu])
+            } else {
+                match index {
+                    // A raw buffer (stride 1) read by index: the index is the byte.
+                    Some(index) if used.is_some_and(|u| u.stride == 1) => {
+                        let byte = self.s.m.bin(c, Bin::Add, index, off);
+                        (self.handle(site, src, false, (11 | u, 0))?, [byte, iu, iu])
                     }
-                    let h = self.handle(site, src, false, (12 | u, stride))?;
-                    (h, [index, off, iu])
+                    Some(index) => {
+                        let stride = used.map_or(0, |u| u.stride);
+                        if stride < 4 || !stride.is_multiple_of(4) {
+                            return Err("a structured buffer of unknown stride");
+                        }
+                        let h = self.handle(site, src, false, (12 | u, stride))?;
+                        (h, [index, off, iu])
+                    }
+                    None => (self.handle(site, src, false, (11 | u, 0))?, [off, iu, iu]),
                 }
-                None => (self.handle(site, src, false, (11 | u, 0))?, [off, iu, iu]),
             };
             let Operand::Vector { reg, .. } = *d else {
                 return Err("buffer atomic data");

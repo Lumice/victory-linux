@@ -226,6 +226,9 @@ pub(crate) struct TestInspect {
     pub is_helper_lane_calls: u32,
     /// The mode of every `dx.op.barrier`, in block order.
     pub barrier_modes: Vec<u32>,
+    /// [`Shader::handle_props`].
+    pub handle_props: Vec<(u32, u32)>,
+    pub atomic_bin_op_calls: u32,
 }
 
 pub(crate) struct Shader {
@@ -261,6 +264,9 @@ pub(crate) struct Shader {
     /// Quad-local reads lowered via `quad_read` (tests only).
     #[cfg(test)]
     pub quad_reads: u32,
+    /// The annotation of every heap handle made, in order (tests only).
+    #[cfg(test)]
+    pub handle_props: Vec<(u32, u32)>,
     /// A compute shader with this thread-group size.
     pub threads: Option<[u32; 3]>,
     /// The wave size a compute shader requires (`WaveSize`).
@@ -320,6 +326,8 @@ impl Shader {
             nonuniform_handles: 0,
             #[cfg(test)]
             quad_reads: 0,
+            #[cfg(test)]
+            handle_props: Vec::new(),
             threads: None,
             wave_size: None,
             lds_dwords: 0,
@@ -545,6 +553,9 @@ impl Shader {
             props
         };
         self.nonuniform_handles += u32::from(nonuniform);
+        #[cfg(test)]
+        self.handle_props.push(props);
+
         let (s, n) = (self.m.bool(sampler), self.m.bool(nonuniform));
         let h = self.op(
             block,
@@ -579,6 +590,8 @@ impl Shader {
             wave_active_ballot_calls: this.m.count_calls("dx.op.waveActiveBallot"),
             is_helper_lane_calls: this.m.count_calls("dx.op.isHelperLane.i1"),
             barrier_modes: this.m.call_modes("dx.op.barrier"),
+            handle_props: this.handle_props.clone(),
+            atomic_bin_op_calls: this.m.count_calls("dx.op.atomicBinOp.i32"),
         };
         (dxil, census, all_priv_unnamed, inspect)
     }

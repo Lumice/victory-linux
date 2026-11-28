@@ -85,6 +85,8 @@
 
 mod bitcode;
 mod container;
+#[cfg(test)]
+mod desc_table_tests;
 #[cfg(all(test, windows))]
 mod descriptor_tests;
 #[cfg(all(test, windows))]
@@ -330,6 +332,81 @@ pub fn group_sync() -> u8 {
 pub fn shader_opt() -> u32 {
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("VICTORY_SHADER_OPT").ok().as_deref()))
+}
+
+/// Whether descriptors are typed by the console compiler's own table of
+/// descriptor loads (`VICTORY_DESC_TABLE=1`; off by default):
+/// - typed buffer UAVs (`RWBuffer<uint>`) that the code changes with
+///   `buffer_atomic_*` get typed atomic operations, matching the typed view
+///   the host keeps in their heap slot (before: raw or structured ones);
+/// - a cube or cube array the code samples as a 2D array (layer = 6 x
+///   index + face) is sampled as the cube (array) it is, by direction.
+///
+/// Part of the translation: the switch scan in `build.rs` hashes
+/// `VICTORY_DESC_TABLE` into [`translation_fingerprint`].
+pub fn desc_table() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_DESC_TABLE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DESC_TABLE").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_DESC_TABLE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with [`desc_table`] forced to `on` (tests).
+#[cfg(test)]
+pub(crate) fn with_desc_table<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let prev = TEST_DESC_TABLE.replace(Some(on));
+    let r = f();
+    TEST_DESC_TABLE.set(prev);
+    r
+}
+
+thread_local! {
+    /// The descriptor-load table of the program being translated ([`emit`]).
+    static DESC_LOADS: std::cell::RefCell<Vec<crate::native::DescLoad>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Runs `f` with `loads` as the program's descriptor-load table.
+pub(crate) fn with_desc_loads<R>(loads: Vec<crate::native::DescLoad>, f: impl FnOnce() -> R) -> R {
+    let prev = DESC_LOADS.replace(loads);
+    let r = f();
+    DESC_LOADS.set(prev);
+    r
+}
+
+/// The descriptor-load table [`with_desc_loads`] set, if [`desc_table`] is on.
+pub(crate) fn desc_loads() -> Vec<crate::native::DescLoad> {
+    if desc_table() {
+        DESC_LOADS.with_borrow(|t| t.clone())
+    } else {
+        Vec::new()
+    }
+}
+
+/// The table of `native` in container `c`: the program in its `DXIL` part
+/// whose code is `native`'s.
+fn desc_loads_of(c: &Container, native: &NativeProgram) -> Vec<crate::native::DescLoad> {
+    let Some(dxil) = c.part(FourCC::DXIL) else {
+        return Vec::new();
+    };
+    let (Ok(programs), Ok(tables)) = (
+        crate::native_programs(dxil.data),
+        crate::native::descriptor_loads(dxil.data),
+    ) else {
+        return Vec::new();
+    };
+    programs
+        .iter()
+        .position(|p| p.code == native.code)
+        .and_then(|i| tables.get(i).cloned())
+        .unwrap_or_default()
 }
 
 /// Idiom recovery for strict-IEEE VALU sequences (`VICTORY_SHADER_IDIOM=1`,
@@ -1367,23 +1444,47 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
             offset: 0,
             what: "a container without a vertex, pixel, compute or mesh program",
         })?;
-    let p = crate::spill::build(&native)?;
-    // Structurisation first: tracing per-lane descriptors needs it (its
-    // failure is reported after the earlier stages').
-    let st = structure::structure(&p);
-    let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
-    let io = io::raise(&p, &native)?;
-    let st = st?;
-    if wave_wide_branches()
-        && let Some(shader) = wave_wide_form(&c, &native, &p, &io, &res)
-    {
-        return Ok(shader);
-    }
-    emit(&c, &native, &p, &st, &io, &res)
+    let loads = if desc_table() {
+        desc_loads_of(&c, &native)
+    } else {
+        Vec::new()
+    };
+    with_desc_loads(loads, || {
+        let p = crate::spill::build(&native)?;
+        // Structurisation first: tracing per-lane descriptors needs it (its
+        // failure is reported after the earlier stages').
+        let st = structure::structure(&p);
+        let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
+        let io = io::raise(&p, &native)?;
+        let st = st?;
+        if wave_wide_branches()
+            && let Some(shader) = wave_wide_form(&c, &native, &p, &io, &res)
+        {
+            return Ok(shader);
+        }
+        emit(&c, &native, &p, &st, &io, &res)
+    })
 }
 
 /// Emits a program whose earlier stages already ran.
 pub fn emit(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<HostShader, ShaderError> {
+    let loads = if desc_table() {
+        desc_loads_of(c, native)
+    } else {
+        Vec::new()
+    };
+    with_desc_loads(loads, || emit_untabled(c, native, p, st, io, res))
+}
+
+/// [`emit`] once the descriptor-load table is set.
+fn emit_untabled(
     c: &Container,
     native: &NativeProgram,
     p: &ir::Program,

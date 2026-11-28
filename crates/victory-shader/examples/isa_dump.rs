@@ -100,8 +100,13 @@ fn main() {
             }
             if translate {
                 eprintln!("## {hash}");
-                if let Err(e) = victory_shader::emit::translate(blob) {
-                    eprintln!("TRANSLATE-ERR {e}");
+                match victory_shader::emit::translate(blob) {
+                    // A fingerprint of the result, to tell which translations a switch changes.
+                    Ok(shader) => eprintln!(
+                        "TRANSLATE-OK {}",
+                        &blake3::hash(&shader.dxil).to_hex()[..16]
+                    ),
+                    Err(e) => eprintln!("TRANSLATE-ERR {e}"),
                 }
             }
             let (text, n, e) = dump(blob, res);

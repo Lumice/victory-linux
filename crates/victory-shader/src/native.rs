@@ -60,6 +60,13 @@
 //! record +0x4c u32 LDS bytes (`lds_byte_size`; mesh programs read it here)
 //! ```
 //!
+//! After each program's entry name, the compiler's table of the descriptor
+//! loads it tagged ([`descriptor_loads`]): `DEADBEEF DEADBEEF`, u64 table
+//! offset (payload-relative), u32 size in bytes, u32 7, then 16-byte entries:
+//! u32 byte offset of the `s_load`, u8 1 bound / 2 dynamic, u8 class (0 SRV,
+//! 1 UAV, 2 CBV, 3 sampler), u8 DXIL resource kind, u8 0, u32 register, u32
+//! space (0 for dynamic loads). Not every descriptor load is listed.
+//!
 //! Rows are registers of the container's signature parts (`ISG1`, `OSG1`).
 //! Merged stages keep their stage data in another layout (not read).
 //!
@@ -443,6 +450,140 @@ pub fn float_mode_of(part: &[u8], stage: HwStage) -> Option<u32> {
         return u32_at(record, RECORD_FLOAT_MODE).ok();
     }
     None
+}
+
+/// A descriptor load as the console compiler's table lists it: what the
+/// `s_load_dword*` at `offset` reads, by the HLSL declaration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DescLoad {
+    /// Byte offset of the `s_load` in the program's code.
+    pub offset: u32,
+    /// Picked from a heap by an index the code computes (SM 6.6).
+    pub dynamic: bool,
+    /// 0 SRV, 1 UAV, 2 CBV, 3 sampler.
+    pub class: u8,
+    /// DXIL resource kind: 1 Texture1D, 2 Texture2D, 4 Texture3D, 5
+    /// TextureCube, 7 Texture2DArray, 9 TextureCubeArray, 10 typed buffer,
+    /// 11 raw buffer, 12 structured buffer, 13 constant buffer, 14 sampler,
+    /// 16 ray-tracing structure.
+    pub kind: u8,
+    /// Shader register and space (0 for dynamic loads).
+    pub register: u32,
+    pub space: u32,
+}
+
+/// Typed-buffer resource kind of [`DescLoad::kind`].
+pub const KIND_TYPED_BUFFER: u8 = 10;
+/// TextureCube and TextureCubeArray kinds of [`DescLoad::kind`].
+pub const KIND_CUBE: u8 = 5;
+pub const KIND_CUBE_ARRAY: u8 = 9;
+/// UAV class of [`DescLoad::class`].
+pub const CLASS_UAV: u8 = 1;
+
+const TABLE_MARK: [u8; 8] = [0xEF, 0xBE, 0xAD, 0xDE, 0xEF, 0xBE, 0xAD, 0xDE];
+const TABLE_TAG: u32 = 7;
+const TABLE_ENTRY: usize = 16;
+
+/// The compiler's descriptor-load table of each native program in a `DXIL`
+/// part, in [`native_programs`] order; empty for a program without one.
+/// A table belongs to the program whose code and tables precede it most
+/// closely in the payload.
+pub fn descriptor_loads(part: &[u8]) -> Result<Vec<Vec<DescLoad>>, ShaderError> {
+    if part.get(XDAT_OFFSET..XDAT_OFFSET + 4) != Some(b"XDAT") {
+        return Ok(Vec::new());
+    }
+    let count = u32_at(part, XDAT_OFFSET + 4)? as usize;
+    if count > MAX_XDAT_ENTRIES {
+        return Err(Malformed("implausible XDAT entry count"));
+    }
+    let mut out = Vec::new();
+    for i in 0..count {
+        let at = XDAT_OFFSET + 12 + 12 * i;
+        if u32_at(part, at)? != KIND_NATIVE {
+            continue;
+        }
+        let offset = u32_at(part, at + 4)?.into();
+        let size = u32_at(part, at + 8)?.into();
+        let blob = bytes(part, offset, size).ok_or(Malformed("XDAT entry out of bounds"))?;
+        out.extend(tables_of(&unpack(blob)?)?);
+    }
+    Ok(out)
+}
+
+/// [`descriptor_loads`] of one unpacked FSSM blob.
+fn tables_of(fssm: &[u8]) -> Result<Vec<Vec<DescLoad>>, ShaderError> {
+    let payload = fssm.get(FSSM_HEADER..).unwrap_or(&[]);
+    // Each program's last known byte: past its code and root tables.
+    let mut anchors = Vec::new();
+    for (_, at) in SLOTS {
+        let start = u64_at(payload, at)?;
+        if start == ABSENT {
+            continue;
+        }
+        let record =
+            bytes(payload, start, RECORD_SIZE).ok_or(Malformed("FSSM record out of bounds"))?;
+        let end = |off: usize, len: u64| u64_at(record, off).map(|o| o.saturating_add(len));
+        let layout_n = ENTRY_SIZE * u64::from(u32_at(record, RECORD_COUNTS)?);
+        let used_n = ENTRY_SIZE * u64::from(u32_at(record, RECORD_COUNTS + 4)?);
+        let anchor = end(0, u64_at(record, 8)?)?
+            .max(if layout_n > 0 { end(RECORD_LAYOUT, layout_n)? } else { 0 })
+            .max(if used_n > 0 { end(RECORD_USED, used_n)? } else { 0 })
+            .max(start + RECORD_SIZE);
+        anchors.push(anchor);
+    }
+    let mut tables = vec![Vec::new(); anchors.len()];
+    // Every self-consistent table header: its table starts right after it.
+    let mut at = 0;
+    while let Some(found) = payload
+        .get(at..)
+        .and_then(|rest| rest.windows(8).position(|w| w == TABLE_MARK))
+    {
+        let mark = at + found;
+        at = mark + 1;
+        let (Ok(offset), Ok(size), Ok(tag)) = (
+            u64_at(payload, mark + 8),
+            u32_at(payload, mark + 16),
+            u32_at(payload, mark + 20),
+        ) else {
+            break;
+        };
+        let size = size as usize;
+        if offset != (mark + 24) as u64 || tag != TABLE_TAG || size % TABLE_ENTRY != 0 {
+            continue;
+        }
+        let Some(entries) = payload.get(mark + 24..mark + 24 + size) else {
+            continue;
+        };
+        let loads: Vec<DescLoad> = entries
+            .chunks_exact(TABLE_ENTRY)
+            .map(|e| DescLoad {
+                offset: le32(e, 0),
+                dynamic: e[4] == 2,
+                class: e[5],
+                kind: e[6],
+                register: le32(e, 8),
+                space: le32(e, 12),
+            })
+            .collect();
+        if entries
+            .chunks_exact(TABLE_ENTRY)
+            .any(|e| !matches!(e[4], 1 | 2) || e[5] > 3 || e[7] != 0)
+        {
+            continue;
+        }
+        // The program that comes last before the table.
+        if let Some(owner) = anchors
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| **a <= mark as u64)
+            .max_by_key(|(_, a)| **a)
+            .map(|(i, _)| i)
+        {
+            tables[owner] = loads;
+        }
+        at = mark + 24 + size;
+    }
+    Ok(tables)
 }
 
 /// The native programs in a `DXIL` part's data; empty for the PC layout.
@@ -881,6 +1022,85 @@ mod tests {
                 },
             ]
         );
+    }
+
+    /// Appends a descriptor-load table (header and entries) to an FSSM blob,
+    /// with `junk` bytes before it (an entry name, say).
+    fn add_table(blob: &mut Vec<u8>, junk: &[u8], tag: u32, entries: &[[u8; 16]]) {
+        blob.extend_from_slice(junk);
+        let mark = blob.len() - FSSM_HEADER;
+        blob.extend_from_slice(&TABLE_MARK);
+        blob.extend_from_slice(&((mark + 24) as u64).to_le_bytes());
+        blob.extend_from_slice(&((16 * entries.len()) as u32).to_le_bytes());
+        blob.extend_from_slice(&tag.to_le_bytes());
+        for e in entries {
+            blob.extend_from_slice(e);
+        }
+        let payload = (blob.len() - FSSM_HEADER) as u64;
+        blob[8..16].copy_from_slice(&payload.to_le_bytes());
+    }
+
+    fn entry(offset: u32, kind: u8, class: u8, bound: bool, register: u32, space: u32) -> [u8; 16] {
+        let mut e = [0u8; 16];
+        e[0..4].copy_from_slice(&offset.to_le_bytes());
+        e[4] = if bound { 1 } else { 2 };
+        e[5] = class;
+        e[6] = kind;
+        e[8..12].copy_from_slice(&register.to_le_bytes());
+        e[12..16].copy_from_slice(&space.to_le_bytes());
+        e
+    }
+
+    #[test]
+    fn reads_descriptor_load_tables() {
+        let mut blob = fssm(&[(HwStage::Vs, &VS_CODE), (HwStage::Ps, &PS_CODE)]);
+        // A header with another tag is something else; the next is the table.
+        add_table(&mut blob, b"PS_Name\0", 3, &[entry(4, 2, 0, true, 1, 0)]);
+        add_table(
+            &mut blob,
+            b"x",
+            TABLE_TAG,
+            &[
+                entry(0x28, KIND_TYPED_BUFFER, CLASS_UAV, true, 23, 1),
+                entry(0x40, KIND_CUBE_ARRAY, 0, false, 0, 0),
+            ],
+        );
+        let data = part(&[(KIND_NATIVE, &xbch(&blob))]);
+        assert_eq!(native_programs(&data).unwrap().len(), 2);
+        let tables = descriptor_loads(&data).unwrap();
+        // In program order: the vertex program's first, which has none.
+        assert_eq!(tables.len(), 2);
+        assert!(tables[0].is_empty());
+        assert_eq!(
+            tables[1],
+            [
+                DescLoad {
+                    offset: 0x28,
+                    dynamic: false,
+                    class: CLASS_UAV,
+                    kind: KIND_TYPED_BUFFER,
+                    register: 23,
+                    space: 1
+                },
+                DescLoad {
+                    offset: 0x40,
+                    dynamic: true,
+                    class: 0,
+                    kind: KIND_CUBE_ARRAY,
+                    register: 0,
+                    space: 0
+                },
+            ]
+        );
+        // An entry that is no table entry (bound/dynamic byte 3) drops the table.
+        let mut bad = fssm(&[(HwStage::Ps, &PS_CODE)]);
+        let mut e = entry(0x28, KIND_TYPED_BUFFER, CLASS_UAV, true, 23, 1);
+        e[4] = 3;
+        add_table(&mut bad, b"", TABLE_TAG, &[e]);
+        let tables = descriptor_loads(&part(&[(KIND_NATIVE, &xbch(&bad))])).unwrap();
+        assert_eq!(tables, [Vec::<DescLoad>::new()]);
+        // No XDAT: the PC layout.
+        assert!(descriptor_loads(&[0; 64]).unwrap().is_empty());
     }
 
     #[test]
