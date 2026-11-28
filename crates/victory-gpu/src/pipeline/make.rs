@@ -48,6 +48,36 @@ pub(crate) fn parse_warm_block_secs(value: Option<&str>) -> Option<u64> {
 /// `VICTORY_WARM_AFTER_WORKERS` is set without `VICTORY_WARM_AFTER_SECS`.
 const DEFAULT_WARM_AFTER_SECS: u64 = 20;
 
+/// Default for `VICTORY_WARM_STALL_SECS`: how long the blocking boot
+/// warm-up waits once only in-flight pipelines are left and none of them has
+/// finished. The slowest compile seen is 3.4 s; a driver compile that never
+/// returns (CS_Prop_BatchNoCull `fdd56d97a806bcca` on NVIDIA, 2026-11-28:
+/// every next13 boot waited the whole 120 s for it) must not hold the boot.
+const DEFAULT_WARM_STALL_SECS: u64 = 10;
+
+/// Parses `VICTORY_WARM_STALL_SECS=<N>` (seconds): once nothing is left to
+/// start and no pipeline has finished for this long, the boot warm-up stops
+/// waiting for the ones still in flight (they keep compiling in the
+/// background). Unset, empty or invalid uses [`DEFAULT_WARM_STALL_SECS`];
+/// `"0"` waits for them up to `VICTORY_WARM_BLOCK_SECS` as before.
+fn parse_warm_stall_secs(value: Option<&str>) -> Duration {
+    let default = Duration::from_secs(DEFAULT_WARM_STALL_SECS);
+    let Some(raw) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+        return default;
+    };
+    match raw.parse::<u64>() {
+        Ok(secs) => Duration::from_secs(secs),
+        Err(_) => {
+            tracing::warn!(
+                value = raw,
+                default_secs = DEFAULT_WARM_STALL_SECS,
+                "VICTORY_WARM_STALL_SECS expects a non-negative integer (seconds); using the default"
+            );
+            default
+        }
+    }
+}
+
 /// Parses `VICTORY_WARM_DROP_ON_TIMEOUT`: on by default (`true`); `"0"` keeps
 /// un-started boot warm-up pipelines queued in the background as before.
 fn parse_warm_drop_on_timeout(value: Option<&str>) -> bool {
@@ -1378,6 +1408,9 @@ struct WarmOptions {
     drop_on_timeout: bool,
     after_early_workers: Option<usize>,
     after_early_window: Duration,
+    /// Stop waiting once only in-flight pipelines are left and none has
+    /// finished for this long (`Duration::ZERO` = wait up to `timeout`).
+    stall: Duration,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1391,6 +1424,9 @@ struct WarmSummary {
     dropped: usize,
     in_flight: usize,
     timed_out: bool,
+    /// Released early by `stall`: only in-flight pipelines were left and
+    /// none of them finished in time.
+    stalled: bool,
 }
 
 /// Drops un-started `EARLY` entries from `queue.early` on warm-up timeout,
@@ -1483,6 +1519,7 @@ fn warm_batch(batch: Vec<Arc<Pending>>, listed: usize, opts: WarmOptions) -> War
         pipelines = total,
         listed,
         timeout_secs = opts.timeout.as_secs(),
+        stall_secs = opts.stall.as_secs(),
         workers = active_workers,
         normal_workers = normal,
         drop_on_timeout = opts.drop_on_timeout,
@@ -1515,6 +1552,12 @@ fn warm_batch(batch: Vec<Arc<Pending>>, listed: usize, opts: WarmOptions) -> War
             }
         }
     }
+
+    // Resolved count and when it last changed, for the stall check.
+    let resolved_now = || batch.iter().filter(|p| p.made.get().is_some()).count();
+    let mut stalled = false;
+    let mut last_resolved = 0usize;
+    let mut last_resolved_at = started;
 
     let snapshot = || -> (u64, u64, usize, usize, usize, usize) {
         let mut denied_n = 0usize;
@@ -1583,6 +1626,19 @@ fn warm_batch(batch: Vec<Arc<Pending>>, listed: usize, opts: WarmOptions) -> War
                 // Recover any pipeline that hangs past `ABANDONED_US` identically
                 // to in-game recovery so a hung shader cannot stall warm-up forever.
                 let _ = sweep_abandoned(crate::host::now_us());
+                if !opts.stall.is_zero() {
+                    let resolved = resolved_now();
+                    if resolved != last_resolved {
+                        last_resolved = resolved;
+                        last_resolved_at = Instant::now();
+                    } else if last_resolved_at.elapsed() >= opts.stall
+                        && only_in_flight_left(&batch)
+                    {
+                        stalled = true;
+                        log_stalled(&batch, last_resolved_at.elapsed());
+                        break;
+                    }
+                }
                 continue;
             }
             let rest = opts.timeout.saturating_sub(started.elapsed());
@@ -1631,7 +1687,7 @@ fn warm_batch(batch: Vec<Arc<Pending>>, listed: usize, opts: WarmOptions) -> War
     }
 
     let (made, loaded, denied_n, failed, remaining, in_flight) = snapshot();
-    let timed_out = remaining > 0;
+    let timed_out = remaining > 0 && !stalled;
     if !pool_ok && timed_out && opts.drop_on_timeout {
         dropped = remaining;
     }
@@ -1649,6 +1705,7 @@ fn warm_batch(batch: Vec<Arc<Pending>>, listed: usize, opts: WarmOptions) -> War
         dropped,
         in_flight,
         deferred_queued,
+        stalled,
         workers = normal,
         after_early_workers = ?capped_early.map(|(w, _)| w),
         after_early_secs = ?capped_early.map(|(_, s)| s),
@@ -1686,6 +1743,36 @@ fn warm_batch(batch: Vec<Arc<Pending>>, listed: usize, opts: WarmOptions) -> War
         dropped,
         in_flight,
         timed_out,
+        stalled,
+    }
+}
+
+/// Whether every unresolved pipeline in `batch` is claimed by a worker
+/// (`MAKING`): nothing is left to start, so waiting only waits on them.
+fn only_in_flight_left(batch: &[Arc<Pending>]) -> bool {
+    batch
+        .iter()
+        .filter(|p| p.made.get().is_none())
+        .all(|p| p.queue_state.load(Ordering::Relaxed) == MAKING)
+}
+
+/// Logs each pipeline the boot warm-up stops waiting for (`stall`).
+fn log_stalled(batch: &[Arc<Pending>], idle: Duration) {
+    let now_us = crate::host::now_us();
+    for p in batch.iter().filter(|p| p.made.get().is_none()) {
+        let claimed = p.claimed_us.load(Ordering::Relaxed);
+        let making_s = if claimed == 0 {
+            0.0
+        } else {
+            now_us.saturating_sub(claimed) as f64 / 1e6
+        };
+        tracing::warn!(
+            key = %p.key,
+            shaders = ?p.shaders,
+            making_s = format_args!("{making_s:.1}"),
+            idle_s = format_args!("{:.1}", idle.as_secs_f64()),
+            "boot pipeline warm-up stopped waiting for a pipeline that does not finish (VICTORY_WARM_STALL_SECS); it keeps building in the background"
+        );
     }
 }
 
@@ -1700,6 +1787,7 @@ pub(crate) fn warm_boot() {
     let drop_on_timeout = parse_warm_drop_on_timeout(
         std::env::var("VICTORY_WARM_DROP_ON_TIMEOUT").ok().as_deref(),
     );
+    let stall = parse_warm_stall_secs(std::env::var("VICTORY_WARM_STALL_SECS").ok().as_deref());
     let normal = normal_worker_count(logical_processors());
 
     let Some(secs) =
@@ -1763,6 +1851,7 @@ pub(crate) fn warm_boot() {
             drop_on_timeout,
             after_early_workers: after_workers,
             after_early_window: after_window,
+            stall,
         },
     );
     if summary.made > 0 {
@@ -2939,6 +3028,7 @@ mod tests {
             drop_on_timeout: true,
             after_early_workers: None,
             after_early_window: Duration::ZERO,
+            stall: Duration::ZERO,
         };
 
         // 1. Happy path: completes before timeout and retires boosted workers.
@@ -3095,6 +3185,7 @@ mod tests {
                 drop_on_timeout: true,
                 after_early_workers: None,
                 after_early_window: Duration::ZERO,
+                stall: Duration::ZERO,
             },
         );
         assert!(summary.timed_out);
@@ -3132,6 +3223,97 @@ mod tests {
         }
         assert_eq!(target.test_attempts.load(Ordering::Acquire), 1);
         assert!(matches!(target.made.get(), Some(None)));
+    }
+
+    #[test]
+    fn parse_warm_stall_secs_defaults_and_zero() {
+        let default = Duration::from_secs(DEFAULT_WARM_STALL_SECS);
+        assert_eq!(parse_warm_stall_secs(None), default);
+        assert_eq!(parse_warm_stall_secs(Some("")), default);
+        assert_eq!(parse_warm_stall_secs(Some("0")), Duration::ZERO);
+        assert_eq!(parse_warm_stall_secs(Some(" 3 ")), Duration::from_secs(3));
+        assert_eq!(parse_warm_stall_secs(Some("-1")), default);
+        assert_eq!(parse_warm_stall_secs(Some("bad")), default);
+    }
+
+    /// next13 boots (2026-11-28): every pipeline but one resolved within
+    /// 10-57 s and the last one (a driver compile that never returns) held
+    /// the warm-up for the whole 120 s. With `stall` set the warm-up stops
+    /// waiting for it long before `timeout`, drops nothing, and the pipeline
+    /// still resolves in the background.
+    #[test]
+    fn warm_batch_releases_when_only_a_stuck_pipeline_is_left() {
+        let _pool_guard = TEST_POOL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        struct Release(Arc<(Mutex<bool>, Condvar)>);
+        impl Drop for Release {
+            fn drop(&mut self) {
+                *self.0.0.lock().unwrap() = true;
+                self.0.1.notify_all();
+            }
+        }
+        let _release = Release(gate.clone());
+
+        let mut batch: Vec<Arc<Pending>> = (0..5)
+            .map(|i| {
+                let mut p = Pending::new(Vec::new(), None);
+                p.key = format!("boot-warm-stall-fast-{i:021}");
+                p.make_hook = Some(Arc::new(|_| {}));
+                Arc::new(p)
+            })
+            .collect();
+        let mut stuck = Pending::new(Vec::new(), None);
+        stuck.key = "boot-warm-stall-stuck-0000000001".to_owned();
+        stuck.make_hook = Some({
+            let gate = gate.clone();
+            Arc::new(move |_| {
+                let (lock, cv) = &*gate;
+                let mut open = lock.lock().unwrap();
+                let began = Instant::now();
+                while !*open && began.elapsed() < Duration::from_secs(20) {
+                    open = cv.wait_timeout(open, Duration::from_millis(50)).unwrap().0;
+                }
+            })
+        });
+        let stuck = Arc::new(stuck);
+        batch.insert(2, stuck.clone());
+
+        let began = Instant::now();
+        let summary = warm_batch(
+            batch.clone(),
+            batch.len(),
+            WarmOptions {
+                timeout: Duration::from_secs(15),
+                progress_every: Duration::from_secs(1),
+                drop_on_timeout: true,
+                after_early_workers: None,
+                after_early_window: Duration::ZERO,
+                stall: Duration::from_millis(300),
+            },
+        );
+        let took = began.elapsed();
+        assert!(took < Duration::from_secs(5), "warm-up held for {took:?}");
+        assert!(summary.stalled);
+        assert!(!summary.timed_out);
+        assert_eq!(summary.total, 6);
+        assert_eq!(summary.remaining, 1);
+        assert_eq!(summary.in_flight, 1);
+        assert_eq!(summary.dropped, 0);
+        assert!(stuck.made.get().is_none());
+        for (i, p) in batch.iter().enumerate() {
+            if i != 2 {
+                assert!(matches!(p.made.get(), Some(None)));
+            }
+        }
+
+        // The stuck pipeline keeps its worker and resolves once it returns.
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        let wait_bg = Instant::now();
+        while stuck.made.get().is_none() && wait_bg.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(matches!(stuck.made.get(), Some(None)));
     }
 
     #[test]
