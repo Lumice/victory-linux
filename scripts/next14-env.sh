@@ -1,11 +1,11 @@
-# Runtime settings for branch linux/3484a425-next13: the recommended
+# Runtime settings for branch linux/3484a425-next14: the recommended
 # 12 GB preset (native 1920x1080 internal on Series S), as used for the
 # measurements in README.md. Source it from the repository root with
 # exporting turned on:
 #
-#   set -a; . ./scripts/next13-env.sh; set +a
+#   set -a; . ./scripts/next14-env.sh; set +a
 #
-# For cards with less VRAM, source scripts/next13-env-8gb.sh instead.
+# For cards with less VRAM, source scripts/next14-env-8gb.sh instead.
 # Pass `--console series-s` to victory.exe as well (see README.md, Run).
 # The maintainer's diagnostics (frame logs, stall dumps, GPU meters, MangoHud)
 # and test-harness keys are left out. Most VICTORY_* switches here are off by
@@ -62,9 +62,15 @@ VICTORY_NO_WATCHDOG=1
 VICTORY_DESC_TABLE=1
 VICTORY_UINT_ATOMIC_VIEWS=1
 
-# Pipelines that hang the NVIDIA driver compiler are never compiled
-# (fdd56d97a806bcca's compile never returns).
-VICTORY_DENY_PIPELINES='fdd56d97a806bcca,a1b20bc47e3c9597,e8c962358d862e3f,559d9f0184e15fe3'
+# Loops the console's compiler closes from more than one place get one
+# latch block each, so vkd3d-proton's shader compiler no longer hangs on
+# them (it used to on four compute pipelines).
+VICTORY_SHADER_ONE_LATCH=1
+
+# The three ray-traced shadow pipelines stay off: this preset does not
+# use ray tracing. (fdd56d97a806bcca, a prop pipeline that used to hang,
+# compiles with VICTORY_SHADER_ONE_LATCH=1 and is no longer on the list.)
+VICTORY_DENY_PIPELINES='a1b20bc47e3c9597,e8c962358d862e3f,559d9f0184e15fe3'
 # 1,000 CS_RaytracingResolve pipelines that draw nothing with BVH_NO_HIT=1;
 # skipping them saves compile time. Source this file from the repository root.
 VICTORY_DENY_PIPELINES_FILE="$PWD/scripts/deny-raytracing-resolve.txt"
@@ -159,12 +165,24 @@ VICTORY_SWEEP_FREE_MB=1024
 VICTORY_VRAM_IDLE_MS=30000
 
 # CPU-side submission cuts, more shader translator fixes, and windows of
-# game memory kept in VRAM (512 MB cap, at most 192 MB for plain buffers).
+# game memory kept in VRAM (2048 MB cap, at most 768 MB for plain buffers).
 VICTORY_OWN_SKIP_HEAP_SYNC=1
 VICTORY_BURY_ASYNC=1
 VICTORY_SWEEP_ASYNC=1
 VICTORY_SHADER_DERIV_QUADS=1
 VICTORY_PAIRED_LDS_SYNC=1
 VICTORY_WRITELANE_ALL=1
-VICTORY_CARD_WINDOWS_MB=512
-VICTORY_CARD_WINDOWS_PLAIN_MB=192
+VICTORY_CARD_WINDOWS_MB=2048
+VICTORY_CARD_WINDOWS_PLAIN_MB=768
+
+# The swap chain presents from a queue of its own, so the game's own
+# submissions no longer wait behind each Present.
+VICTORY_PRESENT_QUEUE=1
+
+# Less copying of game memory each frame: a refresh takes again only the
+# 4 KiB parts of a page that were written, a copy's refresh looks only at
+# pages written since it took them, and empty command lists are closed
+# later on the game's own thread instead of on the submitting thread.
+VICTORY_PAGE_PARTS=1
+VICTORY_SHADOW_FAST=1
+VICTORY_LAZY_CLOSE=1

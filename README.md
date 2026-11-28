@@ -16,17 +16,33 @@ but an 8 GB-friendly preset stays available as an option (see
 
 Licensed GPL-3.0, the same as upstream ([LICENSE](LICENSE)).
 
-## Current state (2026-11-28)
+## Current state (2026-11-29)
 
 Branch to build: `main`, the default branch. It always points at the current
-recommended build, now [`linux/3484a425-next13`](BRANCHES.md).
-next13 is next12 plus shader resources typed from each shader's own
-descriptor table, seven fixes ported from victory-nvidia, an async-wait race
-fix, a boot warm-up that no longer waits on a pipeline the driver never
-finishes, and the pool patches in both presets. The numbers below come
-from next13's local confirming runs (600 s, Series S, RTX 5070 12 GB,
-patched GE-Proton11-14 wineserver). Run ids are the maintainer's local test-run ids; the logs are not
-part of this repo.
+recommended build, now [`linux/3484a425-next14`](BRANCHES.md).
+next14 is next13 plus four changes, all on in both presets:
+
+- The swap chain presents from a queue of its own
+  (`VICTORY_PRESENT_QUEUE=1`). vkd3d-proton does the work of a Present on
+  the submitting thread of the queue it was made on, so the game's next
+  submissions waited behind it for a large part of every frame.
+- Loops that the console's shader compiler closes from more than one place
+  get one latch block each (`VICTORY_SHADER_ONE_LATCH=1`). vkd3d-proton's
+  shader compiler did not expect such loops and never returned on them; a
+  prop pipeline that had to be skipped for this reason now compiles.
+- Less copying of game memory each frame (`VICTORY_PAGE_PARTS=1`,
+  `VICTORY_SHADOW_FAST=1`, `VICTORY_LAZY_CLOSE=1`, ported from VIctory and
+  Vice-Tay).
+- A larger VRAM budget for windows of game memory kept on the card
+  (`VICTORY_CARD_WINDOWS_MB=2048`, `VICTORY_CARD_WINDOWS_PLAIN_MB=768`).
+
+It also has two diagnostics that stay off (`VICTORY_TIMELINE`, a per-frame
+timeline of CPU and card work, and `VICTORY_INJECT_DELAY`).
+
+**next14 confirming runs in progress.** The numbers below are still
+next13's (600 s, Series S, RTX 5070 12 GB, patched GE-Proton11-14
+wineserver). Run ids are the maintainer's local test-run ids; the logs are
+not part of this repo.
 
 | | 12 GB preset (recommended) | 8 GB preset |
 |---|---|---|
@@ -116,7 +132,7 @@ export STEAM_COMPAT_DATA_PATH="$HOME/.local/share/victory/compat"
 export STEAM_COMPAT_CLIENT_INSTALL_PATH="$HOME/.steam/steam"
 
 set -a
-. ./scripts/next13-env.sh       # 12 GB preset; next13-env-8gb.sh for smaller cards
+. ./scripts/next14-env.sh       # 12 GB preset; next14-env-8gb.sh for smaller cards
 set +a
 
 "$PROTON/proton" run "$HOME/victory-bin/victory.exe" \
@@ -133,8 +149,8 @@ the example above:
 
 | Script | For | Internal resolution |
 |---|---|---|
-| [scripts/next13-env.sh](scripts/next13-env.sh) | 12 GB cards (recommended) | 1920×1080 |
-| [scripts/next13-env-8gb.sh](scripts/next13-env-8gb.sh) | cards with less VRAM | 1280×720 |
+| [scripts/next14-env.sh](scripts/next14-env.sh) | 12 GB cards (recommended) | 1920×1080 |
+| [scripts/next14-env-8gb.sh](scripts/next14-env-8gb.sh) | cards with less VRAM | 1280×720 |
 
 They hold the runtime switches used for the measurements above, without the
 maintainer's diagnostics. The 8 GB script reads the 12 GB one and then
@@ -150,6 +166,8 @@ likely to change:
 | `VICTORY_TITLE_POOL_PATCH=1`, `VICTORY_SERIES_S_POOL2_MB=2048`, `VICTORY_SERIES_S_RT_PAGES=11360` | Enlarge two of the game's fixed Series S memory pools so that render scale 1.0 fits. Without them, 1.0 stops when a pool runs out. The 8 GB preset leaves them off. |
 | `VICTORY_TEXTURE_DROP_MIPS=2` | Drops the two largest mip levels to save VRAM. Both presets use 2; 0 (full-size textures) has not been measured yet. |
 | `VICTORY_NO_WATCHDOG=1` | Turns off the game's 30-second GPU watchdog, which fires during slow loading. |
+| `VICTORY_PRESENT_QUEUE=1` | Presents from a queue of its own so the game's submissions do not wait behind Present. Set it to 0 if you see stale or torn frames. |
+| `VICTORY_CARD_WINDOWS_MB=2048`, `VICTORY_CARD_WINDOWS_PLAIN_MB=768` | VRAM for windows of game memory kept on the card. Lower them (for example 512 and 192, next13's values) if VRAM runs short. |
 
 `--console series-s` makes the game see an Xbox Series S. All measurements
 above use it. Without the flag the game sees a Series X.
