@@ -6583,6 +6583,37 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// `log2(x)` with an error relative to the result next to 1 ([`super::precise_log`]): for
+    /// x in (0.75, 1.5), s = (x - 1) / (x + 1) (|s| < 0.2) and 2 atanh(s) / ln 2 =
+    /// (2 / ln 2) s (1 + s²/3 + s⁴/5 + ... + s¹⁰/11), whose next term is below 2⁻²⁸ of the
+    /// sum; elsewhere the host's `log2` (dx.op 23), whose error is then relative too.
+    fn log2_near_one(&mut self, x: V) -> V {
+        let c = self.cur;
+        let k = |l: &mut Self, v: f64| l.s.m.f32((v as f32).to_bits());
+        let one = k(self, 1.0);
+        let d = self.s.m.bin(c, Bin::Sub, x, one);
+        let two = k(self, 2.0);
+        let sum = self.s.m.bin(c, Bin::Add, d, two);
+        let s = self.s.m.bin(c, Bin::SDiv, d, sum);
+        let q = self.s.m.bin(c, Bin::Mul, s, s);
+        // Horner over q: 1/11, 1/9, 1/7, 1/5, 1/3, 1
+        let mut poly = k(self, 1.0 / 11.0);
+        for coef in [1.0 / 9.0, 1.0 / 7.0, 1.0 / 5.0, 1.0 / 3.0, 1.0] {
+            let t = self.s.m.bin(c, Bin::Mul, poly, q);
+            let a = k(self, coef);
+            poly = self.s.m.bin(c, Bin::Add, t, a);
+        }
+        let scale = k(self, 2.0 / std::f64::consts::LN_2);
+        let s2 = self.s.m.bin(c, Bin::Mul, s, scale);
+        let near = self.s.m.bin(c, Bin::Mul, s2, poly);
+        let far = self.unary(23, x);
+        let (lo, hi) = (k(self, 0.75), k(self, 1.5));
+        let above = self.s.m.cmp(c, pred::OGT, x, lo);
+        let below = self.s.m.cmp(c, pred::OLT, x, hi);
+        let inside = self.s.m.bin(c, Bin::And, above, below);
+        self.s.m.select(c, inside, near, far)
+    }
+
     fn unary(&mut self, op: u32, f: V) -> V {
         self.s.op(
             self.cur,
@@ -11029,6 +11060,7 @@ impl<'a> Lower<'a> {
                 let r = match op {
                     12 | 13 => self.trig_turns(a, op == 12),
                     22 => self.fract(a, 1.0, f32::from_bits(0x3F7F_FFFF)),
+                    23 if super::precise_log() => self.log2_near_one(a),
                     _ => self.unary(op, a),
                 };
                 float(self, r)
@@ -11059,9 +11091,10 @@ impl<'a> Lower<'a> {
                 // half (`v_permlanex16`). The pick stays inside a half, so a
                 // console wave of 64 run as two host waves of 32 needs no
                 // exchange.
-                // shortcut: a source lane with EXEC clear is read as the host
-                // gives it (the console keeps vdst unless op_sel's fetch
-                // inactive bit is set).
+                // shortcut (unless `VICTORY_SHADER_PERMLANE_FI=1`,
+                // [`super::shader_permlane_fi`]): a source lane with EXEC clear
+                // is read as the host gives it (the console keeps vdst unless
+                // op_sel's fetch inactive bit is set).
                 self.cross_lane(false)?;
                 let x = s(self, 0)?;
                 let (s1, s2) = (s(self, 1)?, s(self, 2)?);
@@ -11088,6 +11121,40 @@ impl<'a> Lower<'a> {
                 };
                 let from = self.s.m.bin(c, Bin::Or, row, pick);
                 let r = self.read_lane(x, from);
+                // OP_SEL[0] fetch inactive: the source lane is read whatever its EXEC bit (here,
+                // where guards are selects, it computed `x` too). Else a source lane outside EXEC
+                // (guard clear, or a lane that is elsewhere) supplies nothing: the lane keeps
+                // its old destination, or gets 0 with OP_SEL[1] bound_ctrl.
+                let (fetch_inactive, bound_ctrl) = (v.opsel & 1 != 0, v.opsel & 2 != 0);
+                let r = if super::shader_permlane_fi() && !fetch_inactive && self.twin.is_none() {
+                    let here = guard.unwrap_or_else(|| self.s.m.bool(true));
+                    let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+                    let ballot = self.s.op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[here]);
+                    let (lo, hi) = (self.s.m.extract(c, ballot, 0), self.s.m.extract(c, ballot, 1));
+                    let (k31, k32, one) = (self.s.m.i32(31), self.s.m.i32(32), self.s.m.i32(1));
+                    let upper = self.s.m.cmp(c, pred::IUGE, from, k32);
+                    let word = self.s.m.select(c, upper, hi, lo);
+                    let bit = self.s.m.bin(c, Bin::And, from, k31);
+                    let bit = self.s.m.bin(c, Bin::LShr, word, bit);
+                    let bit = self.s.m.bin(c, Bin::And, bit, one);
+                    let z = self.s.m.i32(0);
+                    let active = self.s.m.cmp(c, pred::NE, bit, z);
+                    let otherwise = if bound_ctrl {
+                        z
+                    } else {
+                        let Some(Operand::Vector { reg, .. }) = v.dst else {
+                            return Err("a permute result outside a VGPR");
+                        };
+                        match inst.read(Reg::V(reg)).map(|o| self.i32_of(o)) {
+                            Some(Ok(old)) => old,
+                            // (no value before: the validator refuses reads of undef)
+                            _ => z,
+                        }
+                    };
+                    self.s.m.select(c, active, r, otherwise)
+                } else {
+                    r
+                };
                 int(self, r)
             }
             "v_cvt_f32_i32" | "v_cvt_f32_u32" | "v_cvt_f32_ubyte0" | "v_cvt_f32_ubyte1"

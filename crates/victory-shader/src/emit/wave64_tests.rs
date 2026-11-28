@@ -1197,3 +1197,83 @@ fn writelane_outside_exec_on_the_device() {
     same_as_console(&got, &want);
     eprintln!("ran on the hardware device: v_writelane_b32 to a lane outside EXEC");
 }
+
+/// A console wave (32 or 64 threads, the thread index in v0) that sets VCC in the threads
+/// below s0 (`v_cmp_gt_u32 vcc, s0, v0`), sets v5 to 0, skips `v_mov_b32 v5, 1` with
+/// `s_cbranch_vccz`, and stores v5 as each thread's four dwords. `s_cbranch_vccz` does not
+/// change EXEC: on the console every thread gets 1 when any thread is below s0, and 0 when
+/// none is.
+fn vcc_skip(wave64: bool) -> NativeProgram {
+    let mut w = vec![
+        vopc(0xC4, 0, 0),    // v_cmp_gt_u32 vcc, s0, v0
+        vop1(1, 5, k(0)),    // v_mov_b32 v5, 0
+        sopp(6, 1),          // s_cbranch_vccz past the next dword
+        vop1(1, 5, k(1)),    // v_mov_b32 v5, 1
+    ];
+    w.extend(stores([5; 4]));
+    native_of(&w, wave64, if wave64 { 64 } else { 32 })
+}
+
+/// `native` as [`super::translate`] gives it with `VICTORY_WAVE_WIDE_BRANCHES=1` on a host of
+/// 32-lane waves ([`super::wave_wide_form`]), validated by `dxil.dll` when present; None where
+/// that form is refused, and the per-lane form beside it.
+fn wave_wide_and_per_lane(native: &NativeProgram) -> (Option<HostShader>, HostShader) {
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    assert_eq!(structure::mask_branches(&p).len(), 1);
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let io = io::raise(&p, native).expect("io::raise");
+    let bytes = crate::dxbc::build(&[]);
+    let c = super::Container::parse(&bytes).expect("container");
+    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    let wide = super::wave_wide_form(&c, native, &p, &io, &res);
+    lower::TEST_HOST_WAVE.set(was);
+    if let (Some(shader), Ok(mut v)) =
+        (&wide, validator::Validator::load(validator::Validator::default_path().as_deref()))
+    {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    let per_lane = lowered(native, &p, &HashSet::new()).expect("per-lane form");
+    (wide, per_lane)
+}
+
+/// [`vcc_skip`] run for several s0: the wave-wide form gives what the console does in every
+/// thread; the per-lane form skips the write in the threads at or past s0 (the bug the switch
+/// fixes), which this checks too so that the case is known to tell the two apart.
+fn vcc_skip_on_the_device(wave64: bool) {
+    let native = vcc_skip(wave64);
+    let threads = if wave64 { 64u32 } else { 32 };
+    let (wide, per_lane) = wave_wide_and_per_lane(&native);
+    let wide = wide.expect("the wave-wide form");
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s0s = vec![0, 1, 16, threads - 1, threads];
+    if wave64 {
+        s0s.extend([31, 32, 33, 40]);
+    }
+    for s0 in s0s {
+        let want: Vec<u32> = (0..threads).flat_map(|_| [u32::from(s0 > 0); 4]).collect();
+        let Some(got) = run_paired(&wide, [s0, 0, 0, 0], 4 * threads) else { return };
+        same_as_console(&got, &want);
+        let Some(old) = run_paired(&per_lane, [s0, 0, 0, 0], 4 * threads) else { return };
+        let per_lane_want: Vec<u32> = (0..threads).flat_map(|t| [u32::from(t < s0); 4]).collect();
+        assert_eq!(old, per_lane_want, "the per-lane form, s0 = {s0}");
+    }
+    eprintln!("ran on the hardware device: s_cbranch_vccz decided for the whole wave of {threads}");
+}
+
+#[test]
+fn vcc_branch_is_the_waves_in_a_wave32_program() {
+    super::with_wave_wide_branches(true, || vcc_skip_on_the_device(false));
+}
+
+#[test]
+fn vcc_branch_is_the_waves_in_a_wave64_program_on_32_lane_waves() {
+    super::with_wave_wide_branches(true, || vcc_skip_on_the_device(true));
+}
+
+/// Off (the default), [`super::translate`] does not try the wave-wide form.
+#[test]
+fn wave_wide_branches_are_off_by_default() {
+    assert!(!super::wave_wide_branches());
+}

@@ -951,6 +951,162 @@ pub(crate) fn with_shader_writelane_all<R>(on: bool, f: impl FnOnce() -> R) -> R
     r
 }
 
+/// `v_log_f32` close to 1 from a series (TuxBox `5a221d2`, idea only): a host's `log2` is
+/// exact only to an absolute error (NVIDIA's about 1e-7 next to 1, millions of units in the
+/// last place of so small a result) where the console's is within one unit. For inputs in
+/// (0.75, 1.5) the lowering takes 2 atanh((x - 1) / (x + 1)) / ln 2 from its odd series,
+/// whose error is relative to the result; elsewhere the host's `log2`.
+/// `VICTORY_PRECISE_LOG=1`: on; off by default so legacy output is unchanged.
+///
+/// Part of the translation: `build.rs` hashes `VICTORY_PRECISE_LOG` into
+/// [`translation_fingerprint`].
+pub fn precise_log() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_PRECISE_LOG.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PRECISE_LOG").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_PRECISE_LOG: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_precise_log<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let prev = TEST_PRECISE_LOG.replace(Some(on));
+    let r = f();
+    TEST_PRECISE_LOG.set(prev);
+    r
+}
+
+/// `v_permlane16_b32` / `v_permlanex16_b32` follow their OP_SEL modifiers (TuxBox `b2f39b3`,
+/// idea only): without fetch-inactive (OP_SEL[0]) a source lane outside EXEC supplies nothing
+/// and the lane keeps its old destination, or 0 with bound_ctrl (OP_SEL[1]); with
+/// fetch-inactive the source lane is read whatever its EXEC bit, as the lowering already does
+/// for the lanes in the block (guards are selects). `VICTORY_SHADER_PERMLANE_FI=1`: on; off by
+/// default so legacy output is unchanged (every source read as the host has it).
+///
+/// Part of the translation: `build.rs` hashes `VICTORY_SHADER_PERMLANE_FI` into
+/// [`translation_fingerprint`].
+pub fn shader_permlane_fi() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_PERMLANE_FI.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SHADER_PERMLANE_FI").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_PERMLANE_FI: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_shader_permlane_fi<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let prev = TEST_PERMLANE_FI.replace(Some(on));
+    let r = f();
+    TEST_PERMLANE_FI.set(prev);
+    r
+}
+
+/// Branches on an empty or non-empty EXEC or VCC decided for the whole wave, as the console
+/// decides them (TuxBox `8724e8f`, idea only): `s_cbranch_vccz` does not change EXEC, so a
+/// lane whose VCC bit is clear still runs the block when another lane's is set, where the
+/// per-lane form ([`structure::structure`]) has it skip. Compute programs whose thread groups
+/// are whole console waves only ([`wave_wide_form`]); a program that does not translate so
+/// keeps its per-lane form. `VICTORY_WAVE_WIDE_BRANCHES=1`: on; off by default so legacy output
+/// is unchanged.
+///
+/// Part of the translation: `build.rs` hashes `VICTORY_WAVE_WIDE_BRANCHES` into
+/// [`translation_fingerprint`].
+pub fn wave_wide_branches() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_WAVE_WIDE_BRANCHES.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_WIDE_BRANCHES").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_WAVE_WIDE_BRANCHES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_wave_wide_branches<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let prev = TEST_WAVE_WIDE_BRANCHES.replace(Some(on));
+    let r = f();
+    TEST_WAVE_WIDE_BRANCHES.set(prev);
+    r
+}
+
+/// `p` (a compute program whose thread groups are whole console waves) with every branch on
+/// EXEC or VCC ([`structure::mask_branches`]) taken by the whole wave
+/// ([`structure::structure_wide`]): every lane of the wave goes the way the console's wave
+/// goes, and EXEC stays each lane's guard past it. Descriptors stay those traced on the lanes'
+/// own paths (`res`), as for [`paired`]. None when the program has no such branch, is
+/// outside that scope, or does not translate so on this host (for example a console wave64
+/// program whose two host waves cannot meet at such a branch): the caller then takes the
+/// per-lane form.
+fn wave_wide_form(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Option<HostShader> {
+    let crate::native::StageIo::Cs(cs) = native.io else {
+        return None;
+    };
+    let wave = if native.wave64 { 64 } else { 32 };
+    if cs.threads.iter().product::<u32>() % wave != 0 {
+        return None;
+    }
+    let wide = structure::mask_branches(p);
+    if wide.is_empty() {
+        return None;
+    }
+    let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
+    let st = match structure::structure_wide(p, &wide) {
+        Ok(st) => st,
+        Err(e) => {
+            if why {
+                eprintln!("WAVE-WIDE-BRANCHES not structured: {e}");
+            }
+            return None;
+        }
+    };
+    // (what an earlier program's lowering on this thread left behind, and this one's)
+    lower::take_needs();
+    let r = emit_program(c, native, p, &st, io, res);
+    lower::take_needs();
+    match r {
+        Ok((shader, wave)) if wave.is_none_or(|w| w <= lower::host_max_wave()) => {
+            if why {
+                eprintln!("WAVE-WIDE-BRANCHES {} branches taken wave-wide", wide.len());
+            }
+            Some(shader)
+        }
+        Ok((_, wave)) => {
+            if why {
+                eprintln!("WAVE-WIDE-BRANCHES needs waves of {wave:?}: per lane instead");
+            }
+            None
+        }
+        Err(e) => {
+            if why {
+                eprintln!("WAVE-WIDE-BRANCHES per lane instead: {e}");
+            }
+            None
+        }
+    }
+}
+
 /// Everything a translation depends on besides the container: the
 /// translator's own source (hashed at build time), the value of every
 /// `VICTORY_*` switch it reads, the host facts the device hands it (widest
@@ -1124,6 +1280,11 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
     let io = io::raise(&p, &native)?;
     let st = st?;
+    if wave_wide_branches()
+        && let Some(shader) = wave_wide_form(&c, &native, &p, &io, &res)
+    {
+        return Ok(shader);
+    }
     emit(&c, &native, &p, &st, &io, &res)
 }
 
