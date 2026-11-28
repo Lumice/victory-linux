@@ -301,6 +301,12 @@ pub(crate) fn let_go() {
     }
 }
 
+/// Marks the mouse held or not, as a click in the picture would (tests).
+#[cfg(all(windows, test))]
+pub(crate) fn hold_for_test(held: bool) {
+    MOUSE_HELD.store(held, Ordering::Relaxed);
+}
+
 /// Pixels the held pointer has moved in all, for the mouse probe test.
 #[cfg(windows)]
 static MOUSE_TOTAL: [std::sync::atomic::AtomicI64; 2] =

@@ -633,6 +633,39 @@ mod tests {
     }
 
     #[test]
+    fn deactivating_the_window_lets_a_held_mouse_go() {
+        use crate::modules::gameinput::{hold_for_test, mouse_held};
+        let null = std::ptr::null_mut();
+        let hwnd = CreateWindowExW(
+            0,
+            w!("STATIC"),
+            w!("held"),
+            0,
+            0,
+            0,
+            10,
+            10,
+            null,
+            null,
+            null,
+            std::ptr::null(),
+        );
+        assert!(!hwnd.is_null());
+        // SAFETY: our window; messages sent the way the system sends them.
+        unsafe {
+            hold_for_test(true);
+            wm::SendMessageW(hwnd, wm::WM_ACTIVATE, wm::WA_ACTIVE as usize, 0);
+            assert!(mouse_held(), "becoming active keeps it");
+            wm::SendMessageW(hwnd, wm::WM_ACTIVATE, wm::WA_INACTIVE as usize, 0);
+            assert!(!mouse_held(), "Alt+Tab or another window lets it go");
+            hold_for_test(true);
+            wm::SendMessageW(hwnd, wm::WM_KILLFOCUS, 0, 0);
+            assert!(!mouse_held(), "so does losing the keyboard focus");
+            wm::DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
     fn hooked_windows_still_reach_the_title_procedure() {
         let null = std::ptr::null_mut();
         let hwnd = CreateWindowExW(
