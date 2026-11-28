@@ -124,7 +124,7 @@ pub use lower::set_host_max_wave;
 pub use rect::rect_list_gs;
 pub use shader::{
     LAUNCH_SPACE, MEMORY_FAULTS, MEMORY_NOTES, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY,
-    SLOT_STRIDES, SLOT_STRIDES_COUNT, USER_DATA_SPACE, USER_DISPATCH_SPREAD, USER_DISPATCH_THREADS, USER_MEMORY_BASE,
+    SLOT_STRIDES, SLOT_STRIDES_COUNT, USER_DATA_SPACE, USER_DISPATCH_SPREAD, USER_DISPATCH_THREADS, USER_MEMORY_BASE, USER_ROOT_ADDRESS,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, mesh_payload_bytes, set_view_heap_limit, view_heap_limit,
 };
 
@@ -590,6 +590,29 @@ pub fn thread_dimensions() -> bool {
 thread_local! {
     /// Tests' override of [`thread_dimensions`].
     pub(crate) static TEST_THREAD_DIMENSIONS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// The structure builder's programs (a spilled user-data table) reach what
+/// their root views name as title memory by address (`USER_ROOT_ADDRESS`),
+/// through globally coherent views (`VICTORY_BVH_ROOT_ADDRESS=1`, off unless
+/// set; victory-nv-lite 2c4b6f5d). The host (`victory_gpu::draw`) answers
+/// the address words whatever the switch.
+///
+/// Part of the translation: `build.rs` hashes `VICTORY_BVH_ROOT_ADDRESS`
+/// into [`translation_fingerprint`].
+pub fn root_addresses() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_ROOT_ADDRESSES.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_ROOT_ADDRESS").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests' override of [`root_addresses`].
+    pub(crate) static TEST_ROOT_ADDRESSES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Stores and atomics through raw title addresses also set their 64 KiB

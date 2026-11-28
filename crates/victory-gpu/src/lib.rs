@@ -107,6 +107,8 @@ pub(crate) mod texture_retry;
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) mod vram_sweep;
 #[cfg(windows)]
+mod upload;
+#[cfg(windows)]
 mod watch;
 #[cfg(windows)]
 mod texback;

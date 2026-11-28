@@ -237,6 +237,9 @@ struct Lower<'a> {
     /// Whether the page [`Lower::memory`] last looked for has a copy
     /// (victory-nvidia 59e76d10: a node test there hits nothing).
     page_there: Option<V>,
+    /// In the instruction being lowered: the host copy its root view's bytes
+    /// are in ([`Lower::root_memory`]; victory-nv-lite 2c4b6f5d).
+    root_copy: Option<V>,
     /// The DXIL block the program's body begins in: `s.entry`, or after
     /// the threads past a `DispatchX` thread count have left
     /// ([`Self::dispatch_threads_prologue`]). EXEC on entry is read there.
@@ -4119,6 +4122,7 @@ impl<'a> Lower<'a> {
             lane_bits: HashMap::new(),
             phi_at,
             page_there: None,
+            root_copy: None,
             body_entry: entry,
             partial_active: None,
             mask_phis: HashMap::new(),
@@ -4655,6 +4659,7 @@ impl<'a> Lower<'a> {
         let Fields::Flat { dst, .. } = &inst.fields else {
             unreachable!()
         };
+        self.root_copy = None;
         let name = inst.name();
         if self.scalar.get(&(b, i)).is_some_and(|a| a.param == MEMORY) {
             return self.memory_flat(inst, b, i);
@@ -4698,8 +4703,16 @@ impl<'a> Lower<'a> {
             if let Some(bias) = self.root_bias(a.param) {
                 off = self.s.m.bin(c, Bin::Add, off, bias);
             }
-            Some(self.handle((b, i), &src, false, (11, 0))?)
+            let writes = name.contains("store") || name.contains("atomic");
+            match self.root_memory(&src, off, guard, writes) {
+                Some((h, byte)) => {
+                    off = byte;
+                    Some(h)
+                }
+                None => Some(self.handle((b, i), &src, false, (11, 0))?),
+            }
         };
+        let c = self.cur;
         let dword = |l: &mut Self, byte: V| -> Result<V, Why> {
             match h {
                 None => l.code_dword(byte),
@@ -6081,6 +6094,10 @@ impl<'a> Lower<'a> {
     /// whole copies and froze the title's main loop).
     fn memory(&mut self, lo: V, hi: V, guard: Option<V>, store: bool) -> (V, V) {
         use super::shader::{MEMORY_FAULTS, MEMORY_PAGES, SLOT_FAULTS, SLOT_MEMORY, USER_MEMORY_BASE};
+        // The builder's threads read what others of the dispatch wrote (a
+        // refit climbs from children to parents): globally coherent, with
+        // `VICTORY_BVH_ROOT_ADDRESS=1` (victory-nv-lite 2c4b6f5d).
+        let coherent = if super::root_addresses() && crate::spill::is_spilled(self.x.native) { 0x4000 } else { 0 };
         let c = self.cur;
         let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
@@ -6146,7 +6163,7 @@ impl<'a> Lower<'a> {
             // (`victory-gpu/src/memory.rs::take_faults` ignores dword 0).
             let base = self.host_word(RootType::Other(USER_MEMORY_BASE), 0, 0);
             let slot = self.s.m.bin(c, Bin::Add, base, copy);
-            let h = self.s.heap_handle(c, slot, false, true, (11 | 0x1000, 0));
+            let h = self.s.heap_handle(c, slot, false, true, (11 | 0x1000 | coherent, 0));
             let k64k = k(self, 0xFFFF);
             let within = self.s.m.bin(c, Bin::And, lo, k64k);
             let byte = self.s.m.bin(c, Bin::Add, start, within);
@@ -6186,11 +6203,59 @@ impl<'a> Lower<'a> {
         );
         let base = self.host_word(RootType::Other(USER_MEMORY_BASE), 0, 0);
         let slot = self.s.m.bin(c, Bin::Add, base, copy);
-        let h = self.s.heap_handle(c, slot, false, true, (11 | 0x1000, 0));
+        let h = self.s.heap_handle(c, slot, false, true, (11 | 0x1000 | coherent, 0));
         let k64k = k(self, 0xFFFF);
         let within = self.s.m.bin(c, Bin::And, lo, k64k);
         let byte = self.s.m.bin(c, Bin::Add, start, within);
         (h, byte)
+    }
+
+    /// The title address in the root view `src` is built around, in a program
+    /// with a spilled user-data table (`shader.rs` `USER_ROOT_ADDRESS`), with
+    /// `VICTORY_BVH_ROOT_ADDRESS=1` (victory-nv-lite 2c4b6f5d).
+    fn root_address(&mut self, src: &Source) -> Option<(V, V)> {
+        use super::shader::USER_ROOT_ADDRESS;
+        if !super::root_addresses() {
+            return None;
+        }
+        let Source::Built { address, .. } = src else {
+            return None;
+        };
+        let rp = *self.x.native.layout.get(address.param)?;
+        if rp.root != RootType::Descriptor || !crate::spill::is_spilled(self.x.native) {
+            return None;
+        }
+        let used = self.x.native.used.iter().find(|u| u.user_data == rp.user_data)?;
+        if !matches!(used.kind, ResourceType::Srv | ResourceType::Uav) {
+            return None;
+        }
+        let lo = self.host_word(RootType::Other(USER_ROOT_ADDRESS), rp.slot, 0);
+        let hi = self.host_word(RootType::Other(USER_ROOT_ADDRESS + 1), rp.slot, 0);
+        Some((lo, hi))
+    }
+
+    /// For an access through such a root view: the raw view of the host copy
+    /// and the byte in it of the view's byte `off` (signed: an offset below
+    /// the address stays below it). [`Lower::handle`] gives the same view for
+    /// the rest of the instruction. None for any other source. May go on in
+    /// another block.
+    /// shortcut: an access of several dwords is taken not to cross the end
+    /// of a host copy (the builder's records lie on their size).
+    /// `store`: the access writes (its page's written flag, [`Lower::memory`]).
+    fn root_memory(&mut self, src: &Source, off: V, guard: Option<V>, store: bool) -> Option<(V, V)> {
+        let (lo, hi) = self.root_address(src)?;
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let sum = self.s.m.bin(c, Bin::Add, lo, off);
+        let wrapped = self.s.m.cmp(c, pred::IULT, sum, lo);
+        let carry = self.s.m.cast(c, Cast::ZExt, wrapped, i32t);
+        let k31 = self.s.m.i32(31);
+        let sign = self.s.m.bin(c, Bin::AShr, off, k31);
+        let hi = self.s.m.bin(c, Bin::Add, hi, carry);
+        let hi = self.s.m.bin(c, Bin::Add, hi, sign);
+        let (h, byte) = self.memory(sum, hi, guard, store);
+        self.root_copy = Some(h);
+        Some((h, byte))
     }
 
     /// `global_load_*`, `global_store_*` and `global_atomic_*` on title
@@ -9455,6 +9520,7 @@ impl<'a> Lower<'a> {
         else {
             unreachable!()
         };
+        self.root_copy = None;
         let name = inst.name();
         if let Some(a) = self.scalar.get(&site).copied().filter(|a| a.param == CODE) {
             return self.code_smem(inst, a);
@@ -9576,7 +9642,14 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         if kind.is_some_and(|u| u.kind == ResourceType::Srv) {
-            let h = self.handle(site, src, false, (11, 0))?;
+            let h = match self.root_memory(src, addr, None, false) {
+                Some((h, byte)) => {
+                    addr = byte;
+                    h
+                }
+                None => self.handle(site, src, false, (11, 0))?,
+            };
+            let c = self.cur;
             if wide_mode >= 2 && count > 1 {
                 // Both heap SRVs and `victory-gpu` root SRVs (`bounded_root_srvs() = true`)
                 // are bounded raw views on the host; always guard wide raw loads with
@@ -10009,7 +10082,11 @@ impl<'a> Lower<'a> {
     fn root_bias(&mut self, param: usize) -> Option<V> {
         use super::shader::USER_VIEW_BIAS;
         let rp = *self.x.native.layout.get(param)?;
-        if rp.root != RootType::Descriptor {
+        // (Title memory by address where the user-data table is spilled, with
+        // `VICTORY_BVH_ROOT_ADDRESS=1`: [`Lower::root_memory`].)
+        if rp.root != RootType::Descriptor
+            || super::root_addresses() && crate::spill::is_spilled(self.x.native)
+        {
             return None;
         }
         let kind = self
@@ -10127,6 +10204,7 @@ impl<'a> Lower<'a> {
                 Ok(self.s.sampler_handle(self.cur, n as u32))
             }
             Source::Constant(_) => Err("a constant resource descriptor"),
+            Source::Built { .. } if self.root_copy.is_some() => self.root_copy.ok_or("no copy"),
             Source::Built { address, .. } => {
                 let rp = *self
                     .x
@@ -14810,6 +14888,7 @@ impl<'a> Lower<'a> {
     }
 
     fn buffer(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
+        self.root_copy = None;
         let Fields::Buffer {
             data,
             addr,
@@ -14981,6 +15060,20 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
+        if self.root_address(src).is_some() {
+            // Title memory by address: the byte in the host copy from here on.
+            if let Some(element) = index {
+                if used.is_none_or(|u| u.stride != 1) {
+                    return Err("an indexed access through a root view by address");
+                }
+                off = self.s.m.bin(c, Bin::Add, element, off);
+                index = None;
+            }
+            if let Some((_, byte)) = self.root_memory(src, off, guard, store || atomic.is_some()) {
+                off = byte;
+            }
+        }
+        let c = self.cur;
         let uav = store || atomic.is_some() || used.is_some_and(|u| u.kind == ResourceType::Uav);
         let u = if uav { 0x1000 } else { 0 };
         let iu = self.s.m.undef(self.s.t.i32);

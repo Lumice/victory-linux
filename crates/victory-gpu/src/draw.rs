@@ -1026,6 +1026,15 @@ impl State {
         if kind == USER_DISPATCH_SPREAD {
             return self.dispatch_spread[usize::from(dword != 0)];
         }
+        // The title address of root view `slot` (victory-nv-lite 2c4b6f5d;
+        // asked for with `VICTORY_BVH_ROOT_ADDRESS=1`).
+        if kind == victory_shader::emit::USER_ROOT_ADDRESS || kind == victory_shader::emit::USER_ROOT_ADDRESS + 1 {
+            return match self.roots_ref(compute).get(usize::from(slot)) {
+                Some(&Root::View(address)) if kind == victory_shader::emit::USER_ROOT_ADDRESS => address as u32,
+                Some(&Root::View(address)) => (address >> 32) as u32,
+                _ => 0,
+            };
+        }
         if kind == victory_shader::emit::USER_DISPATCH_THREADS {
             return self.dispatch_threads.get(dword as usize).copied().unwrap_or(0);
         }
@@ -1261,6 +1270,16 @@ impl State {
         self.early_textures(list, p, compute);
         if crate::host::walls_trace() {
             self.walls_census(p, compute);
+        }
+        // A list without a view heap: one of the title's for the views the
+        // host itself puts into heap slots (`VICTORY_LENT_HEAP=1`;
+        // victory-nv-lite 2c4b6f5d).
+        if self.heaps[0] == 0
+            && p.stages.iter().any(|s| !s.root_uavs.is_empty() || !s.root_srvs.is_empty())
+            && let Some(heap) = crate::descriptor::lent_heap()
+        {
+            once!("a dispatch without a view heap that needs one gets the title's");
+            self.heaps[0] = heap;
         }
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them.
@@ -3308,7 +3327,7 @@ impl State {
             // A stage of the structure builder that cannot be bound is a
             // dropped stage: the others stop too.
             if crate::pipeline::is_builder(self.pipeline as This) {
-                crate::pipeline::builder_off("one of its dispatches could not be bound");
+                crate::pipeline::builder_rests("one of its dispatches could not be bound");
             }
             return;
         }

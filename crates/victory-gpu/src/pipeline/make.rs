@@ -603,6 +603,12 @@ impl Pending {
 }
 
 /// Why a pipeline has no host pipeline (diagnostics): its shaders that do
+/// The hashes of the shaders `p` is made of (victory-nv-lite 2c4b6f5d).
+pub(crate) fn hashes(p: &Pending) -> String {
+    let hashes: Vec<&str> = p.shaders.iter().map(|s| s.hash.as_str()).collect();
+    hashes.join("+")
+}
+
 /// not translate, else "denied shader <hash>", "refused" or "being made";
 /// `None` if it has one.
 pub(crate) fn missing(p: &Pending) -> Option<String> {

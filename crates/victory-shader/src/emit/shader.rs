@@ -137,6 +137,16 @@ pub const USER_DISPATCH_SPREAD: u32 = 0x104;
 /// or past it are left out (fork pull request #646, from fxceless
 /// e4245f3c; the cut also in victory-nvidia 59e76d10).
 pub const USER_DISPATCH_THREADS: u32 = 0x106;
+/// `RootType::Other` code of a user-data dword the host computes: the low
+/// 32 bits of the title address in the root view of root parameter `slot`;
+/// [`USER_ROOT_ADDRESS`] + 1: its bits from 32 up. With
+/// `VICTORY_BVH_ROOT_ADDRESS=1`, programs with a spilled user-data table
+/// (the ray-tracing structure builder's) reach what their root views name
+/// as title memory by address ([`SLOT_MEMORY`]): a root view has no size,
+/// and the host's copy of what it names may end in the middle of it (a
+/// structure of megabytes crosses the 4 MiB windows). (victory-nv-lite
+/// 2c4b6f5d; there 0x104, which is our dispatch spread.)
+pub const USER_ROOT_ADDRESS: u32 = 0x107;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
