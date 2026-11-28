@@ -2251,20 +2251,61 @@ enum Moved {
     Value(Value),
 }
 
+/// `VICTORY_SPILL_STRICT=1` (off by default; cool_fox 8cc31ab, via Scarlett and
+/// Slaktarn700/SlaktarnVI): an SGPR spilled to a VGPR lane is followed only through plain
+/// `v_writelane_b32`/`v_readlane_b32` (no input or output modifiers, SDWA or DPP) of a
+/// lane inside the wave (below 32 in a wave32 program). Off: followed through any of them,
+/// as before; a modified move or a lane past the wave then passed for a plain spill.
+fn spill_strict() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_SPILL_STRICT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SPILL_STRICT").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`spill_strict`], for its thread only.
+    static TEST_SPILL_STRICT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// A lane move [`spill_strict`] follows: any, or (strict) one without modifiers.
+fn plain_lane(v: &crate::gfx10::Valu) -> bool {
+    !spill_strict()
+        || (v.abs == 0
+            && v.neg == 0
+            && v.opsel == 0
+            && !v.clamp
+            && v.omod == 0
+            && v.sdwa.is_none()
+            && v.dpp.is_none())
+}
+
 impl Tracer<'_> {
+    /// Whether [`spill_strict`] refuses lane `lane` (past the wave).
+    fn lane_past_wave(&self, lane: u32) -> bool {
+        spill_strict() && lane >= if self.p.wave64 { 64 } else { 32 }
+    }
+
     /// For `v_readlane_b32` of a constant lane: the SGPR spilled to that
     /// lane, found by following the VGPR's `v_writelane_b32` writes.
     fn restored(&self, inst: &Inst) -> Option<Moved> {
         let Fields::Valu(v) = &inst.fields else {
             return None;
         };
-        if inst.name() != "v_readlane_b32" {
+        if inst.name() != "v_readlane_b32" || !plain_lane(v) {
             return None;
         }
         let [Operand::Vector { reg, .. }, lane] = v.src[..] else {
             return None;
         };
-        self.spilled(inst.read(Reg::V(reg))?, lane_of(lane)?, &mut Vec::new())
+        let lane = lane_of(lane)?;
+        if self.lane_past_wave(lane) {
+            return None;
+        }
+        self.spilled(inst.read(Reg::V(reg))?, lane, &mut Vec::new())
             .ok()
             .flatten()
     }
@@ -2295,10 +2336,14 @@ impl Tracer<'_> {
         let (Some(Operand::Vector { reg, .. }), [value, at]) = (w.dst, &w.src[..]) else {
             return Err(());
         };
-        if inst.name() != "v_writelane_b32" {
+        if inst.name() != "v_writelane_b32" || !plain_lane(w) {
             return Err(());
         }
-        if lane_of(*at).ok_or(())? != lane {
+        let written = lane_of(*at).ok_or(())?;
+        if self.lane_past_wave(written) {
+            return Err(());
+        }
+        if written != lane {
             return self.spilled(inst.read(Reg::V(reg)).ok_or(())?, lane, seen);
         }
         match *value {
@@ -2565,6 +2610,42 @@ pub(crate) mod tests {
             HwStage::Ps,
         );
         assert_eq!(r.scalar, [((0, 3), at(0, 0x20))]);
+    }
+
+    /// `VICTORY_SPILL_STRICT=1`: a spill to a lane past a wave32's 32 is not
+    /// taken for one (off: followed as before). The VGPR has an ordinary use
+    /// too, so the IR keeps the lane moves and the tracer follows them.
+    #[test]
+    fn strict_spills_stay_inside_the_wave() {
+        let followed = |lane: u32, strict: bool| {
+            let k = (128 + lane) << 9;
+            let words = [
+                0xD761_0000,
+                k | 0x009, // v_writelane_b32 v0, s9, lane
+                0xD760_0002,
+                k | 0x100,   // v_readlane_b32 s2, v0, lane
+                0x7E02_0300, // v_mov_b32 v1, v0 (an ordinary use)
+                0xBE83_0380, // s_mov_b32 s3, 0
+                0xF40C_0001,
+                0xFA00_0020, // s_load_dwordx8 s[0:7], s[2:3], 0x20
+                S_ENDPGM,
+            ];
+            let was = TEST_SPILL_STRICT.replace(Some(strict));
+            let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let p = crate::ir::build(&code, false, 256).unwrap();
+            assert!(
+                p.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name() == "v_readlane_b32"),
+                "the lane read stays"
+            );
+            let r = track(&p, &[param(Table, 9, 1)], HwStage::Ps, lanes(&p).as_ref());
+            TEST_SPILL_STRICT.set(was);
+            r.is_ok_and(|r| r.scalar == [((0, 4), at(0, 0x20))])
+        };
+        for strict in [false, true] {
+            assert!(followed(3, strict), "lane 3, strict {strict}");
+        }
+        assert!(followed(40, false));
+        assert!(!followed(40, true));
     }
 
     #[test]

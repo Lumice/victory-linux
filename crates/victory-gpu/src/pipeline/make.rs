@@ -2339,6 +2339,15 @@ fn next(prev_seq: Option<u64>) -> Option<(Arc<Pending>, u64)> {
     }
 }
 
+/// The stack of a thread that makes host pipelines. Under Proton the
+/// driver's side of D3D12 (vkd3d-proton) turns each shader into SPIR-V in its
+/// own Windows code, on the asking thread, and for the title's largest
+/// shaders that can go deeper than a thread's usual 1-2 MiB: the thread ends
+/// on a stack overflow with no word (Wine ends it), and its pipelines stay
+/// "being made" for good (SlaktarnVI, six of them on 2026-11-26, RADV).
+/// Address space only: what is committed is what a compile reaches.
+pub(crate) const PIPELINE_STACK: usize = 64 << 20;
+
 fn spawn_worker_one(check_cap: bool) -> bool {
     if !try_reserve_live_worker() {
         return false;
@@ -2356,6 +2365,7 @@ fn spawn_worker_one(check_cap: bool) -> bool {
     let id = NEXT_WORKER_ID.fetch_add(1, Ordering::Relaxed);
     let spawned = std::thread::Builder::new()
         .name(format!("victory-pipelines-{id}"))
+        .stack_size(PIPELINE_STACK)
         .spawn(|| {
             // Below the title's own threads (loading, recording).
             // SAFETY: a plain call on our own thread.

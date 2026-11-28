@@ -56,7 +56,7 @@ fn stores(regs: [u32; 4]) -> Vec<u32> {
 
 /// A compute program with 4 root constants in s0..s3 and a raw UAV's descriptor in s[8:11],
 /// then `body`; `lds` bytes of LDS.
-fn native_with(body: &[u32], wave64: bool, threads: u32, lds: u32) -> NativeProgram {
+pub(super) fn native_with(body: &[u32], wave64: bool, threads: u32, lds: u32) -> NativeProgram {
     let mut words = vec![
         0xBE85_0380, // s_mov_b32 s5, 0
         0x3D << 26 | 0x02 << 18 | 8 << 6 | 2,

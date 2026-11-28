@@ -45,6 +45,11 @@ mod halves;
 /// from fxceless e4245f3c).
 #[path = "dispatch_threads.rs"]
 mod dispatch_threads;
+// Opt-in ports from Slaktarn700/SlaktarnVI (VICTORY_NAN_GUARD, VICTORY_LIMIT_EXITS).
+#[path = "slaktarn.rs"]
+mod slaktarn;
+#[cfg(test)]
+pub(super) use slaktarn::{TEST_LIMIT_EXITS, TEST_NAN_GUARD};
 
 type Why = &'static str;
 
@@ -384,6 +389,11 @@ struct Lower<'a> {
     traces: bool,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
+    /// `VICTORY_LIMIT_EXITS`: loop headers whose back edge only counts, and per IR block
+    /// whose closing branch keeps such a loop's limit, the header and the successor that
+    /// leaves the loop ([`Self::find_forced_exits`]).
+    counted_only: HashSet<usize>,
+    forced_exits: HashMap<usize, (usize, usize)>,
     /// The paired form ([`with_paired_lanes`]): what the lowering keeps per lane for the other
     /// console lane of this thread, and whether the lane being lowered is the upper one (its
     /// console lane the host lane plus 32).
@@ -487,6 +497,9 @@ enum MaskData {
 
 /// What a value holding a lane mask read as a number stops with.
 pub(super) const LANE_MASK: Why = "a lane mask read as data";
+/// A lane test of a constant mask where host lanes are not the console's
+/// (`structure::without_live_quads` retries such a program).
+pub(super) const CONSTANT_MASK: Why = "a constant lane mask";
 /// A mask with lanes outside EXEC where it is written, read as a number where the lanes that
 /// run that block are not all of the wave.
 pub(super) const MASK_ELSEWHERE: Why = "a lane mask holding lanes elsewhere read as data";
@@ -4232,6 +4245,8 @@ impl<'a> Lower<'a> {
             counters: HashMap::new(),
             traces: p.blocks.iter().any(|b| b.insts.iter().any(|i| i.name().starts_with("image_bvh"))),
             abort: None,
+            counted_only: HashSet::new(),
+            forced_exits: HashMap::new(),
             twin: paired.then(Box::default),
             upper: false,
             lds_last: None,
@@ -5308,6 +5323,9 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+        if slaktarn::limit_exits() {
+            self.find_forced_exits(&order);
+        }
         if entry_header && self.exchange_mode == ExchangeMode::PingPongPair {
             // Never place a ping-pong parity phi in the function entry block.
             self.exchange_mode = ExchangeMode::PairOnly;
@@ -5597,7 +5615,14 @@ impl<'a> Lower<'a> {
                 let wave: u32 = if self.x.native.wave64 { 64 } else { 32 };
                 let threads = cs.threads.iter().product::<u32>();
                 let (e, i32t) = (self.s.entry, self.s.t.i32);
-                let flat = self.s.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+                // The console thread `thread_id` relabels, so the wave index
+                // agrees with the thread ids (Slaktarn700/SlaktarnVI).
+                let flat = if self.console_lanes && (self.halves.is_some() || self.twin.is_some()) {
+                    self.s.flags |= flags::WAVE_OPS;
+                    self.console_thread()
+                } else {
+                    self.s.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[])
+                };
                 let w = self.s.m.i32(wave.trailing_zeros());
                 let index = self.s.m.bin(e, Bin::LShr, flat, w);
                 let six = self.s.m.i32(6);
@@ -7204,7 +7229,7 @@ impl<'a> Lower<'a> {
                 Ok(self.lane_bit(at, lo, Some(hi)))
             }
             Atom::Opaque(_) => Err("an opaque lane mask"),
-            Atom::Constant(_) => Err("a constant lane mask"),
+            Atom::Constant(_) => Err(CONSTANT_MASK),
         }
     }
 
@@ -15793,8 +15818,11 @@ impl<'a> Lower<'a> {
                     .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
                 x = self.as_int(f);
             }
+            let pixel = self.s.pixel;
             let el = &mut elements(self, primitive)[id];
             el.usage |= 1 << col;
+            // A pixel program's float colour target (`VICTORY_NAN_GUARD`).
+            let target = !mesh && pixel && el.kind == 16 && el.comp == 9;
             let (suffix, x) = match el.comp {
                 9 if half.is_some() => (".f32", self.as_float(x)),
                 9 => {
@@ -15806,6 +15834,7 @@ impl<'a> Lower<'a> {
                 }
                 _ => (".i32", x),
             };
+            let x = if target { self.nan_guard(x) } else { x };
             let sig = if primitive { id as u32 } else { self.sig_id(false, id) };
             let mut args = vec![
                 self.s.m.i32(sig),
@@ -15918,6 +15947,11 @@ impl<'a> Lower<'a> {
             .last()
             .map_or(self.x.p.blocks[b].offset, |i| i.machine.offset);
         let term = match self.x.st.exits[b] {
+            // The loop's limit is kept at one of its exits (`VICTORY_LIMIT_EXITS`).
+            LaneExit::Jump(t) if self.counted_only.contains(&t) && self.rpo[t] <= self.rpo[b] => {
+                self.count_up(t);
+                Term::Br(self.block[t].expect("reachable"))
+            }
             LaneExit::Jump(t) if self.counters.contains_key(&t) && self.rpo[t] <= self.rpo[b] => {
                 let ok = self.count_iteration(t, pred::IULT);
                 let abort = self.abort_block();
@@ -15972,6 +16006,9 @@ impl<'a> Lower<'a> {
                 } else if back(self, not_taken) {
                     let stop = self.count_iteration(not_taken, pred::IUGE);
                     self.s.m.bin(self.cur, Bin::Or, cond, stop)
+                } else if let Some(c) = self.forced_exit(b, cond, taken) {
+                    // A loop's limit at its exit: past it the lane leaves here.
+                    c
                 } else {
                     cond
                 };
