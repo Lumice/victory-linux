@@ -633,6 +633,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "the held-mouse flag is process-wide, and other window tests running in parallel let it go (fails on the Windows CI runner); run alone with --ignored --test-threads=1"]
     fn deactivating_the_window_lets_a_held_mouse_go() {
         use crate::modules::gameinput::{hold_for_test, mouse_held};
         let null = std::ptr::null_mut();
