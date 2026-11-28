@@ -13587,3 +13587,79 @@ mod writes {
         }
     }
 }
+
+/// Whether the D3D12 implementation offers card memory the CPU maps
+/// (`D3D12_HEAP_TYPE_GPU_UPLOAD`, a resizable BAR): what Vice-Tay's
+/// `VICTORY_WINDOWS_BAR_MB` needs. Run by hand on the device D3D12 picks
+/// (with vkd3d-proton, `VKD3D_FILTER_DEVICE_NAME` picks it):
+/// `cargo test -p victory-gpu --lib -- --ignored gpu_upload_heap_probe --nocapture`.
+#[cfg(all(test, windows))]
+mod gpu_upload_probe {
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+
+    #[test]
+    #[ignore]
+    fn gpu_upload_heap_probe() {
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain creation.
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.expect("a D3D12 device");
+        let device = device.unwrap();
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+        // SAFETY: writes `options` of the given size.
+        let asked = unsafe {
+            device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS16, (&raw mut options).cast(), size_of_val(&options) as u32)
+        };
+        eprintln!("OPTIONS16: {asked:?}, GPUUploadHeapSupported={}", options.GPUUploadHeapSupported.as_bool());
+        // SAFETY: a plain query.
+        let luid = unsafe { device.GetAdapterLuid() };
+        eprintln!("adapter luid {:x}:{:x}", luid.HighPart, luid.LowPart);
+        const SIZE: u64 = 64 << 20;
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: SIZE,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: valid descriptions.
+        let made = unsafe {
+            device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer)
+        };
+        eprintln!("GPU_UPLOAD buffer of {} MiB: {made:?}", SIZE >> 20);
+        let Some(buffer) = buffer else { return };
+        let mut data = std::ptr::null_mut();
+        // SAFETY: our buffer.
+        let mapped = unsafe { buffer.Map(0, None, Some(&mut data)) };
+        eprintln!("mapped: {mapped:?}");
+        if mapped.is_err() || data.is_null() {
+            return;
+        }
+        // SAFETY: the mapping holds SIZE bytes.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(data.cast::<u8>(), SIZE as usize) };
+        let source: Vec<u8> = (0..SIZE as usize).map(|i| i as u8).collect();
+        // Twice: the first pass also faults the mapping in.
+        let mut wrote = std::time::Duration::MAX;
+        for _ in 0..2 {
+            let started = std::time::Instant::now();
+            bytes.copy_from_slice(&source);
+            wrote = wrote.min(started.elapsed());
+        }
+        let started = std::time::Instant::now();
+        let sum: u64 = bytes.iter().step_by(4096).map(|&b| u64::from(b)).sum();
+        let read = started.elapsed();
+        eprintln!(
+            "CPU writes (memcpy) {:.0} MB/s; strided reads of {} pages took {:.1} ms (sum {sum})",
+            SIZE as f64 / 1e6 / wrote.as_secs_f64(),
+            SIZE / 4096,
+            read.as_secs_f64() * 1e3
+        );
+    }
+}
