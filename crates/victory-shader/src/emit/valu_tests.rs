@@ -424,6 +424,7 @@ fn v_permlane_modifiers_follow_the_source_lanes_exec_bit() {
         (0x89ab_cdef, 0x0123_4567), // reversed
     ];
     let mut told_apart = false;
+    let mut ran_any = false;
     for (op, cross) in [(0x377u16, false), (0x378, true)] {
         for exec in [0x0000_FFFFu32, 0x5555_5555, 0xFFFF_0FF0] {
             for opsel in 0..4u32 {
@@ -441,6 +442,7 @@ fn v_permlane_modifiers_follow_the_source_lanes_exec_bit() {
                     for on in [true, false] {
                         let shader = super::with_shader_permlane_fi(on, || build_cs(&body, 32, 0));
                         run_cases_on(&shader, &inputs, &[("hardware", false)], |backend, _, inp, got| {
+                            ran_any = true;
                             let want =
                                 permlane_console(u32::from(read), exec, inp[0], inp[1], cross, opsel, OLD);
                             if on {
@@ -458,7 +460,8 @@ fn v_permlane_modifiers_follow_the_source_lanes_exec_bit() {
             }
         }
     }
-    assert!(told_apart, "no case tells the modifiers apart from reading every source");
+    // Without a hardware adapter no case runs (run_cases_on skips them), so there is nothing to tell apart.
+    assert!(!ran_any || told_apart, "no case tells the modifiers apart from reading every source");
 }
 
 /// Units in the last place between two finite floats of the same sign (or zero).
