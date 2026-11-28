@@ -731,6 +731,13 @@ pub(crate) fn collect() {
         // gaps between lists.
         if kind.is_whole_list() && begin != 0 && end > begin && ns < 10_000_000_000 {
             m.spans.push((begin, end));
+            let code = match kind {
+                Kind::Sync => 0,
+                Kind::Check => 1,
+                Kind::Prelude(_) => 2,
+                _ => 3,
+            };
+            crate::timeline::card_list(code, begin, end);
         }
         use crate::framelog::{T, add};
         match kind {

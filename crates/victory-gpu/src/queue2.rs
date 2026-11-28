@@ -480,6 +480,7 @@ impl Second {
     /// from now on runs before the card has run the job. The job must have
     /// been sent ([`Lane::send`]).
     pub(crate) fn hold(&self, direct: &ID3D12CommandQueue, job: u64) -> windows::core::Result<()> {
+        crate::timeline::note(crate::timeline::K::Hold, job, 0);
         let mut holds = lock(&self.holds);
         holds.0 += 1;
         // SAFETY: a live queue and our fences.

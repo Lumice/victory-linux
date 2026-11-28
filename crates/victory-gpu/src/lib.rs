@@ -61,6 +61,8 @@ mod indirect;
 #[cfg(windows)]
 mod inplace;
 #[cfg_attr(not(windows), allow(dead_code))]
+mod inject;
+#[cfg_attr(not(windows), allow(dead_code))]
 mod launch;
 pub mod list;
 pub mod object;
@@ -99,6 +101,8 @@ mod memory;
 mod shadow;
 #[cfg(windows)]
 mod tiles;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod timeline;
 pub mod signature;
 #[cfg(windows)]
 mod texture;

@@ -509,6 +509,7 @@ fn worker() {
             *work = false;
         }
         let started = std::time::Instant::now();
+        crate::timeline::note(crate::timeline::K::WorkerBegin, 0, 0);
         let (user, kernel) = crate::framelog::thread_times();
         if crate::framelog::on() {
             crate::framelog::add(crate::framelog::T::WorkerLooks, 1);
@@ -517,6 +518,7 @@ fn worker() {
             }
         }
         release_held_now(false);
+        crate::timeline::note(crate::timeline::K::WorkerEnd, 0, 0);
         let (user_now, kernel_now) = crate::framelog::thread_times();
         crate::framelog::add(crate::framelog::T::WorkerUs, started.elapsed().as_micros() as u64);
         crate::framelog::add(crate::framelog::T::WorkerUserUs, user_now.saturating_sub(user));
@@ -1022,9 +1024,12 @@ extern "system" fn release(this: This) -> u32 {
 extern "system" fn execute(this: This, count: u32, lists: *const This) {
     #[cfg(windows)]
     let started = std::time::Instant::now();
+    #[cfg(windows)]
+    crate::timeline::note(crate::timeline::K::TitleSubmit, u64::from(count), 0);
     execute_now(this, count, lists);
     #[cfg(windows)]
     {
+        crate::timeline::note(crate::timeline::K::TitleSubmitEnd, u64::from(count), 0);
         let us = started.elapsed().as_micros() as u64;
         crate::framelog::add(crate::framelog::T::ExecuteUs, us);
         crate::framelog::here(crate::framelog::H::ExecuteUs, us);
@@ -1284,10 +1289,14 @@ extern "system" fn present(
 ) -> HRESULT {
     #[cfg(windows)]
     let presenting = std::time::Instant::now();
+    #[cfg(windows)]
+    crate::timeline::note(crate::timeline::K::PresentBegin, 0, 0);
     let hr = present_now(this, planes, plane_parameters);
     #[cfg(windows)]
     {
         crate::framelog::add(crate::framelog::T::PresentUs, presenting.elapsed().as_micros() as u64);
+        crate::timeline::note(crate::timeline::K::PresentEnd, 0, 0);
+        crate::inject::frame();
         crate::framelog::frame();
         #[cfg(feature = "diagnostics")]
         crate::fence::pace::frame();
@@ -1334,6 +1343,8 @@ fn present_now(this: This, planes: u32, plane_parameters: *const Plane) -> HRESU
     }
     #[cfg(windows)]
     crate::framelog::add(crate::framelog::T::PresentLineUs, presenting.elapsed().as_micros() as u64);
+    #[cfg(windows)]
+    crate::timeline::note(crate::timeline::K::PresentLine, 0, 0);
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     #[cfg(windows)]
     if sent_behind && PRESENTS_BEHIND.load(Ordering::Relaxed).is_multiple_of(512) {

@@ -3537,6 +3537,8 @@ const WHY_RUN: usize = 7;
 const WHY_MOST: usize = 8;
 const WHY_WRITES: usize = 9;
 const WHY_FENCE: usize = 10;
+/// For the timeline only: a synchronous submission waiting for itself.
+const WHY_OWN_WAIT: u32 = 100;
 
 /// Since the last frame-rate line: submissions sent without a wait;
 /// settles; settles by reason ([`WHY_SYNC`]..); flights settled;
@@ -4831,10 +4833,12 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) -> bool {
     LATE_STATS[why].fetch_add(1, Ordering::Relaxed);
     let was_working = working(false);
     let waiting = std::time::Instant::now();
+    crate::timeline::note(crate::timeline::K::WaitBegin, 0, why as u32);
     while !done(&line) {
         line = LINE_LANDED.wait(line).unwrap_or_else(|e| e.into_inner());
     }
     drop(line);
+    crate::timeline::note(crate::timeline::K::WaitEnd, 0, why as u32);
     stood(waiting);
     working(was_working);
     let us = waiting.elapsed().as_micros() as u64;
@@ -4897,6 +4901,7 @@ fn relay_worker() {
                     break Err(fences[0].unwrap_or(0));
                 }
                 line.settling = true;
+                crate::timeline::note(crate::timeline::K::FenceSeen, completed, 0);
                 let items: Vec<Late> = line.line.drain(..n).collect();
                 line.in_hand = items
                     .iter()
@@ -6219,7 +6224,7 @@ impl Host {
                     }
                     crate::cardmeter::end(list, timed);
                     list.Close()?;
-                    self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    crate::timeline::execute(&self.queue, &[Some(list.cast()?)], crate::timeline::Label::Sync, 0);
                     Ok(())
                 })()
             };
@@ -6509,7 +6514,7 @@ impl Host {
                 )];
                 emit_buffer_barriers(self, list, &post);
                 list.Close()?;
-                self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                crate::timeline::execute(&self.queue, &[Some(list.cast()?)], crate::timeline::Label::Mirror, 0);
                 Ok(())
             })()
         };
@@ -6729,7 +6734,7 @@ impl Host {
                 // In the order of the queue: the sends of title bytes so
                 // far are ahead of this fetch, every later one behind it.
                 let order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
-                self.queue.ExecuteCommandLists(&lists);
+                crate::timeline::execute(&self.queue, &lists, crate::timeline::Label::Fetch, 0);
                 let after = *order;
                 drop(order);
                 self.card_sent();
@@ -6947,6 +6952,7 @@ impl Host {
     /// is complete before the title is told anything.
     fn relay_land(&self, items: Vec<Late>, fetch: &mut Option<RelayFetch>) {
         let landing = std::time::Instant::now();
+        crate::timeline::note(crate::timeline::K::LandBegin, 0, 0);
         let taken = items.len() as u64;
         {
             let flights: Vec<&Flight> = items
@@ -7033,6 +7039,7 @@ impl Host {
         }
         self.log_messages();
         fill_ahead::landing(0);
+        crate::timeline::note(crate::timeline::K::LandEnd, last_fence, 0);
         RELAY_STATS[4].fetch_add(landing.elapsed().as_micros() as u64, Ordering::Relaxed);
         {
             let mut line = line();
@@ -7168,7 +7175,7 @@ impl Host {
                         list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
                     }
                     list.Close()?;
-                    self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    crate::timeline::execute(&self.queue, &[Some(list.cast()?)], crate::timeline::Label::Back, *submitted + 1);
                     self.card_sent();
                     *submitted += 1;
                     self.queue.Signal(&self.fence, *submitted)?;
@@ -7459,7 +7466,10 @@ impl Host {
                     match self.fence.SetEventOnCompletion(*submitted, self.event) {
                         Ok(()) => {
                             working(false);
+                            crate::timeline::note(crate::timeline::K::WaitBegin, 0, why as u32);
                             WaitForSingleObject(self.event, INFINITE);
+                            crate::timeline::note(crate::timeline::K::FenceSeen, *submitted, 0);
+                            crate::timeline::note(crate::timeline::K::WaitEnd, 0, why as u32);
                             stood(waiting);
                             working(true);
                         }
@@ -7647,6 +7657,7 @@ impl Host {
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         let was_working = working(true);
         submitting(1, runs.len());
+        crate::timeline::note(crate::timeline::K::Prep, 0, u32::from(own));
         // Flights in the air ([`late`]): a submission that is waited for
         // settles them first, one sent ahead only if preparing it reads
         // what they write.
@@ -7713,6 +7724,9 @@ impl Host {
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();
+        if !own {
+            crate::inject::before_submit();
+        }
         #[cfg(feature = "diagnostics")]
         let lock = (started - called).as_micros() as u64;
         #[cfg(feature = "diagnostics")]
@@ -7825,9 +7839,13 @@ impl Host {
         }
         if late {
             *submitted += 1;
+            if own {
+                crate::inject::card(&self.queue);
+            }
+            let label = if own { crate::timeline::Label::Own } else { crate::timeline::Label::Title };
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
-                self.queue.ExecuteCommandLists(&lists);
+                crate::timeline::execute(&self.queue, &lists, label, *submitted);
                 self.queue.Signal(&self.fence, *submitted)
             };
             self.card_sent();
@@ -7904,7 +7922,7 @@ impl Host {
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
-                self.queue.ExecuteCommandLists(group);
+                crate::timeline::execute(&self.queue, group, crate::timeline::Label::Title, *submitted);
                 self.card_sent();
                 let waited = self
                     .queue
@@ -7916,7 +7934,10 @@ impl Host {
                 match waited {
                     Ok(()) => {
                         working(false);
+                        crate::timeline::note(crate::timeline::K::WaitBegin, 0, WHY_OWN_WAIT);
                         WaitForSingleObject(self.event, INFINITE);
+                        crate::timeline::note(crate::timeline::K::FenceSeen, *submitted, 0);
+                        crate::timeline::note(crate::timeline::K::WaitEnd, 0, WHY_OWN_WAIT);
                         stood(started);
                         working(true);
                     }
@@ -12571,7 +12592,9 @@ impl Host {
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
             }
+            crate::timeline::note(crate::timeline::K::SwapBegin, 0, 0);
             let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            crate::timeline::note(crate::timeline::K::SwapEnd, 0, 0);
             p.meter.frame(p.hwnd);
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));
