@@ -3,8 +3,10 @@
 This is a fork of [`meeyao/victory-8gb-linux`](https://github.com/meeyao/victory-8gb-linux).
 It is a VIctory-family runtime that runs the retail Xbox build of GTA VI on
 Linux through Wine/GE-Proton and vkd3d-proton on NVIDIA GPUs. It is tested on
-an RTX 5070 (12 GB). The settings aim at 8 GB of VRAM, so RTX 3070-class
-cards and up should work, but only the 5070 has been tested.
+an RTX 5070 (12 GB), and that is the target: the aim is the best picture and
+frame rate a 12 GB card allows. Fitting in 8 GB of VRAM is no longer the goal,
+but an 8 GB-friendly preset stays available as an option (see
+[Settings](#settings)). Only the 5070 has been tested.
 
 > **Disclaimer.** This is an unofficial project. It is not affiliated with or
 > endorsed by Rockstar Games, Take-Two Interactive or Microsoft. You need your
@@ -129,11 +131,19 @@ you are most likely to change:
 | `VKD3D_CONFIG=descriptor_heap,pipeline_library_app_cache` | vkd3d-proton options the runtime needs; the second keeps pipelines across runs. |
 | `VKD3D_DISABLE_EXTENSIONS=VK_NV_raw_access_chains` | Turns off one NVIDIA Vulkan extension in vkd3d-proton, as upstream does. |
 | `VICTORY_RENDER_SCALE=0.667` | Internal 3D resolution as a fraction of the output; 0.667 is 1280×720 on Series S. |
-| `VICTORY_TEXTURE_DROP_MIPS=2` | Drops the two largest mip levels so textures fit in 8 GB. |
+| `VICTORY_TEXTURE_DROP_MIPS=2` | Drops the two largest mip levels to save VRAM. Part of the 8 GB-friendly settings; set it to 0 for full-resolution textures on a 12 GB card (not yet measured). |
 | `VICTORY_NO_WATCHDOG=1` | Turns off the game's 30-second GPU watchdog, which fires during slow loading. |
 
 `--console series-s` makes the game see an Xbox Series S. All measurements
 above use it. Without the flag the game sees a Series X.
+
+### VRAM
+
+The settings in `scripts/next8-env.sh` are the tested ones. They come from
+upstream's 8 GB preset (internal 1280×720, two mip levels dropped), but the
+measured peak was 8,624 MiB, so a real 8 GB card is not guaranteed to fit.
+Higher-quality settings for 12 GB cards (render scale 1.0, full textures) are
+being tested. The 8 GB-oriented settings will stay as a separate preset.
 
 ### Optional: patched wineserver
 

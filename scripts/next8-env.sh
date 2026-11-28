@@ -17,7 +17,8 @@ VKD3D_DISABLE_EXTENSIONS='VK_NV_raw_access_chains'
 # game's memory pool (see README.md, Known issues).
 VICTORY_RENDER_SCALE=0.667
 
-# Upstream 8 GB preset. Leave VICTORY_RESOLUTION unset on this branch.
+# From upstream's 8 GB preset (the tested settings; 12 GB presets are in
+# testing). Leave VICTORY_RESOLUTION unset on this branch.
 VICTORY_TEXTURE_DROP_MIPS=2
 VICTORY_ASYNC_SUBMIT=1
 VICTORY_QUEUE2=1
