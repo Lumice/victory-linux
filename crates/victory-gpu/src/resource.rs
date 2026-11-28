@@ -2171,6 +2171,7 @@ struct Unmapped {
 /// needs to go is that nothing else holds it, and a source no longer
 /// existing only ever adds a reason.
 #[cfg(windows)]
+#[allow(dead_code)] // with note_unmapped
 const KEPT_RANGES: usize = 64;
 
 #[cfg(windows)]
@@ -2197,6 +2198,7 @@ fn unmapped_due(ranges: &[(u64, u64)], start: u64, len: u64) -> bool {
 /// does thousands of these a second while it loads.
 /// `VICTORY_TEXTURE_SWEEP=0` lets nothing go.
 #[cfg(windows)]
+#[allow(dead_code)] // no caller on this branch: title_memory_remapped does not call it
 pub(crate) fn note_unmapped(base: u64, len: u64) {
     if !sweeping() || len == 0 {
         return;
@@ -2215,6 +2217,7 @@ pub(crate) fn note_unmapped(base: u64, len: u64) {
 /// it overlaps or touches. Whether it is true that the list is full and the
 /// caller must fall back to treating everything as due.
 #[cfg(windows)]
+#[allow(dead_code)] // with note_unmapped
 fn merge_into(ranges: &mut Vec<(u64, u64)>, base: u64, len: u64) -> bool {
     if ranges.len() >= KEPT_RANGES {
         return true;
