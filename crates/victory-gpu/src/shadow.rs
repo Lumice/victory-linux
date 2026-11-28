@@ -1671,15 +1671,62 @@ const WIDE_JOB: usize = 1 << 20;
 /// (from, to, bytes), taken by [`take_snapshots`].
 static SNAPS: Mutex<Vec<(usize, usize, usize)>> = Mutex::new(Vec::new());
 
+/// Held by [`take_snapshots`] from the moment it empties [`SNAPS`] until
+/// its copies are done, so that a caller that finds [`SNAPS`] empty also
+/// knows no other caller is still copying what it took from there.
+///
+/// Lock order: `Host::submitted` (the only caller, `Host::submit_with`,
+/// holds it), then `SNAPPING`, then `SNAPS` (held only to empty it, and
+/// released before the copies start), then the locks inside [`wide`].
+/// `SNAPS` is a leaf: under it nothing else is locked and nothing is
+/// dropped (`Shadow::writing` takes it last, after `pending` and `before`;
+/// `Drop for Shadow` takes it alone). Nothing takes `SNAPPING` but
+/// `take_snapshots`, which is never called from a job of [`wide`], so a
+/// job that [`wide`] runs here (also another caller's) cannot wait for it:
+/// a `Shadow` dropped in such a job only takes `SNAPS`.
+static SNAPPING: Mutex<()> = Mutex::new(());
+
+/// Host copies dropped while [`SNAPS`] held snapshot ranges of other copies
+/// (each of them, before the fix, took and copied those ranges itself, on
+/// its own thread, while the submission that queued them went on to the
+/// card), and ranges of their own they took out of the queue (none
+/// expected: the lists being prepared hold the copies whose ranges are
+/// queued).
+static DROP_SNAPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// With [`wide_back`], when a submission's refreshes are done and before
 /// its lists go to the card: takes the snapshots [`Shadow::writing`] noted.
-/// Nothing to do without the switch.
+/// Nothing to do without the switch. Returns only when every snapshot
+/// noted before the call has been taken, also one another caller emptied
+/// out of [`SNAPS`] ([`SNAPPING`]).
 pub(crate) fn take_snapshots() {
+    let _snapping = SNAPPING.lock().unwrap_or_else(|e| e.into_inner());
     let snaps = std::mem::take(&mut *SNAPS.lock().unwrap_or_else(|e| e.into_inner()));
     if snaps.is_empty() {
         return;
     }
     wide(copy_jobs(snaps));
+}
+
+/// For [`Drop for Shadow`]: takes the ranges that go into the copy's own
+/// snapshot `[snapshot, snapshot + len)` (its `before`, an allocation no
+/// other copy shares; mappings of two copies could overlap, snapshots
+/// cannot) out of [`SNAPS`] and leaves the others for the submission that
+/// noted them. A snapshot of a copy that goes is never compared, and its
+/// memory goes with it, so its ranges are dropped, not copied. Locks only
+/// [`SNAPS`], never [`SNAPPING`]: a copy can be dropped on any thread, also
+/// in a job that [`wide`] runs for the holder of [`SNAPPING`], or with
+/// other locks held.
+fn forget_snapshots(snapshot: usize, len: usize) {
+    let mut snaps = SNAPS.lock().unwrap_or_else(|e| e.into_inner());
+    if snaps.is_empty() {
+        return;
+    }
+    let before = snaps.len();
+    snaps.retain(|&(_, dst, _)| !(snapshot <= dst && dst < snapshot + len));
+    let own = before - snaps.len();
+    DROP_SNAPS[0].fetch_add(u64::from(!snaps.is_empty()), Ordering::Relaxed);
+    DROP_SNAPS[1].fetch_add(own as u64, Ordering::Relaxed);
 }
 
 /// `copies` (from, to, bytes) as pieces of work of about [`WIDE_JOB`]
@@ -1832,6 +1879,16 @@ static BACK_CLASS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 /// where the card does the search (`VICTORY_CARD_BUFFERS_MIN_MB`); a
 /// window outside buffers cannot as the code stands.
 pub(crate) fn back_line(frames: f64) {
+    let [foreign, own] = [0, 1].map(|i| DROP_SNAPS[i].swap(0, Ordering::Relaxed));
+    if foreign + own > 0 {
+        tracing::info!(
+            "host copies dropped while another submission's snapshots were queued, per frame: {:.2} (each took and copied \
+             them on its own thread before the snapshot fix; now left to the submission), {:.2} queued ranges of the \
+             dropped copies' own, dropped",
+            foreign as f64 / frames,
+            own as f64 / frames,
+        );
+    }
     let c: Vec<f64> = BACK_CLASS.iter().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     if c.iter().all(|&v| v == 0.0) {
         return;
@@ -2314,8 +2371,8 @@ unsafe fn take_changed(at: usize, to: usize, held: *mut u8, out: &mut Taken) {
 mod merge_tests {
     use super::{
         CHUNK, PAGE, PIECE, SNAPS, Taken, WIDE_COMPARE_JOB, back_piece, changed_chunks,
-        changed_chunks_into, changed_runs, compare_jobs, give_back, pooled, take_changed,
-        take_snapshots,
+        changed_chunks_into, changed_runs, compare_jobs, forget_snapshots, give_back, pooled,
+        take_changed, take_snapshots,
     };
 
     #[test]
@@ -2453,8 +2510,16 @@ mod merge_tests {
         assert!(changed_runs(&[], &[]).is_empty());
     }
 
+    /// The tests that queue snapshots, one at a time: the queue is global.
+    static QUEUE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn queue_alone() -> std::sync::MutexGuard<'static, ()> {
+        QUEUE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn take_snapshots_flushes_queued_snaps_before_release() {
+        let _alone = queue_alone();
         let src = vec![0x5Au8; 64 << 10];
         let mut dst = pooled(32 << 10);
         // SAFETY: `pooled` returns a Vec of at least 32 KiB capacity.
@@ -2468,6 +2533,54 @@ mod merge_tests {
         assert!(dst.iter().all(|&b| b == 0x5A));
         assert!(SNAPS.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
         give_back(dst);
+    }
+
+    /// A `take_snapshots` that finds the queue empty because another
+    /// thread emptied it returns only once that thread's copies are done
+    /// (review P1-a: the submission went to the card while a dropped copy's
+    /// thread was still taking its snapshots).
+    #[test]
+    fn take_snapshots_waits_for_a_take_on_another_thread() {
+        const LEN: usize = 64 << 20;
+        let _alone = queue_alone();
+        for round in 0..4u8 {
+            let src = vec![0xA0 | round; LEN];
+            let mut dst = vec![0u8; LEN];
+            let entry = (src.as_ptr() as usize, dst.as_mut_ptr() as usize, LEN);
+            SNAPS.lock().unwrap_or_else(|e| e.into_inner()).push(entry);
+            let other = std::thread::spawn(take_snapshots);
+            // Until the other thread has emptied it.
+            while SNAPS.lock().unwrap_or_else(|e| e.into_inner()).contains(&entry) {
+                std::hint::spin_loop();
+            }
+            take_snapshots();
+            assert!(dst.iter().all(|&b| b == 0xA0 | round), "round {round}: returned before the copy was done");
+            other.join().unwrap();
+            drop(src);
+        }
+    }
+
+    /// A dropped copy takes only the ranges into its own snapshot out of
+    /// the queue; the others stay for the submission that noted them.
+    #[test]
+    fn forget_snapshots_leaves_other_copies_ranges() {
+        let _alone = queue_alone();
+        let src = vec![0x33u8; 8 << 10];
+        let mut mine = vec![0u8; 8 << 10];
+        let mut theirs = vec![0u8; 8 << 10];
+        let (s, m, t) = (src.as_ptr() as usize, mine.as_mut_ptr() as usize, theirs.as_mut_ptr() as usize);
+        let entries = [(s, m, 4096), (s + 4096, m + 4096, 4096), (s, t, 4096), (s + 4096, t + 4096, 4096)];
+        SNAPS.lock().unwrap_or_else(|e| e.into_inner()).extend(entries);
+        forget_snapshots(m, mine.len());
+        assert_eq!(*SNAPS.lock().unwrap_or_else(|e| e.into_inner()), entries[2..]);
+        // A copy without a snapshot takes nothing.
+        forget_snapshots(0, 0);
+        assert_eq!(*SNAPS.lock().unwrap_or_else(|e| e.into_inner()), entries[2..]);
+        // The ranges left are still taken by the submission.
+        take_snapshots();
+        assert!(SNAPS.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+        assert!(theirs.iter().all(|&b| b == 0x33) && mine.iter().all(|&b| b == 0));
+        drop((src, mine, theirs));
     }
 
     /// The steps taken hold every byte that differs, each is a whole step
@@ -2566,8 +2679,15 @@ static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::Ato
 
 impl Drop for Shadow {
     fn drop(&mut self) {
-        if wide_back() && !SNAPS.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
-            take_snapshots();
+        if wide_back() {
+            // Only this copy's own queued snapshots (`forget_snapshots`).
+            // It used to take every queued one, also those of the
+            // submission another thread was preparing, which then went to
+            // the card while they were still being copied: a shader write
+            // caught in the snapshot was seen as no change and never got
+            // back to title memory.
+            let snapshot = self.before.get_mut().unwrap_or_else(|e| e.into_inner()).as_mut().map(|s| s.as_mut_ptr() as usize);
+            forget_snapshots(snapshot.unwrap_or(0), if snapshot.is_some() { self.len as usize } else { 0 });
         }
         if self.place.is_some() {
             // Never counted with the copies (`Shadow::placed`).
