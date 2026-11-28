@@ -1,6 +1,7 @@
 # victory-linux: GTA VI (retail Xbox build) on Linux and NVIDIA
 
-This is a fork of [`meeyao/victory-8gb-linux`](https://github.com/meeyao/victory-8gb-linux).
+This is a fork of `meeyao/victory-8gb-linux` (no longer public on GitHub as
+of 2026-11-28; this repository keeps its history up to `3484a425`).
 It is a VIctory-family runtime that runs the retail Xbox build of GTA VI on
 Linux through Wine/GE-Proton and vkd3d-proton on NVIDIA GPUs. It is tested on
 an RTX 5070 (12 GB), and that is the target: the aim is the best picture and
@@ -177,7 +178,7 @@ slower.
 ## Credits
 
 This fork builds on, in order:
-[meeyao/victory-8gb-linux](https://github.com/meeyao/victory-8gb-linux),
+meeyao/victory-8gb-linux (no longer public),
 [soldsawn/victory-nvidia-8gb](https://github.com/soldsawn/victory-nvidia-8gb),
 [fxceless/victory-fork](https://github.com/fxceless/victory-fork) and
 [VIctory](https://github.com/Marvisak/VIctory).

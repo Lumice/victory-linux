@@ -1,7 +1,7 @@
 # Our fork
 
 This is Lumice's Linux/GE-Proton fork of
-[`meeyao/victory-8gb-linux`](https://github.com/meeyao/victory-8gb-linux), a
+`meeyao/victory-8gb-linux` (no longer public on GitHub as of 2026-11-28), a
 VIctory-family runtime that runs the retail Xbox build of GTA VI on Linux and
 NVIDIA through Wine/GE-Proton and vkd3d-proton. It is unofficial and not
 affiliated with or endorsed by Rockstar Games, Take-Two Interactive or

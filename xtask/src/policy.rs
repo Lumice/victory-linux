@@ -35,11 +35,11 @@ const EXCEPTIONS: &[(&str, &str)] = &[
     ),
     (
         "crates/victory-gpu/src/host.rs",
-        "large source file; mechanical split is scheduled after the picfix/rt1 merges (see linux/3484a425-cifix and victory-trial/wt/cifix-split.py)",
+        "large source file; mechanical split is scheduled after the picfix/rt1 merges (see branch linux/3484a425-cifix)",
     ),
     (
         "crates/victory-shader/src/emit/lower.rs",
-        "large source file; mechanical split is scheduled after the picfix/rt1 merges (see linux/3484a425-cifix and victory-trial/wt/cifix-split.py)",
+        "large source file; mechanical split is scheduled after the picfix/rt1 merges (see branch linux/3484a425-cifix)",
     ),
 ];
 
