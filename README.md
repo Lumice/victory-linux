@@ -15,7 +15,8 @@ Licensed GPL-3.0, the same as upstream ([LICENSE](LICENSE)).
 
 ## Current state (2026-11-28)
 
-Branch to build: [`linux/3484a425-next8`](BRANCHES.md) (the default branch).
+Branch to build: `main`, the default branch. It always points at the current
+recommended build, now [`linux/3484a425-next8`](BRANCHES.md).
 Its runtime code is at `13c1bac4`; later commits change only docs. Measured
 in local test run `ge-meeyao-next8-walk-r1` (600 s, Series S, 1280×720
 internal with `VICTORY_RENDER_SCALE=0.667`, patched GE-Proton11-14

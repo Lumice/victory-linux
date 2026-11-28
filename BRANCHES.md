@@ -10,7 +10,9 @@ maintainer built and tested from that branch (`-` = not built). Run ids such
 as `ge-meeyao-next8-walk-r1` and the verdicts come from the maintainer's
 local test harness and run log, which are not part of this repository.
 
-**A fresh clone should build `linux/3484a425-next8`** (current base, see below).
+**A fresh clone should build `main`**, the default branch. It always points at
+the current base, now `linux/3484a425-next8` (see below), and moves forward
+when a new base is promoted.
 
 ## 1. Current base — build this
 
