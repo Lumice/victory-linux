@@ -951,6 +951,100 @@ pub(crate) fn with_shader_writelane_all<R>(on: bool, f: impl FnOnce() -> R) -> R
     r
 }
 
+/// Branches on an empty or non-empty EXEC or VCC decided for the whole wave, as the console
+/// decides them (TuxBox `8724e8f`, idea only): `s_cbranch_vccz` does not change EXEC, so a
+/// lane whose VCC bit is clear still runs the block when another lane's is set, where the
+/// per-lane form ([`structure::structure`]) has it skip. Compute programs whose thread groups
+/// are whole console waves only ([`wave_wide_form`]); a program that does not translate so
+/// keeps its per-lane form. `VICTORY_WAVE_WIDE_BRANCHES=1`: on; off by default so legacy output
+/// is unchanged.
+///
+/// Part of the translation: `build.rs` hashes `VICTORY_WAVE_WIDE_BRANCHES` into
+/// [`translation_fingerprint`].
+pub fn wave_wide_branches() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_WAVE_WIDE_BRANCHES.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_WIDE_BRANCHES").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_WAVE_WIDE_BRANCHES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_wave_wide_branches<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let prev = TEST_WAVE_WIDE_BRANCHES.replace(Some(on));
+    let r = f();
+    TEST_WAVE_WIDE_BRANCHES.set(prev);
+    r
+}
+
+/// `p` (a compute program whose thread groups are whole console waves) with every branch on
+/// EXEC or VCC ([`structure::mask_branches`]) taken by the whole wave
+/// ([`structure::structure_wide`]): every lane of the wave goes the way the console's wave
+/// goes, and EXEC stays each lane's guard past it. Descriptors stay those traced on the lanes'
+/// own paths (`res`), as for [`paired`]. None when the program has no such branch, is
+/// outside that scope, or does not translate so on this host (for example a console wave64
+/// program whose two host waves cannot meet at such a branch): the caller then takes the
+/// per-lane form.
+fn wave_wide_form(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Option<HostShader> {
+    let crate::native::StageIo::Cs(cs) = native.io else {
+        return None;
+    };
+    let wave = if native.wave64 { 64 } else { 32 };
+    if cs.threads.iter().product::<u32>() % wave != 0 {
+        return None;
+    }
+    let wide = structure::mask_branches(p);
+    if wide.is_empty() {
+        return None;
+    }
+    let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
+    let st = match structure::structure_wide(p, &wide) {
+        Ok(st) => st,
+        Err(e) => {
+            if why {
+                eprintln!("WAVE-WIDE-BRANCHES not structured: {e}");
+            }
+            return None;
+        }
+    };
+    // (what an earlier program's lowering on this thread left behind, and this one's)
+    lower::take_needs();
+    let r = emit_program(c, native, p, &st, io, res);
+    lower::take_needs();
+    match r {
+        Ok((shader, wave)) if wave.is_none_or(|w| w <= lower::host_max_wave()) => {
+            if why {
+                eprintln!("WAVE-WIDE-BRANCHES {} branches taken wave-wide", wide.len());
+            }
+            Some(shader)
+        }
+        Ok((_, wave)) => {
+            if why {
+                eprintln!("WAVE-WIDE-BRANCHES needs waves of {wave:?}: per lane instead");
+            }
+            None
+        }
+        Err(e) => {
+            if why {
+                eprintln!("WAVE-WIDE-BRANCHES per lane instead: {e}");
+            }
+            None
+        }
+    }
+}
+
 /// Everything a translation depends on besides the container: the
 /// translator's own source (hashed at build time), the value of every
 /// `VICTORY_*` switch it reads, the host facts the device hands it (widest
@@ -1124,6 +1218,11 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
     let io = io::raise(&p, &native)?;
     let st = st?;
+    if wave_wide_branches()
+        && let Some(shader) = wave_wide_form(&c, &native, &p, &io, &res)
+    {
+        return Ok(shader);
+    }
     emit(&c, &native, &p, &st, &io, &res)
 }
 

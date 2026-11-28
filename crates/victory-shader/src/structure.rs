@@ -455,6 +455,27 @@ impl Structured {
     }
 }
 
+/// The blocks closed by a branch on an empty or non-empty EXEC or VCC (`s_cbranch_execz`,
+/// `execnz`, `vccz`, `vccnz`), which the console takes for the whole wave: the ones
+/// `VICTORY_WAVE_WIDE_BRANCHES` hands [`structure_wide`]. Branches on SCC stay each lane's.
+pub fn mask_branches(program: &Program) -> HashSet<usize> {
+    program
+        .blocks
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| matches!(b.exit, Exit::Branch { .. }))
+        .filter(|(_, b)| {
+            b.insts.last().is_some_and(|i| {
+                matches!(
+                    i.name(),
+                    "s_cbranch_execz" | "s_cbranch_execnz" | "s_cbranch_vccz" | "s_cbranch_vccnz"
+                )
+            })
+        })
+        .map(|(n, _)| n)
+        .collect()
+}
+
 /// Builds the per-lane form of `program`.
 pub fn structure(program: &Program) -> Result<Structured, ShaderError> {
     structure_wide(program, &HashSet::new())
