@@ -129,6 +129,14 @@ pub const USER_VIEW_BIAS: u32 = 0x103;
 /// upstream VIctory pull request #2312, Xvania7; ported from fxceless
 /// 06702fe8 / ceb9e1f7.)
 pub const USER_DISPATCH_SPREAD: u32 = 0x104;
+/// `RootType::Other` code of a user-data dword the host sets at a dispatch
+/// counted in threads (the console's `DispatchX` flag 0x20): how many of the
+/// threads numbered along X run (0: all of every group). The metadata's
+/// `dword` is the group's width. Asked for by the structure builder's
+/// programs of one dimension ([`crate::spill::is_spilled`]) with
+/// `VICTORY_THREAD_DIMENSIONS=1` (victory-nvidia 59e76d10, after
+/// DexNom/VIctory bc3cd4b0).
+pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {

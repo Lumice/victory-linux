@@ -387,6 +387,9 @@ pub(crate) struct State {
     /// bind: `[row, asked x]` (`[0, 0]`: not spread; an indirect one gets
     /// its words from the clamp through its command signature).
     dispatch_spread: [u32; 2],
+    /// While a dispatch counted in threads binds: its count along X
+    /// (`USER_DISPATCH_THREADS_X`; 0: all of every group).
+    dispatch_threads: u32,
     /// Diagnostics: the argument buffer and the offset of the indirect
     /// command before this one on the list.
     #[cfg(feature = "diagnostics")]
@@ -1021,6 +1024,9 @@ impl State {
         use victory_shader::emit::{USER_DISPATCH_SPREAD, USER_MEMORY_BASE, USER_VIEW_ADDRESS, USER_VIEW_BIAS};
         if kind == USER_DISPATCH_SPREAD {
             return self.dispatch_spread[usize::from(dword != 0)];
+        }
+        if kind == victory_shader::emit::USER_DISPATCH_THREADS_X {
+            return self.dispatch_threads;
         }
         if kind == USER_MEMORY_BASE {
             return memory.map_or(0, |m| m.base);
@@ -3207,7 +3213,7 @@ impl State {
     }
 
     /// Runs a dispatch on the host.
-    pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32) {
+    pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, flags: u32) {
         // It may write the arguments a window holds clamped.
         self.window = None;
         if !crate::indirect::segments_across() {
@@ -3255,6 +3261,18 @@ impl State {
             once!("a dispatch with a graphics pipeline");
             return;
         }
+        // Counted in threads (`DispatchX` flag 0x20, with
+        // `VICTORY_THREAD_DIMENSIONS=1`): whole groups of them, and the
+        // program is told how many run along X, where it asks.
+        let size = (flags & THREAD_DIMENSIONS != 0 && victory_shader::emit::thread_dimensions())
+            .then(|| p.stages.first().and_then(|s| s.translated().threads))
+            .flatten();
+        let threads = [x, y, z];
+        let [x, y, z] = size.map_or(threads, |size| dispatch_groups(threads, size));
+        if size.is_some() && !crate::pipeline::is_builder(self.pipeline as This) {
+            once!(pipeline = p.name, "a dispatch counted in threads that is not the structure builder's");
+        }
+        self.dispatch_threads = if size.is_some() { threads[0] } else { 0 };
         // More than 65,535 groups in x: spread across z for a program that
         // takes the spread words (`USER_DISPATCH_SPREAD`), when
         // `VICTORY_DISPATCH_SPREAD=1` (or `alt`).
@@ -3267,6 +3285,7 @@ impl State {
         self.dispatch_spread = [row, asked];
         let bound = self.bind(list, p, true);
         self.dispatch_spread = [0, 0];
+        self.dispatch_threads = 0;
         if !bound {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             // A stage of the structure builder that cannot be bound is a
@@ -5447,6 +5466,31 @@ fn host_spread_signature(root: &ID3D12RootSignature, param: u32, index: u32) -> 
     let signature = signature?;
     made.push((key, signature.clone()));
     Some(signature)
+}
+
+/// `DispatchX`: the counts are threads (the console's dispatch initiator bit
+/// "use thread dimensions"; victory-nvidia 59e76d10 after DexNom/VIctory
+/// bc3cd4b0). Taken for groups, a rehydration stage of the structure builder
+/// ran up to 64 times its threads and stored over the structures after its
+/// own.
+const THREAD_DIMENSIONS: u32 = 0x20;
+
+/// The groups of `size` threads that hold `threads`.
+fn dispatch_groups(threads: [u32; 3], size: [u32; 3]) -> [u32; 3] {
+    std::array::from_fn(|i| threads[i].div_ceil(size[i]))
+}
+
+#[cfg(test)]
+mod thread_tests {
+    use super::*;
+
+    #[test]
+    fn threads_are_counted_in_the_programs_groups() {
+        assert_eq!(dispatch_groups([8847, 1, 1], [64, 1, 1]), [139, 1, 1]);
+        assert_eq!(dispatch_groups([74, 1, 1], [64, 1, 1]), [2, 1, 1]);
+        assert_eq!(dispatch_groups([32, 1, 1], [32, 1, 1]), [1, 1, 1]);
+        assert_eq!(dispatch_groups([0, 12, 9], [64, 4, 4]), [0, 3, 3]);
+    }
 }
 
 /// The host command signature for one argument of `kind` with records
