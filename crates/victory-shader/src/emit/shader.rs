@@ -606,6 +606,10 @@ impl Shader {
         if passes != 0 {
             self.m.optimise(passes);
         }
+        // After the clean-up, which may still change branches.
+        if super::shader_one_latch() {
+            self.m.one_latch_per_header();
+        }
         let used = self.m.usage();
         if passes != 0 {
             for (flag, used) in [

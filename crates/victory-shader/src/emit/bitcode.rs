@@ -246,6 +246,9 @@ pub(crate) struct Module {
     /// Diagnostic metadata for [`census`]: true when wave64 split-LDS mode
     /// inserted group barriers around LDS accesses.
     pub(crate) split_lds: bool,
+    /// Blocks made by [`Module::one_latch_per_header`] that `write` must not
+    /// fold into their predecessor as empty latches.
+    kept_latches: Vec<usize>,
 }
 
 impl Module {
@@ -1123,6 +1126,7 @@ impl Module {
                 &preds[b][..],
             ) && pos[h] < pos[b]
                 && !succs(*p).contains(&h)
+                && !self.kept_latches.contains(&b)
             {
                 fold[b] = Some((*p, h));
             }
