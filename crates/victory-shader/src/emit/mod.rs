@@ -124,7 +124,7 @@ pub use lower::set_host_max_wave;
 pub use rect::rect_list_gs;
 pub use shader::{
     LAUNCH_SPACE, MEMORY_FAULTS, MEMORY_NOTES, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY,
-    SLOT_STRIDES, SLOT_STRIDES_COUNT, USER_DATA_SPACE, USER_DISPATCH_SPREAD, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE,
+    SLOT_STRIDES, SLOT_STRIDES_COUNT, USER_DATA_SPACE, USER_DISPATCH_SPREAD, USER_DISPATCH_THREADS, USER_MEMORY_BASE,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, mesh_payload_bytes, set_view_heap_limit, view_heap_limit,
 };
 
@@ -568,10 +568,12 @@ pub fn shader_cond_faults() -> bool {
     })
 }
 
-/// The lanes of a structure-builder program of one dimension past a
-/// `DispatchX` count of threads leave at once (`VICTORY_THREAD_DIMENSIONS=1`,
-/// off unless set; victory-nvidia 59e76d10). The host (`victory_gpu::draw`)
-/// reads the same switch and turns such a count into groups.
+/// The threads of a structure-builder program past a `DispatchX` count of
+/// threads leave at once, or stay for barriers and do nothing that shows
+/// (`VICTORY_THREAD_DIMENSIONS=1`, off unless set; fork pull request #646
+/// from fxceless e4245f3c, also victory-nvidia 59e76d10). The host
+/// (`victory_gpu::draw`) reads the same switch and turns such a count into
+/// groups.
 ///
 /// Part of the translation: `build.rs` hashes `VICTORY_THREAD_DIMENSIONS`
 /// into [`translation_fingerprint`].

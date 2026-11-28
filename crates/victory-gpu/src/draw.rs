@@ -387,9 +387,10 @@ pub(crate) struct State {
     /// bind: `[row, asked x]` (`[0, 0]`: not spread; an indirect one gets
     /// its words from the clamp through its command signature).
     dispatch_spread: [u32; 2],
-    /// While a dispatch counted in threads binds: its count along X
-    /// (`USER_DISPATCH_THREADS_X`; 0: all of every group).
-    dispatch_threads: u32,
+    /// A `DispatchX` that counts threads, for the host words at its bind:
+    /// the count per axis where it is not a whole number of groups, else 0
+    /// (`USER_DISPATCH_THREADS`; fork pull request #646).
+    dispatch_threads: [u32; 3],
     /// Diagnostics: the argument buffer and the offset of the indirect
     /// command before this one on the list.
     #[cfg(feature = "diagnostics")]
@@ -1025,8 +1026,8 @@ impl State {
         if kind == USER_DISPATCH_SPREAD {
             return self.dispatch_spread[usize::from(dword != 0)];
         }
-        if kind == victory_shader::emit::USER_DISPATCH_THREADS_X {
-            return self.dispatch_threads;
+        if kind == victory_shader::emit::USER_DISPATCH_THREADS {
+            return self.dispatch_threads.get(dword as usize).copied().unwrap_or(0);
         }
         if kind == USER_MEMORY_BASE {
             return memory.map_or(0, |m| m.base);
@@ -3261,18 +3262,34 @@ impl State {
             once!("a dispatch with a graphics pipeline");
             return;
         }
-        // Counted in threads (`DispatchX` flag 0x20, with
-        // `VICTORY_THREAD_DIMENSIONS=1`): whole groups of them, and the
-        // program is told how many run along X, where it asks.
-        let size = (flags & THREAD_DIMENSIONS != 0 && victory_shader::emit::thread_dimensions())
-            .then(|| p.stages.first().and_then(|s| s.translated().threads))
-            .flatten();
-        let threads = [x, y, z];
-        let [x, y, z] = size.map_or(threads, |size| dispatch_groups(threads, size));
-        if size.is_some() && !crate::pipeline::is_builder(self.pipeline as This) {
-            once!(pipeline = p.name, "a dispatch counted in threads that is not the structure builder's");
+        // Counts of threads (`DispatchX` flag 0x20, with
+        // `VICTORY_THREAD_DIMENSIONS=1`): the groups that hold them, and the
+        // counts the program needs where the last group is cut (fork pull
+        // request #646, fxceless e4245f3c; victory-nvidia 59e76d10: taken
+        // as groups, the structure builder's box stages ran up to 64 times
+        // the threads asked and wrote past their structures).
+        let flags = if victory_shader::emit::thread_dimensions() { flags } else { 0 };
+        let translated = p.stages[0].translated();
+        let group = translated.threads.unwrap_or([1; 3]);
+        let Some(([x, y, z], partial)) = dispatch_dimensions([x, y, z], group, flags) else {
+            return;
+        };
+        if partial != [0; 3]
+            && !translated
+                .host
+                .user_data
+                .iter()
+                .any(|u| u.root == victory_shader::RootType::Other(victory_shader::emit::USER_DISPATCH_THREADS))
+        {
+            once!(
+                pipeline = %p.name,
+                threads = ?partial,
+                group = ?translated.threads,
+                "a DispatchX counting threads cuts its last group, and its program does not take the count: \
+                 the threads past it run"
+            );
         }
-        self.dispatch_threads = if size.is_some() { threads[0] } else { 0 };
+        self.dispatch_threads = partial;
         // More than 65,535 groups in x: spread across z for a program that
         // takes the spread words (`USER_DISPATCH_SPREAD`), when
         // `VICTORY_DISPATCH_SPREAD=1` (or `alt`).
@@ -3285,7 +3302,7 @@ impl State {
         self.dispatch_spread = [row, asked];
         let bound = self.bind(list, p, true);
         self.dispatch_spread = [0, 0];
-        self.dispatch_threads = 0;
+        self.dispatch_threads = [0; 3];
         if !bound {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             // A stage of the structure builder that cannot be bound is a
@@ -5468,28 +5485,54 @@ fn host_spread_signature(root: &ID3D12RootSignature, param: u32, index: u32) -> 
     Some(signature)
 }
 
-/// `DispatchX`: the counts are threads (the console's dispatch initiator bit
-/// "use thread dimensions"; victory-nvidia 59e76d10 after DexNom/VIctory
-/// bc3cd4b0). Taken for groups, a rehydration stage of the structure builder
-/// ran up to 64 times its threads and stored over the structures after its
-/// own.
-const THREAD_DIMENSIONS: u32 = 0x20;
+/// `COMPUTE_DISPATCH_INITIATOR` bit 5, `USE_THREAD_DIMENSIONS`: a
+/// `DispatchX` whose `x`, `y`, `z` count threads, not groups; in the last
+/// group of an axis the threads at or past the count are not in EXEC.
+const DISPATCH_THREAD_COUNTS: u32 = 0x20;
 
-/// The groups of `size` threads that hold `threads`.
-fn dispatch_groups(threads: [u32; 3], size: [u32; 3]) -> [u32; 3] {
-    std::array::from_fn(|i| threads[i].div_ceil(size[i]))
+/// A console dispatch `(x, y, z)` with `DispatchX` flags `flags`, as host
+/// groups and the thread counts the program is to keep to: per axis the
+/// count where it is not a whole number of `group`-thread groups, else 0
+/// (`USER_DISPATCH_THREADS`). Without [`DISPATCH_THREAD_COUNTS`] the counts
+/// are groups and go as they are. `None`: no thread along some axis, so
+/// nothing to run. (Fork pull request #646, mynzjerko; from fxceless
+/// e4245f3c.)
+fn dispatch_dimensions(dims: [u32; 3], group: [u32; 3], flags: u32) -> Option<([u32; 3], [u32; 3])> {
+    if flags & DISPATCH_THREAD_COUNTS == 0 {
+        return Some((dims, [0; 3]));
+    }
+    if dims.contains(&0) {
+        return None;
+    }
+    let groups = std::array::from_fn(|c| dims[c].div_ceil(group[c].max(1)));
+    let partial = std::array::from_fn(|c| {
+        let g = group[c].max(1);
+        if g > 1 && !dims[c].is_multiple_of(g) { dims[c] } else { 0 }
+    });
+    Some((groups, partial))
 }
 
 #[cfg(test)]
 mod thread_tests {
     use super::*;
 
+    /// Fork pull request #646: a `DispatchX` with bit 5 counts threads.
     #[test]
-    fn threads_are_counted_in_the_programs_groups() {
-        assert_eq!(dispatch_groups([8847, 1, 1], [64, 1, 1]), [139, 1, 1]);
-        assert_eq!(dispatch_groups([74, 1, 1], [64, 1, 1]), [2, 1, 1]);
-        assert_eq!(dispatch_groups([32, 1, 1], [32, 1, 1]), [1, 1, 1]);
-        assert_eq!(dispatch_groups([0, 12, 9], [64, 4, 4]), [0, 3, 3]);
+    fn a_dispatch_counting_threads_runs_the_groups_that_hold_them() {
+        // Without bit 5 (plain Dispatch, or only the 32-lane bit 0x8000): groups.
+        assert_eq!(dispatch_dimensions([48, 1, 1], [64, 1, 1], 0), Some(([48, 1, 1], [0; 3])));
+        assert_eq!(dispatch_dimensions([48, 1, 1], [64, 1, 1], 0x8000), Some(([48, 1, 1], [0; 3])));
+        // Threads: the groups that hold them, and the count where the last is cut.
+        assert_eq!(dispatch_dimensions([48, 1, 1], [64, 1, 1], 0x20), Some(([1, 1, 1], [48, 0, 0])));
+        assert_eq!(dispatch_dimensions([1, 1, 1], [64, 1, 1], 0x8020), Some(([1, 1, 1], [1, 0, 0])));
+        assert_eq!(dispatch_dimensions([65, 1, 1], [64, 1, 1], 0x20), Some(([2, 1, 1], [65, 0, 0])));
+        // The builder's box stage: 5,348 nodes of one thread each in groups of 64.
+        assert_eq!(dispatch_dimensions([5348, 1, 1], [64, 1, 1], 0x20), Some(([84, 1, 1], [5348, 0, 0])));
+        // A whole number of groups needs no count.
+        assert_eq!(dispatch_dimensions([128, 1, 1], [64, 1, 1], 0x20), Some(([2, 1, 1], [0; 3])));
+        assert_eq!(dispatch_dimensions([10, 16, 5], [8, 8, 4], 0x20), Some(([2, 2, 2], [10, 0, 5])));
+        // No thread along an axis: nothing runs.
+        assert_eq!(dispatch_dimensions([0, 1, 1], [64, 1, 1], 0x20), None);
     }
 }
 

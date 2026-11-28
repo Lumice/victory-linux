@@ -129,14 +129,14 @@ pub const USER_VIEW_BIAS: u32 = 0x103;
 /// upstream VIctory pull request #2312, Xvania7; ported from fxceless
 /// 06702fe8 / ceb9e1f7.)
 pub const USER_DISPATCH_SPREAD: u32 = 0x104;
-/// `RootType::Other` code of a user-data dword the host sets at a dispatch
-/// counted in threads (the console's `DispatchX` flag 0x20): how many of the
-/// threads numbered along X run (0: all of every group). The metadata's
-/// `dword` is the group's width. Asked for by the structure builder's
-/// programs of one dimension ([`crate::spill::is_spilled`]) with
-/// `VICTORY_THREAD_DIMENSIONS=1` (victory-nvidia 59e76d10, after
-/// DexNom/VIctory bc3cd4b0).
-pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
+/// `RootType::Other` code of a user-data dword the host computes, for a
+/// compute program with a spilled user-data table (the structure builder's)
+/// with `VICTORY_THREAD_DIMENSIONS=1`: dword `n` the thread count along axis
+/// `n` of a `DispatchX` with `USE_THREAD_DIMENSIONS` (flags bit 5, 0x20)
+/// when the count is not a whole number of groups, else 0. The threads at
+/// or past it are left out (fork pull request #646, from fxceless
+/// e4245f3c; the cut also in victory-nvidia 59e76d10).
+pub const USER_DISPATCH_THREADS: u32 = 0x106;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
