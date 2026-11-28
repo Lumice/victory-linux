@@ -1345,3 +1345,61 @@ fn vcc_branch_is_the_waves_in_a_wave64_program_on_32_lane_waves() {
 fn wave_wide_branches_are_off_by_default() {
     assert!(!super::wave_wide_branches());
 }
+
+/// `VICTORY_THREAD_TICKET=1`: a console wave32 program with console lanes (`v_mbcnt`) in a
+/// 32 x 2 group: thread (x, y) stores 1 at dword 32y + x. Every dword must be written once: the
+/// host's relabelled thread ids are a bijection of the group. A 32-lane host need not give a
+/// host wave a 32-aligned run of flat ids (2-D groups are filled from 16 x 2 tiles on NVIDIA),
+/// so the first flat id of a wave rounded down gave two waves the same ids (fxceless issue
+/// #1243); with the switch the waves take their threads from a group counter. Without it (the
+/// old rounding) the count of dwords written is printed, not checked: it depends on the card.
+/// A one-row group of the same size is lowered alike either way.
+/// (From VIctory-NVIDIA 2dc3df1c, regiumlepidi, from Vice-Tay c125c0c.)
+#[test]
+fn the_console_threads_of_a_two_dimensional_group_are_each_given_once() {
+    let words = [
+        0xD765_0003, // v_mbcnt_lo_u32_b32 v3, exec_lo, 0
+        0x0001_007E,
+        0x3408_0285, // v_lshlrev_b32 v4, 5, v1
+        0x4A08_0104, // v_add_nc_u32 v4, v4, v0
+        0x3408_0882, // v_lshlrev_b32 v4, 2, v4
+        0x7E0A_0281, // v_mov_b32 v5, 1
+        0x38 << 26 | 0x1C << 18 | 1 << 12,
+        0x80 << 24 | 2 << 16 | 5 << 8 | 4, // buffer_store_dword v5, v4, s[8:11], 0 offen
+    ];
+    let with_threads = |threads: [u32; 3]| {
+        let mut native = native_of(&words, false, 64);
+        native.io = StageIo::Cs(ComputeIo {
+            rsrc2: 5 << 1 | 1 << 11, // 5 user SGPRs, thread ids x and y in v0, v1
+            threads,
+        });
+        native
+    };
+    let lower_with = |native: &NativeProgram, ticket: bool| {
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let was = lower::TEST_TICKET.replace(Some(ticket));
+        let shader = lowered_on(native, &p, &HashSet::new(), 32);
+        lower::TEST_TICKET.set(was);
+        shader.expect("lower")
+    };
+    let native = with_threads([32, 2, 1]);
+    let shader = lower_with(&native, true);
+    let old = lower_with(&native, false);
+    assert_ne!(shader.dxil, old.dxil, "the counter is used for a 2-D group of two host waves");
+    let row = with_threads([64, 1, 1]);
+    assert_eq!(lower_with(&row, true).dxil, lower_with(&row, false).dxil, "a one-row group keeps the rounding");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    let Some(got) = on_the_card_words(&shader, &[], 64) else {
+        return;
+    };
+    let missing: Vec<usize> = (0..64).filter(|&i| got[i] != 1).collect();
+    assert!(missing.is_empty(), "dwords not written once: {missing:?}");
+    if let Some(before) = on_the_card_words(&old, &[], 64) {
+        let written = before.iter().filter(|&&d| d == 1).count();
+        eprintln!("the old rounding on this device: {written} of 64 dwords written");
+    }
+    eprintln!("ran on the hardware device: 64 of 64 console threads, each once");
+}

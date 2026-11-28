@@ -40,6 +40,13 @@ mod float64;
 #[path = "halves.rs"]
 mod halves;
 
+/// `VICTORY_THREAD_TICKET=1`: console threads of 2-D groups of several host waves from a group
+/// counter (VIctory-NVIDIA 854f57ff), a child module so it shares the emitter's state.
+#[path = "ticket.rs"]
+mod ticket;
+#[cfg(test)]
+pub(super) use ticket::TEST_TICKET;
+
 /// Threads past a `DispatchX` thread count (`USER_DISPATCH_THREADS`), a
 /// child module so it shares the emitter's state (fork pull request #646,
 /// from fxceless e4245f3c).
@@ -352,7 +359,12 @@ struct Lower<'a> {
     /// A console wave64 program in host waves of 32: the LDS dword counting the console threads
     /// handed to host waves (`wave_base`), and the base made in the entry block.
     halves: Option<u32>,
+    /// `VICTORY_THREAD_TICKET=1` ([`ticket`]): console lanes in a 2-D group of several host
+    /// waves (not `halves`), the LDS dword of the counter the waves take their console threads
+    /// from; with it, `wave_base` and this thread's rank among its wave's active lanes.
+    ticket: Option<u32>,
     wave_base: Option<V>,
+    wave_rank: Option<V>,
     /// Vertex and mesh outputs holding 16-bit values: row, whether two per
     /// dword, and the row packed after it.
     half_outputs: HashMap<u8, (bool, Option<u8>)>,
@@ -3828,6 +3840,8 @@ impl<'a> Lower<'a> {
         let mut exchange_mode = ExchangeMode::Legacy;
         // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
         let mut halves: Option<u32> = None;
+        // `VICTORY_THREAD_TICKET=1`: the LDS dword of the group counter ([`ticket`])
+        let mut ticket: Option<u32> = None;
         let paired = PAIRED.get() && x.native.wave64 && host_max_wave() == 32;
         if let StageIo::Cs(cs) = x.native.io
             && paired
@@ -3993,6 +4007,10 @@ impl<'a> Lower<'a> {
             if wave == 32 && x.native.wave64 {
                 // console threads go to host waves in the order the waves take them (`wave_base`)
                 halves = Some(s.lds_dwords);
+                s.lds_dwords += 1;
+            } else if console_lanes && ticket::wanted(cs.threads, wave) && s.lds_dwords < 8192 && ticket::on() {
+                // the flat id rounded down is not a host wave's base on every host
+                ticket = Some(s.lds_dwords);
                 s.lds_dwords += 1;
             }
             if console_lanes || one_wave && s.lds_dwords > 0 {
@@ -4211,7 +4229,9 @@ impl<'a> Lower<'a> {
             clane: None,
             pair: None,
             halves,
+            ticket,
             wave_base: None,
+            wave_rank: None,
             flat: None,
             sums64: HashMap::new(),
             no_barrier,
@@ -5617,7 +5637,7 @@ impl<'a> Lower<'a> {
                 let (e, i32t) = (self.s.entry, self.s.t.i32);
                 // The console thread `thread_id` relabels, so the wave index
                 // agrees with the thread ids (Slaktarn700/SlaktarnVI).
-                let flat = if self.console_lanes && (self.halves.is_some() || self.twin.is_some()) {
+                let flat = if self.console_lanes && (self.halves.is_some() || self.twin.is_some() || self.ticket.is_some()) {
                     self.s.flags |= flags::WAVE_OPS;
                     self.console_thread()
                 } else {
@@ -7286,6 +7306,9 @@ impl<'a> Lower<'a> {
         if let Some(base) = self.wave_base() {
             return self.s.m.bin(e, Bin::Add, base, lane);
         }
+        if let Some((base, rank)) = self.ticket_base() {
+            return self.s.m.bin(e, Bin::Add, base, rank);
+        }
         let flat = self.s.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
         let first = self.s.op(e, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[flat]);
         let wave = self.s.wave_size.unwrap_or(32);
@@ -7863,7 +7886,7 @@ impl<'a> Lower<'a> {
         };
         let e = self.s.entry;
         let i32t = self.s.t.i32;
-        if self.halves.is_some() || self.twin.is_some() {
+        if self.halves.is_some() || self.twin.is_some() || self.ticket.is_some() {
             let f = self.console_thread();
             self.s.flags |= flags::WAVE_OPS;
             return Val::I32(self.thread_component(f, c, [x, y]));
