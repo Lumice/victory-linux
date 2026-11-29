@@ -1763,6 +1763,7 @@ fn wide(jobs: Vec<Job>) {
         }
     }
     workers.more.notify_all();
+    let started = std::time::Instant::now();
     loop {
         let job = workers.jobs.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
         match job {
@@ -1770,9 +1771,35 @@ fn wide(jobs: Vec<Job>) {
             None => break,
         }
     }
+    let waiting = std::time::Instant::now();
     let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
     while *n > 0 {
-        n = left.1.wait(n).unwrap_or_else(|e| e.into_inner());
+        if wide_compare_everywhere() {
+            // The jobs in the air may have handed pieces on
+            // ([`wide_helped`]): this thread runs what waits in the queue
+            // while it waits (it holds no copy's lock here).
+            drop(n);
+            let job = workers.jobs.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+            match job {
+                Some(job) => job(),
+                None => {
+                    let n = left.0.lock().unwrap_or_else(|e| e.into_inner());
+                    if *n > 0 {
+                        let _ = left.1.wait_timeout(n, std::time::Duration::from_micros(200));
+                    }
+                }
+            }
+            n = left.0.lock().unwrap_or_else(|e| e.into_inner());
+        } else {
+            n = left.1.wait(n).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+    drop(n);
+    if !WIDE_WORKER.get() {
+        let now = std::time::Instant::now();
+        WIDE_WAITS[0].fetch_add((waiting - started).as_micros() as u64, Ordering::Relaxed);
+        WIDE_WAITS[1].fetch_add((now - waiting).as_micros() as u64, Ordering::Relaxed);
+        WIDE_WAITS[4].fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -1816,6 +1843,71 @@ fn wide_apart(mut jobs: Vec<Job>) {
     while *n > 0 {
         n = left.1.wait(n).unwrap_or_else(|e| e.into_inner());
     }
+}
+
+/// As [`wide_apart`], from any thread, the kept ones too
+/// ([`wide_compare_everywhere`]): `jobs` wait in a queue of their own; a
+/// ticket for each but one goes to the kept threads, and a ticket runs
+/// jobs of that queue while there are any. This thread runs them too, and
+/// then waits only for the jobs other threads have begun. It takes no other
+/// work (it may hold a lock that other work wants), and the jobs it waits
+/// for take none of its locks and wait for nothing, so the wait ends however
+/// busy the kept threads are.
+fn wide_helped(jobs: Vec<Job>) {
+    if jobs.len() < 2 {
+        for job in jobs {
+            job();
+        }
+        return;
+    }
+    type Own = Arc<(Mutex<(std::collections::VecDeque<Job>, usize)>, std::sync::Condvar)>;
+    let n = jobs.len();
+    // The jobs not taken yet, and those not done.
+    let own: Own = Arc::new((Mutex::new((jobs.into(), n)), std::sync::Condvar::new()));
+    let run_own = |own: &Own| loop {
+        let job = own.0.lock().unwrap_or_else(|e| e.into_inner()).0.pop_front();
+        let Some(job) = job else { break };
+        job();
+        let mut state = own.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.1 -= 1;
+        if state.1 == 0 {
+            own.1.notify_all();
+        }
+    };
+    let workers = workers();
+    {
+        let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        for _ in 1..n {
+            let own = own.clone();
+            queue.push_back(Box::new(move || run_own(&own)));
+        }
+    }
+    workers.more.notify_all();
+    run_own(&own);
+    let waiting = std::time::Instant::now();
+    let mut state = own.0.lock().unwrap_or_else(|e| e.into_inner());
+    while state.1 > 0 {
+        state = own.1.wait(state).unwrap_or_else(|e| e.into_inner());
+    }
+    drop(state);
+    if !WIDE_WORKER.get() {
+        WIDE_WAITS[2].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
+    }
+    WIDE_WAITS[3].fetch_add(n as u64, Ordering::Relaxed);
+}
+
+/// Since the last frame-rate line, of the submitting thread's [`wide`]
+/// calls: the time it ran jobs itself, the time it then stood waiting for
+/// jobs on the kept threads (the slowest of them: the frame line's "copies"
+/// counts that time too); of [`wide_helped`]: the submitting thread's wait
+/// after its own pieces, and the pieces handed out from any thread. In
+/// microseconds, and counts.
+pub(crate) static WIDE_WAITS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// [`WIDE_WAITS`], taken: (own ms, waited ms, helped wait ms, pieces,
+/// wide calls), summed.
+pub(crate) fn wide_waits_taken() -> [u64; 5] {
+    [0, 1, 2, 3, 4].map(|i| WIDE_WAITS[i].swap(0, Ordering::Relaxed))
 }
 
 /// About this many bytes to a piece of work for [`wide`].
@@ -2504,9 +2596,45 @@ pub(crate) fn compared_stats() -> [u64; 3] {
 /// or more to compare spreads them over the threads kept for the snapshots
 /// (`VICTORY_WIDE_COMPARE=1`; off by default). The compare is bound by one
 /// core's memory speed, as the snapshots were ([`wide_back`]).
+///
+/// `VICTORY_WIDE_COMPARE=2` ([`wide_compare_everywhere`]): also a refresh
+/// that runs on one of the kept threads (a copy of a wide refresh,
+/// `crate::host`'s `VICTORY_WIDE_REFRESH`, on by default) spreads its
+/// compare, by [`wide_helped`]; with `1` such a refresh compares alone.
 fn wide_compare() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_COMPARE").is_some_and(|v| v == "1"))
+    wide_compare_mode() != 0
+}
+
+/// `VICTORY_WIDE_COMPARE`: 0 off, 1 from the submitting thread only, 2 from
+/// every thread ([`wide_compare_everywhere`]).
+fn wide_compare_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_WIDE_COMPARE").as_deref() {
+        Ok("1") => 1,
+        Ok("2") => 2,
+        _ => 0,
+    })
+}
+
+/// Whether a refresh's compare is spread from whichever thread runs it
+/// (`VICTORY_WIDE_COMPARE=2`; off by default).
+///
+/// A submission's refreshes go a copy to a thread (`VICTORY_WIDE_REFRESH`),
+/// and a copy's compare ran whole on the thread that took the copy: the
+/// kept threads could not hand work on ([`wide_apart`] waits without
+/// taking work, and with every kept thread waiting so, nothing would run
+/// what they handed on). In the 1080p cell of ge-meeyao-next14-timeline-r1
+/// the refreshes compared 128 MB of written pages a frame to take 8 MB, and
+/// the submitting thread, at work 57 ms of a 58 ms frame, ran only about 29
+/// ms of it: much of the rest it stood waiting for the copy with the most
+/// written pages. With the switch the compare is cut into pieces of about
+/// [`WIDE_COMPARE_JOB`] bytes on any thread ([`wide_helped`]): the thread
+/// that holds the copy runs its own pieces, the others help, and it waits
+/// only for pieces already being run. The same steps are read, compared
+/// and taken, each by one thread, into the same copy: only who does them
+/// changes.
+pub(crate) fn wide_compare_everywhere() -> bool {
+    wide_compare_mode() == 2
 }
 
 /// The bytes of written pages one refresh has to compare from which
@@ -2584,6 +2712,47 @@ unsafe fn take_changed(at: usize, to: usize, held: *mut u8, out: &mut Taken) {
         at += n;
     }
     COMPARED_ROOM.set((title, steps));
+}
+
+#[cfg(test)]
+mod helped_tests {
+    use super::{Job, wide, wide_helped};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Every kept thread runs a job that hands pieces on and waits for them
+    /// (`wide_helped`), and more such jobs wait in the queue than there are
+    /// kept threads: each still ends, every piece runs once, and nothing
+    /// waits forever (the test fails after 60 s instead of hanging).
+    #[test]
+    fn pieces_handed_on_from_every_thread_all_run_once() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let ran = Arc::new(AtomicUsize::new(0));
+            let outer: Vec<Job> = (0..24)
+                .map(|i| {
+                    let ran = ran.clone();
+                    Box::new(move || {
+                        let pieces: Vec<Job> = (0..(i % 7) + 1)
+                            .map(|_| {
+                                let ran = ran.clone();
+                                Box::new(move || {
+                                    std::hint::black_box((0..2_000u64).sum::<u64>());
+                                    ran.fetch_add(1, Ordering::Relaxed);
+                                }) as Job
+                            })
+                            .collect();
+                        wide_helped(pieces);
+                    }) as Job
+                })
+                .collect();
+            wide(outer);
+            let expected: usize = (0..24).map(|i| (i % 7) + 1).sum();
+            tx.send((ran.load(Ordering::Relaxed), expected)).unwrap();
+        });
+        let (ran, expected) = rx.recv_timeout(std::time::Duration::from_secs(60)).expect("pieces handed on never finished");
+        assert_eq!(ran, expected);
+    }
 }
 
 #[cfg(test)]
@@ -5587,7 +5756,8 @@ impl Shadow {
         let runs: Vec<(usize, usize)> =
             runs.iter().map(|&(a, b)| (a.max(start), b.min(end))).filter(|&(a, b)| a < b).collect();
         let total: usize = runs.iter().map(|&(a, b)| b - a).sum();
-        let found: Vec<Taken> = if wide_compare() && total >= WIDE_COMPARE && !WIDE_WORKER.get() {
+        let spread = wide_compare() && total >= WIDE_COMPARE && (wide_compare_everywhere() || !WIDE_WORKER.get());
+        let found: Vec<Taken> = if spread {
             let data = self.data as usize;
             let results: Arc<Mutex<Vec<Taken>>> = Arc::default();
             let jobs: Vec<Job> = compare_jobs(&runs)
@@ -5607,7 +5777,7 @@ impl Shadow {
                     }) as Job
                 })
                 .collect();
-            wide_apart(jobs);
+            if wide_compare_everywhere() { wide_helped(jobs) } else { wide_apart(jobs) }
             std::mem::take(&mut *results.lock().unwrap_or_else(|e| e.into_inner()))
         } else {
             let mut out = Taken::default();
