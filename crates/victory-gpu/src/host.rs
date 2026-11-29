@@ -12531,7 +12531,7 @@ impl Meter {
                 tracing::info!(
                     "vram-aware texture sweep (VICTORY_SWEEP_FREE_MB={}, VICTORY_VRAM_IDLE_MS={}), since the start: \
                      {} sweeps skipped idle (headroom ok), {} sweeps ran idle; evicted {} unmapped, {} idle ({} MiB); \
-                     stand-ins kept non-null on unmake {}, held {}",
+                     stand-ins kept non-null on unmake {}, held {}; {}",
                     crate::vram_sweep::sweep_free_mb(),
                     crate::vram_sweep::vram_idle_ms_override(),
                     sw[0],
@@ -12541,6 +12541,7 @@ impl Meter {
                     sw[4] >> 20,
                     st[0],
                     st[1],
+                    crate::vram_sweep::decision_summary(),
                 );
             }
             tracing::info!(
