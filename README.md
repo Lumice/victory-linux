@@ -245,9 +245,10 @@ slower.
   3D frame (~70 s). Start again if it happens.
 - For cards with less than 12 GB, use the 8 GB preset; it is not confirmed
   to fit in 8 GB.
-- Sometimes (about one boot in four or five in our tests), a race in the
-  game's job system crashes it in the first minute. Start again if it
-  happens.
+- Early boot crashes (a race in the game's job system, about one boot in
+  five before) are much rarer with per-page remapping
+  (`VICTORY_REMAP_COALESCE=0`, now in both presets): 0 of 11 test
+  boots crashed. If one still happens, start again.
 
 ## More documentation
 

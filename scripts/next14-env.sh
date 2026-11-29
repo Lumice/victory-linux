@@ -75,6 +75,12 @@ VICTORY_DENY_PIPELINES='a1b20bc47e3c9597,e8c962358d862e3f,559d9f0184e15fe3'
 # skipping them saves compile time. Source this file from the repository root.
 VICTORY_DENY_PIPELINES_FILE="$PWD/scripts/deny-raytracing-resolve.txt"
 
+# Map the title's remapped pages one by one instead of merging neighbours
+# into one view: merged views remapped pages under the title's reads (VEH
+# retries) and went with early boot crashes; per-page mapping costs no
+# measurable frame rate at 1080p.
+VICTORY_REMAP_COALESCE=0
+
 # Draws, views and video planes.
 VICTORY_PIPELINE_WAIT_MS=0
 VICTORY_VIEW_GUARD=0
