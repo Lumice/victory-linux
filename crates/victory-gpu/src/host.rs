@@ -11965,26 +11965,251 @@ struct Presenter {
 /// every kind of submission waits 17.5-20 ms from our call to its start.
 ///
 /// Here the swap chain is made on a queue of its own, so that work blocks
-/// only that queue's thread. The order on the card is kept with fences: the
-/// direct queue signals `copied` behind the copy to the back buffer, and
-/// this queue waits for it before `Present`; it signals `shown` behind each
-/// `Present`, and a back buffer is written again (on the direct queue) only
-/// once `shown` has passed its last present, looked at on the CPU, so the
-/// direct queue never waits for this one.
+/// only that queue's thread.
+///
+/// Native D3D12 lets only the swap chain's own queue touch its back
+/// buffers: a direct-queue list that wrote one removed the device at the
+/// first present (DXGI_ERROR_ACCESS_DENIED 0x887A002B, native-Windows run
+/// 20261129-004418-normal). So the direct queue puts the frame together
+/// (the copy of the title's image, the frame-rate box, the second plane)
+/// in a frame image of ours ([`FRAMES`] of them, in turn) and never sees a
+/// back buffer; this queue copies the frame image into the back buffer and
+/// presents. The title's images are read on the direct queue only, in
+/// order with the title's own work, as without this queue.
+///
+/// The order on the card is kept with fences: the direct queue signals
+/// `copied` behind the list that wrote the frame image, and this queue
+/// waits for it before its copy; it signals `taken` behind the copy and
+/// `shown` behind each `Present`. A frame image is written again (on the
+/// direct queue) only once `taken` has passed its last copy, looked at on
+/// the CPU (2 s bound), so the direct queue never waits for this queue.
 struct PresentQueue {
     queue: ID3D12CommandQueue,
     copied: ID3D12Fence,
     copies: u64,
+    taken: ID3D12Fence,
     shown: ID3D12Fence,
     presents: u64,
-    /// By back buffer: the value of `shown` behind its last present.
-    last: [u64; BUFFERS as usize],
+    /// The frame images and this queue's lists, taken in turn.
+    ring: FrameRing,
+    frames: [Option<FrameImage>; FRAMES],
+    lists: Vec<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)>,
     event: HANDLE,
+}
+
+/// How many frame images (and present-queue lists) [`PresentQueue`] takes
+/// in turn: as many as back buffers.
+const FRAMES: usize = BUFFERS as usize;
+
+/// A frame image of [`PresentQueue`]: where the direct queue puts a frame
+/// together. Made in, and left in, the copy-source state.
+struct FrameImage {
+    image: ID3D12Resource,
+    size: (u32, u32, DXGI_FORMAT),
+}
+
+/// Which frame image comes next and what `taken` must reach before it is
+/// written again (the value behind its last copy; 0 for one never used).
+#[derive(Debug, Default)]
+struct FrameRing {
+    next: usize,
+    takes: u64,
+    last: [u64; FRAMES],
+}
+
+impl FrameRing {
+    /// The next slot and the `taken` value to wait for before using it.
+    fn peek(&self) -> (usize, u64) {
+        (self.next, self.last[self.next])
+    }
+
+    /// Slot `slot` was copied out by the take signalled now: returns the
+    /// value `taken` is signalled with, and moves on to the next slot.
+    fn used(&mut self, slot: usize) -> u64 {
+        self.takes += 1;
+        self.last[slot] = self.takes;
+        self.next = (slot + 1) % FRAMES;
+        self.takes
+    }
 }
 
 // SAFETY: D3D12 objects are free-threaded; the event is ours; used under
 // the presenter's lock.
 unsafe impl Send for PresentQueue {}
+
+impl PresentQueue {
+    fn new(device: &ID3D12Device) -> windows::core::Result<Self> {
+        // SAFETY: plain object creation.
+        unsafe {
+            let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                ..Default::default()
+            })?;
+            let mut lists = Vec::with_capacity(FRAMES);
+            for _ in 0..FRAMES {
+                let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                let list: ID3D12GraphicsCommandList =
+                    device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                list.Close()?;
+                lists.push((allocator, list));
+            }
+            Ok(Self {
+                queue,
+                copied: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
+                copies: 0,
+                taken: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
+                shown: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
+                presents: 0,
+                ring: FrameRing::default(),
+                frames: std::array::from_fn(|_| None),
+                lists,
+                event: CreateEventW(None, false, false, None)?,
+            })
+        }
+    }
+
+    /// Waits on the CPU, at most 2 s, until `fence` has reached `value`.
+    fn wait(&self, fence: &ID3D12Fence, value: u64, what: &str) {
+        // SAFETY: our fence and event.
+        unsafe {
+            if fence.GetCompletedValue() >= value || fence.SetEventOnCompletion(value, self.event).is_err() {
+                return;
+            }
+            crate::timeline::note(crate::timeline::K::WaitBegin, 0, WHY_PRESENT_QUEUE);
+            let waited = WaitForSingleObject(self.event, 2000);
+            crate::timeline::note(crate::timeline::K::WaitEnd, 0, WHY_PRESENT_QUEUE);
+            if waited != windows::Win32::Foundation::WAIT_OBJECT_0 {
+                tracing::warn!(value, what, "the present queue had not got this far after 2 s; going on anyway");
+            }
+        }
+    }
+
+    /// The next frame image, of `size`, free to be written on the direct
+    /// queue (its last copy into a back buffer has run), with its slot.
+    fn frame(&mut self, device: &ID3D12Device, size: (u32, u32, DXGI_FORMAT)) -> Option<(usize, ID3D12Resource)> {
+        let (slot, after) = self.ring.peek();
+        self.wait(&self.taken, after, "a frame image's copy into a back buffer");
+        if self.frames[slot].as_ref().is_none_or(|f| f.size != size) {
+            self.frames[slot] = None;
+            let (width, height, format) = size;
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: u64::from(width),
+                Height: height,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: format,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                ..Default::default()
+            };
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let mut image: Option<ID3D12Resource> = None;
+            // SAFETY: plain creation of a texture.
+            let made = unsafe {
+                device.CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    None,
+                    &mut image,
+                )
+            };
+            match (made, image) {
+                (Ok(()), Some(image)) => {
+                    tracing::info!(slot, width, height, format = format.0, "a frame image for the present queue");
+                    self.frames[slot] = Some(FrameImage { image, size });
+                }
+                (made, _) => {
+                    tracing::warn!(error = ?made.err(), width, height, "no frame image for the present queue: nothing is shown");
+                    return None;
+                }
+            }
+        }
+        self.frames[slot].as_ref().map(|f| (slot, f.image.clone()))
+    }
+
+    /// After the direct queue's list that wrote `image` (slot `slot`) went
+    /// to `direct`: this queue copies it into `back` once that list has
+    /// run, and the next `Present` follows.
+    fn send(&mut self, direct: &ID3D12CommandQueue, slot: usize, image: &ID3D12Resource, back: &ID3D12Resource) {
+        self.copies += 1;
+        let (allocator, list) = &self.lists[slot];
+        // SAFETY: our queues, fences and list; the list's last run has
+        // finished (`taken` passed it in `frame`); live resources.
+        unsafe {
+            let _ = direct.Signal(&self.copied, self.copies);
+            let _ = self.queue.Wait(&self.copied, self.copies);
+            let recorded = allocator.Reset().and_then(|()| list.Reset(allocator, None)).map(|()| {
+                list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                list.CopyResource(back, image);
+                list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)]);
+            });
+            match recorded.and_then(|()| list.Close()).and_then(|()| list.cast::<ID3D12CommandList>()) {
+                Ok(run) => self.queue.ExecuteCommandLists(&[Some(run)]),
+                Err(e) => tracing::warn!(error = %e, "the present queue's copy was not recorded: the back buffer is shown as it was"),
+            }
+            let takes = self.ring.used(slot);
+            let _ = self.queue.Signal(&self.taken, takes);
+        }
+    }
+
+    /// Behind the swap chain's `Present`.
+    fn presented(&mut self) {
+        self.presents += 1;
+        // SAFETY: our queue and fence.
+        let _ = unsafe { self.queue.Signal(&self.shown, self.presents) };
+    }
+
+    /// Waits (on the CPU, bounded) until every present sent has run, before
+    /// the swap chain's buffers are made again.
+    fn drain(&self) {
+        self.wait(&self.shown, self.presents, "every present, before the buffers are made again");
+    }
+}
+
+#[cfg(test)]
+mod frame_ring_tests {
+    use super::{FRAMES, FrameRing};
+
+    #[test]
+    fn a_frame_image_is_written_again_only_after_its_own_last_copy() {
+        let mut ring = FrameRing::default();
+        // Never used: nothing to wait for.
+        for expected in 0..FRAMES {
+            let (slot, after) = ring.peek();
+            assert_eq!((slot, after), (expected, 0));
+            assert_eq!(ring.used(slot), expected as u64 + 1);
+        }
+        // Round again: each slot waits for the take behind its own last
+        // copy, not for the newest one (so the direct queue waits at most
+        // for a copy FRAMES presents back).
+        for round in 1..4u64 {
+            for expected in 0..FRAMES {
+                let (slot, after) = ring.peek();
+                assert_eq!(slot, expected);
+                assert_eq!(after, (round - 1) * FRAMES as u64 + expected as u64 + 1);
+                let took = ring.used(slot);
+                assert_eq!(took, round * FRAMES as u64 + expected as u64 + 1);
+                assert!(after < took);
+            }
+        }
+    }
+
+    #[test]
+    fn the_takes_rise_by_one_a_present() {
+        let mut ring = FrameRing::default();
+        let mut previous = 0;
+        for _ in 0..10 {
+            let (slot, _) = ring.peek();
+            let took = ring.used(slot);
+            assert_eq!(took, previous + 1);
+            previous = took;
+        }
+    }
+}
 
 /// Whether the swap chain gets a queue of its own ([`PresentQueue`]).
 fn present_queue() -> bool {
@@ -11992,8 +12217,8 @@ fn present_queue() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PRESENT_QUEUE").is_some_and(|v| v == "1"))
 }
 
-/// For the timeline only: waiting for the present queue before a back
-/// buffer is written again.
+/// For the timeline only: waiting for the present queue before a frame
+/// image is written again (or before the buffers are made again).
 const WHY_PRESENT_QUEUE: u32 = 101;
 
 /// The frame rate, shown in the window's caption every second and logged
@@ -12528,6 +12753,11 @@ impl Host {
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
+            // So do the present queue's copies and presents (the frame
+            // images are made again at the new size as they come round).
+            if let Some(own) = &p.own {
+                own.drain();
+            }
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
@@ -12555,22 +12785,21 @@ impl Host {
         // SAFETY: our swap chain, list and a live source texture.
         unsafe {
             let index = p.swap_chain.GetCurrentBackBufferIndex();
-            if let Some(own) = &p.own {
-                // The back buffer's last present has run on the card before
-                // it is written again (on the CPU: the direct queue never
-                // waits for the present queue).
-                let last = own.last[index as usize % BUFFERS as usize];
-                if own.shown.GetCompletedValue() < last && own.shown.SetEventOnCompletion(last, own.event).is_ok() {
-                    crate::timeline::note(crate::timeline::K::WaitBegin, 0, WHY_PRESENT_QUEUE);
-                    let waited = WaitForSingleObject(own.event, 2000);
-                    crate::timeline::note(crate::timeline::K::WaitEnd, 0, WHY_PRESENT_QUEUE);
-                    if waited != windows::Win32::Foundation::WAIT_OBJECT_0 {
-                        tracing::warn!(last, "the present queue had not shown a back buffer after 2 s; it is written anyway");
-                    }
-                }
-            }
             let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
                 return None;
+            };
+            // Where the frame is put together on the direct queue, and the
+            // state it is left in: the back buffer itself, or with the
+            // present queue a frame image of ours whose last copy into a
+            // back buffer has run (waited for on the CPU: the direct queue
+            // never waits for the present queue, and never touches a back
+            // buffer of its swap chain).
+            let (slot_own, target, rest) = match &mut p.own {
+                Some(own) => {
+                    let (slot, image) = own.frame(&self.device, (width, height, format))?;
+                    (Some(slot), image, D3D12_RESOURCE_STATE_COPY_SOURCE)
+                }
+                None => (None, back.clone(), D3D12_RESOURCE_STATE_PRESENT),
             };
             // Sent ahead ([`late_free_present`]) unless the frame is to be
             // read back at once (a saved or listed frame): then a list of
@@ -12598,16 +12827,12 @@ impl Host {
             let list = &copy.list;
             list.ResourceBarrier(&[
                 transition(texture, state, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                transition(
-                    &back,
-                    D3D12_RESOURCE_STATE_PRESENT,
-                    D3D12_RESOURCE_STATE_COPY_DEST,
-                ),
+                transition(&target, rest, D3D12_RESOURCE_STATE_COPY_DEST),
             ]);
-            list.CopyResource(&back, texture);
+            list.CopyResource(&target, texture);
             // The frame rate, into the corner of what is shown (not of the
             // title's own frame, which the lines below read back).
-            crate::fpsbox::draw(self, list, &back, (width, height, format));
+            crate::fpsbox::draw(self, list, &target, (width, height, format));
             #[cfg(feature = "diagnostics")]
             let capture = crate::capture::wanted(frame)
                 .then(|| crate::capture::read_back(&self.device, list, texture))
@@ -12629,7 +12854,7 @@ impl Host {
                 let mut barriers = vec![
                     transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, state),
                     transition(
-                        &back,
+                        &target,
                         D3D12_RESOURCE_STATE_COPY_DEST,
                         D3D12_RESOURCE_STATE_RENDER_TARGET,
                     ),
@@ -12642,17 +12867,13 @@ impl Host {
                 drawn = crate::over::record(
                     &self.device,
                     list,
-                    &back,
+                    &target,
                     format,
                     (width, height),
                     plane,
                     plane_format,
                 );
-                let mut barriers = vec![transition(
-                    &back,
-                    D3D12_RESOURCE_STATE_RENDER_TARGET,
-                    D3D12_RESOURCE_STATE_PRESENT,
-                )];
+                let mut barriers = vec![transition(&target, D3D12_RESOURCE_STATE_RENDER_TARGET, rest)];
                 if moved {
                     barriers.push(transition(plane, readable, was));
                 }
@@ -12660,11 +12881,7 @@ impl Host {
             } else {
                 list.ResourceBarrier(&[
                     transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, state),
-                    transition(
-                        &back,
-                        D3D12_RESOURCE_STATE_COPY_DEST,
-                        D3D12_RESOURCE_STATE_PRESENT,
-                    ),
+                    transition(&target, D3D12_RESOURCE_STATE_COPY_DEST, rest),
                 ]);
             }
             let _ = drawn;
@@ -12680,19 +12897,17 @@ impl Host {
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
             }
-            if let Some(own) = &mut p.own {
-                // The present queue runs the present behind the copy.
-                own.copies += 1;
-                let _ = self.queue.Signal(&own.copied, own.copies);
-                let _ = own.queue.Wait(&own.copied, own.copies);
+            if let (Some(own), Some(slot)) = (&mut p.own, slot_own) {
+                // The present queue copies the frame image into the back
+                // buffer behind the direct queue's list, then presents.
+                own.send(&self.queue, slot, &target, &back);
             }
+            drop(back);
             crate::timeline::note(crate::timeline::K::SwapBegin, 0, 0);
             let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
             crate::timeline::note(crate::timeline::K::SwapEnd, 0, 0);
             if let Some(own) = &mut p.own {
-                own.presents += 1;
-                let _ = own.queue.Signal(&own.shown, own.presents);
-                own.last[index as usize % BUFFERS as usize] = own.presents;
+                own.presented();
             }
             p.meter.frame(p.hwnd);
             #[cfg(feature = "diagnostics")]
@@ -12730,23 +12945,13 @@ impl Host {
                 ..Default::default()
             };
             let own = if present_queue() {
-                let queue: ID3D12CommandQueue = self.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
-                    ..Default::default()
-                })?;
+                let own = PresentQueue::new(&self.device)?;
                 tracing::info!(
                     "the swap chain presents from a queue of its own (VICTORY_PRESENT_QUEUE=1): its blocking work no longer holds \
-                     the direct queue's submissions"
+                     the direct queue's submissions; the direct queue puts each frame together in a frame image of ours, and \
+                     that queue copies it into the back buffer"
                 );
-                Some(PresentQueue {
-                    queue,
-                    copied: self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
-                    copies: 0,
-                    shown: self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
-                    presents: 0,
-                    last: [0; BUFFERS as usize],
-                    event: CreateEventW(None, false, false, None)?,
-                })
+                Some(own)
             } else {
                 None
             };
