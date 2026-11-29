@@ -1,7 +1,8 @@
 # Wave64 programs on 32-lane hosts: two console lanes per host lane
 
 Status: ported from VIctory-NVIDIA `8f0a0c24` (aventureroestelar) on 2026-11-29; **opt-in here**
-(`VICTORY_WAVE_FOLDED=1`; upstream has it on by default). See "Implementation" at the end.
+(`VICTORY_WAVE_FOLDED=1` folds first, `=late` folds after the cheaper exact forms; see "Fold
+order" at the end). See "Implementation" for how it works.
 
 ## Why
 
@@ -218,3 +219,44 @@ host, `VICTORY_WAVE_WHY=1`), switch unset vs `VICTORY_WAVE_FOLDED=1`:
   `CS_AlphTransmissionPrefilterMip`, `CS_RTConstantCostShadowsTileClassificationNormalCones`.
 - GPU (RTX 3060, vkd3d-proton): `folded_tests` 17/17 bit for bit (with a new hair-mask-shaped
   LDS exchange test), `wave64_tests` 22/22.
+
+
+## Fold order (2026-11-29, VIctory-NVIDIA `5c262d7b` + `05d1c564`)
+
+Upstream turned folding-first off (`5c262d7b`: folded programs cost card time; 25.3 against
+21.5 fps on an RTX 5070, Series S, their numbers), then (`05d1c564`) folded what the plain
+retries and the local-waves idiom do not take before deep skips, wave-wide branches and the
+approximate forms, and as a last resort: with folding off, about 120 programs took other forms
+and foliage flickered from an empty shader cache.
+
+Here `VICTORY_WAVE_FOLDED` picks the order (`fold.rs` `Order`):
+
+- unset / anything else: never folded;
+- `1`: folded before every other form (as before);
+- `late`: the plain retries (without early-outs, without skips) and the exact local-waves idiom
+  first; then folded, before deep skips, wave-wide branches, the paired form and every
+  approximate form; and folded again, before the paired form a program no form takes ends with
+  (`emit_any`). The paired form comes after the folded one in both places, because it races on
+  LDS around its barriers (the hair mosaic). `VICTORY_WAVE_FOLDED_FIRST=<text>,...` folds the
+  containers that hold one of the texts first all the same.
+
+Offline (`isa_dump --translate` + `shader_measure` over the 25,889 title containers, q12 profile
+switches, 32-lane host), `=1` against `=late` + `VICTORY_WAVE_FOLDED_FIRST=CS_HairTileClassify`:
+
+- 131 programs change, all from folded to an exact form: 80 without skips, 24 without
+  early-outs, 27 local waves (idiom). Folded 213 -> 82. None lands in a paired, approximate,
+  deep-skip or wave-wide form; none newly fails (199 refused both ways).
+- The paired form (5) and deep skips (1) take the same six programs in both orders; folding
+  refuses each of them (interpolation / relative moves, descriptors, a lane mask read as data).
+- Hair: `CS_GenerateShadowMasks_HairOnly` (0a5ecfee), both `SampleHairScreenSpace` programs
+  (2889c213, 888af37a) and `CS_HairTileClassify` (bfad8c67) are folded with byte-identical
+  translations. With `=late` alone, `CS_HairTileClassify` takes the without-early-outs form: it
+  moved to folded in the run that cleared the hair mosaic together with the three paired hair
+  programs, so which of them mattered is not known.
+- Size of the 131: DXIL 7.57 -> 3.33 MB (45.5 -> 20.0 bytes per console instruction; other
+  wave64 compute programs 15.9), peak live values 20,890 -> 9,592, private memory (spills)
+  57,376 -> 80 bytes (four batch-cull programs, `CS_Tree_BatchNoCull`, `_BatchCullReflect`,
+  `CS_Prop_*` spill 12.9-15.8 KB each when folded). The largest: tree/prop batch culling, screen
+  probe traces, mesh-particle emitters, `CS_RayPrePass_Opaque*`, `CS_RayBudgeting_Cull_RayBinning`.
+- GPU (RTX 3060): `folded_tests` 17/17, `wave64_tests` 23/23, with
+  `late_folding_takes_a_program_before_the_paired_form`.
