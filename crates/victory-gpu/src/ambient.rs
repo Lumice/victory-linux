@@ -50,6 +50,9 @@
 //! `VICTORY_AMBIENT_OUTSIDE=<share>[:<least>]`: with `constant:`, keeps the
 //! constant inside rooms and uses the estimate outside (`vi-br-port 849a20b3`,
 //! `2e863f96`).
+//! `VICTORY_AMBIENT_DAY=<from>:<to>[:geo]`: by day (slow mean, or with `geo`
+//! the slow log-average, from `<from>` to `<to>`) texels outside rooms go back
+//! to the title's own light (`vi-br-port 61b25179`; see `parse_day`).
 //! `VICTORY_AMBIENT_CELLS=full` averages every texel of each 64x36 cell in
 //! `keep`; `VICTORY_AMBIENT_LAMPS=<luma>` sets the hard luminance clamp (20).
 //! `VICTORY_AMBIENT_ROOM_HOLD=<decay>` (e.g. `0.1`, off by default): tracks a
@@ -604,6 +607,74 @@ fn outside() -> [f32; 2] {
     *SET.get_or_init(|| parse_outside(&std::env::var("VICTORY_AMBIENT_OUTSIDE").unwrap_or_default()))
 }
 
+/// `VICTORY_AMBIENT_DAY=<from>:<to>[:geo]`, with `VICTORY_AMBIENT_OUTSIDE`:
+/// as the slow mean luminance of the light around goes from `<from>` to
+/// `<to>`, texels outside rooms go from the estimate to the title's own light
+/// (what its rays leave: the sky's light, still bounded by `VICTORY_AMBIENT_MOST`
+/// times the estimate), never under the least light outside rooms. Rooms
+/// (stencil bit 3) are not touched. Unset: the estimate at any hour, as before
+/// (`vi-br-port 61b25179`).
+///
+/// With the word `geo` the measure is the slow log-average of the raw light
+/// around instead. Under `VICTORY_AMBIENT_ONCE=1` the slow mean counts only
+/// the title's own share of each texel, and that share rises as day mode
+/// hands texels back to the title: the measure would feed on itself. The
+/// log-average is of the light as seen, before that weighting.
+///
+/// Why: by day the estimate is about the mean of what sunlit surfaces send
+/// out, so every shade outdoors got nearly the light of the sunlit ground:
+/// the flat orange wash of upstream's boat cutscenes, and our milky
+/// turquoise boat (`play-20261129-115136`, outdoor estimate 2-4 times the
+/// title's sky light).
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+struct Day {
+    from: f32,
+    to: f32,
+    geo: bool,
+}
+
+fn parse_day(set: &str) -> Day {
+    let number = |t: &str| t.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v >= 0.0);
+    let mut parts = set.split(':');
+    let from = parts.next().and_then(number);
+    let to = parts.next().and_then(number);
+    let geo = parts.any(|w| w.trim().eq_ignore_ascii_case("geo"));
+    match (from, to) {
+        (Some(from), Some(to)) if to > from => Day { from, to, geo },
+        _ => Day::default(),
+    }
+}
+
+#[cfg(windows)]
+fn day() -> Day {
+    static SET: OnceLock<Day> = OnceLock::new();
+    *SET.get_or_init(|| parse_day(&std::env::var("VICTORY_AMBIENT_DAY").unwrap_or_default()))
+}
+
+/// How much of the title's own light a texel outside rooms keeps for a slow
+/// measure `mean` (0: the estimate, 1: the title's). `raise` does the same.
+fn day_share(mean: f32, d: Day) -> f32 {
+    if d.to <= d.from {
+        return 0.0;
+    }
+    ((mean - d.from) / (d.to - d.from)).clamp(0.0, 1.0)
+}
+
+/// Pure model of `raise`'s day mode for a texel outside rooms: `now` is what
+/// the texel gets without it, `was` the title's own light after the violet
+/// scrub, `found` the estimate, `floor` the least light there.
+#[cfg(test)]
+fn day_resolve_pixel(now: [f32; 3], was: [f32; 3], found: [f32; 3], floor: [f32; 3], most: f32, day: f32) -> [f32; 3] {
+    if day <= 0.0 {
+        return now;
+    }
+    let top = (luma(found) * most.max(1.0)).max(1e-6);
+    let scale = (top / luma(was).max(1e-6)).min(1.0);
+    let title: [f32; 3] = std::array::from_fn(|i| (was[i] * scale).max(0.0));
+    let title = if luma(title) < luma(floor) { floor } else { title };
+    std::array::from_fn(|i| now[i] + (title[i] - now[i]) * day)
+}
+
 /// `VICTORY_AMBIENT_ROOM_HOLD=<decay>`: enables the temporally stable
 /// room-keyed indoor RGB estimate (`0` = off; recommended `0.1`, giving 10x
 /// slower downward decay than upward adaptation inside rooms).
@@ -965,7 +1036,7 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=32, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), DescriptorTable(SRV(t1))"
+#define RS "RootConstants(num32BitConstants=35, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), DescriptorTable(SRV(t1))"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -991,6 +1062,10 @@ cbuffer Set : register(b0) {
     float most_gain; float inside_only; float air_hold; float geo_key;
     float air_tint; float room; float outside_level; float outside_least;
     float has_stencil; float room_hold; float spec_room; float spec_least;
+    // (VICTORY_AMBIENT_DAY) The slow measure over which texels outside rooms
+    // start to give way to the title's own light, where it is all the
+    // title's (0: never), and whether the measure is the log-average (GEO).
+    float day_from; float day_to; float day_geo;
 };
 Texture2D<float> depth : register(t0);
 // The scene's stencil plane (plane 1): bit 3 in `.y` marks "inside a room".
@@ -1601,6 +1676,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
         // green above 0.4x blue and sunsets keep blue low, so neither is touched.
         if (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
     }
+    float3 title = was;
     float3 now;
     if (clean > 0.0 && most <= 1.0) {
         now = found;
@@ -1614,6 +1690,28 @@ void raise(uint3 at : SV_DispatchThreadID) {
             was = min(was, found * most);
         }
         now = max(was, found);
+    }
+    // (VICTORY_AMBIENT_DAY, `vi-br-port 61b25179`) By day, outside rooms, the
+    // title's own light: the estimate there is about the mean of what sunlit
+    // surfaces send out, so a shade got as much light as the sun gives (the
+    // boat's wash). What the title's rays leave outdoors is the sky's light,
+    // right by day. Bounded by `most` times the estimate (the probes' stale
+    // blocks), never under the least light outside rooms. With `clean` and
+    // `most <= 1` the estimate is otherwise written over the title's light
+    // everywhere, so day mode blends from `now`, not from `max(was, found)`.
+    if (outdoors && day_to > 0.0) {
+        float4 measure = day_geo > 0.0 ? cells[GEO] : cells[CELLS];
+        if (measure.a > 0.0) {
+            float m = day_geo > 0.0 ? measure.x : dot(measure.rgb, LUMA);
+            float day = saturate((m - day_from) / max(day_to - day_from, 1e-6));
+            if (day > 0.0) {
+                float top = max(dot(found, LUMA) * max(most, 1.0), 1e-6);
+                title *= min(1.0, top / max(dot(title, LUMA), 1e-6));
+                title = any(isnan(title)) || any(isinf(title)) ? 0.0 : max(title, 0.0);
+                if (dot(title, LUMA) < dot(floor_light, LUMA)) title = floor_light;
+                now = lerp(now, title, day);
+            }
+        }
     }
     light[p] = pack(now);
     if (once > 0.0) {
@@ -1638,7 +1736,7 @@ const CELLS: u64 = 64 * 36;
 #[cfg(windows)]
 const CELL_BYTES: u64 = (3 * CELLS + 6 + 25 * CELLS) * 16;
 #[cfg(windows)]
-const WORDS: usize = 32;
+const WORDS: usize = 35;
 #[cfg(windows)]
 const POINT_BYTES: u64 = 160 * 90 * 48;
 
@@ -1973,6 +2071,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 least,
                 outside_level,
                 outside_least,
+                day = ?day(),
                 key = kc.key,
                 stencil = views.stencil.is_some(),
                 "a stand-in for the indirect light"
@@ -2021,6 +2120,12 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     };
     words[30] = if room_flag { 1.0f32 } else { 0.0 }.to_bits();
     words[31] = diffuse_floor.to_bits();
+    // (VICTORY_AMBIENT_DAY) Outside rooms only: `raise` reads these with
+    // `outdoors`, which needs VICTORY_AMBIENT_OUTSIDE and the stencil plane.
+    let d = day();
+    words[32] = d.from.to_bits();
+    words[33] = d.to.to_bits();
+    words[34] = if d.geo { 1.0f32 } else { 0.0 }.to_bits();
     let l = &list.list;
     // End any open per-pipeline card-meter span before replacing the PSO so
     // ambient passes are timed only under `Kind::Ambient`, not charged to the
@@ -2126,6 +2231,10 @@ fn report_mean(list: &HostList, pass: &Pass) {
                 } else {
                     gain
                 };
+                // (VICTORY_AMBIENT_DAY: how much of the title's own light
+                // texels outside rooms keep.)
+                let d = day();
+                let day = day_share(if d.geo { geo } else { luma_val }, d);
                 tracing::info!(
                     mean = ?[m[0], m[1], m[2]],
                     luma = luma_val,
@@ -2137,6 +2246,7 @@ fn report_mean(list: &HostList, pass: &Pass) {
                     room_geo,
                     room_mean,
                     room_rgb = ?room_rgb,
+                    day,
                     inside_only = kc.words.inside,
                     air_hold = kc.words.air,
                     by_geo = kc.words.geo,
@@ -2224,6 +2334,71 @@ mod tests {
         assert_eq!(parse_outside("1"), [1.0, 0.0]);
         assert_eq!(parse_outside("1:0.16"), [1.0, 0.16]);
         assert_eq!(parse_outside("x:0.16"), [0.0, 0.0]);
+    }
+
+    #[test]
+    fn day_settings_and_share() {
+        let off = Day::default();
+        assert_eq!(parse_day(""), off);
+        assert_eq!(parse_day("1"), off);
+        assert_eq!(parse_day("2:1"), off);
+        assert_eq!(parse_day("x:2"), off);
+        assert_eq!(parse_day("0.5:2"), Day { from: 0.5, to: 2.0, geo: false });
+        assert_eq!(parse_day("0.15:0.3:geo"), Day { from: 0.15, to: 0.3, geo: true });
+        assert_eq!(parse_day(" 0.3 : 0.6 : GEO "), Day { from: 0.3, to: 0.6, geo: true });
+        // Unset: the estimate at any hour.
+        assert_eq!(day_share(9.0, off), 0.0);
+        // Upstream's measures (vi-br-port 61b25179): the opening's street, the
+        // diner cutscene, a prison room by night; the boat by day.
+        let up = parse_day("0.5:2");
+        for night in [0.002, 0.03, 0.12, 0.25, 0.18] {
+            assert_eq!(day_share(night, up), 0.0);
+        }
+        for sun in [2.0, 4.0, 11.0] {
+            assert_eq!(day_share(sun, up), 1.0);
+        }
+        assert!((day_share(1.25, up) - 0.5).abs() < 1e-6);
+        // Ours by the log-average (play-20261129-115136, ge-meeyao-next14b-q12-r1):
+        // the opening's street 0.005 and the prison's rooms 0.03-0.11 stay on
+        // the estimate; the prison yard at sunset 0.31-0.35, the open world
+        // 0.3-1.1 and the boat 0.65-2.7 are the title's.
+        let geo = parse_day("0.15:0.3:geo");
+        for night in [0.005, 0.05, 0.11, 0.15] {
+            assert_eq!(day_share(night, geo), 0.0);
+        }
+        for sun in [0.31, 0.35, 1.1, 2.7] {
+            assert_eq!(day_share(sun, geo), 1.0);
+        }
+    }
+
+    #[test]
+    fn day_keeps_the_titles_light_outside() {
+        let found = [0.9, 1.6, 1.3];
+        let floor = [0.04, 0.039, 0.038];
+        // A shade the title lights with the sky: by day it keeps that.
+        let was = [0.2, 0.3, 0.45];
+        let clean_now = apply_most_cap(was, found, 1.0, true);
+        assert_eq!(clean_now, found);
+        assert_eq!(day_resolve_pixel(clean_now, was, found, floor, 1.0, 0.0), found);
+        let kept = day_resolve_pixel(clean_now, was, found, floor, 1.0, 1.0);
+        for i in 0..3 {
+            assert!((kept[i] - was[i]).abs() < 1e-5);
+        }
+        let half = day_resolve_pixel(clean_now, was, found, floor, 1.0, 0.5);
+        for i in 0..3 {
+            assert!((half[i] - 0.5 * (was[i] + found[i])).abs() < 1e-6);
+        }
+        // Never under the least light.
+        let lit = day_resolve_pixel(clean_now, [0.0; 3], found, floor, 1.0, 1.0);
+        for i in 0..3 {
+            assert!((lit[i] - floor[i]).abs() < 1e-5);
+        }
+        // Stale blocks brighter than `most` times the estimate are bounded.
+        let block = [20.0, 20.0, 20.0];
+        let out = day_resolve_pixel(clean_now, block, found, floor, 1.0, 1.0);
+        assert!((luma(out) - luma(found)).abs() < 1e-4);
+        let out4 = day_resolve_pixel(clean_now, block, found, floor, 4.0, 1.0);
+        assert!((luma(out4) - 4.0 * luma(found)).abs() < 1e-3);
     }
 
     /// With `VICTORY_AMBIENT_ONCE=1`, `keep` records observed raw luminance in
