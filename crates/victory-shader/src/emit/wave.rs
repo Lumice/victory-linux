@@ -514,7 +514,7 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> HashMap<Value, Shape> {
             };
             let (a, b) = (pair(v.src.first()), pair(v.src.get(1)));
             let follows = !modifiers && v.dpp.is_none();
-            let old = |r: u8| lanes(&Operand::Vector { reg: r, dwords: 1 }, &vec, &uni);
+            let old = |r: u16| lanes(&Operand::Vector { reg: r, dwords: 1 }, &vec, &uni);
             let (old_lo, old_hi) = (old(dreg), old(dreg + 1));
             let (mut lo, mut hi) = (Vec::with_capacity(wave as usize), Vec::with_capacity(wave as usize));
             for l in 0..wave as usize {

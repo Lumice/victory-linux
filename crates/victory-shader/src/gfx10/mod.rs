@@ -56,6 +56,10 @@ pub struct Instruction {
     pub opcode: u16,
     /// Every dword of the instruction, including literals and extra dwords.
     pub words: Vec<u32>,
+    /// Added to the VGPR numbers [`Instruction::fields`] gives: (destinations,
+    /// sources). Machine words hold VGPRs 0-255; a rewritten program
+    /// (`crate::fold`) names VGPRs past those through a base.
+    pub vgpr_base: (u16, u16),
 }
 
 impl Instruction {
@@ -298,6 +302,7 @@ fn instruction(code: &[u8], offset: usize) -> Result<Instruction, ShaderError> {
         encoding,
         opcode: opcode as u16,
         words: (0..len).map(word).collect::<Result<_, _>>()?,
+        vgpr_base: (0, 0),
     })
 }
 
@@ -317,6 +322,38 @@ fn sgpr_destination(inst: &Instruction) -> Result<(), ShaderError> {
             ..
         }) if code >= 128 => Err(isa(inst.offset, "an SGPR destination past exec_hi")),
         _ => Ok(()),
+    }
+}
+
+/// The opcode `name` has in `encoding` (VOP3: also the VOPC, VOP2 and VOP1
+/// opcodes at their bases), the inverse of [`Instruction::name`].
+pub(crate) fn opcode(encoding: Encoding, name: &str) -> Option<u16> {
+    use opcodes as t;
+    let find = |table: &[(u16, &str)]| table.iter().find(|e| e.1 == name).map(|e| e.0);
+    match encoding {
+        Encoding::Sop2 => find(t::SOP2),
+        Encoding::Sopk => find(t::SOPK),
+        Encoding::Sop1 => find(t::SOP1),
+        Encoding::Sopc => find(t::SOPC),
+        Encoding::Sopp => find(t::SOPP),
+        Encoding::Smem => find(t::SMEM),
+        Encoding::Vop2 => find(t::VOP2),
+        Encoding::Vop1 => find(t::VOP1),
+        Encoding::Vopc => find(t::VOPC),
+        Encoding::Vop3 => find(t::VOP3)
+            .or_else(|| find(t::VOPC))
+            .or_else(|| find(t::VOP2).map(|o| o + 0x100))
+            .or_else(|| find(t::VOP1).map(|o| o + 0x180)),
+        Encoding::Vop3p => find(t::VOP3P),
+        Encoding::Vintrp => find(t::VINTRP),
+        Encoding::Ds => find(t::DS),
+        Encoding::Mubuf => find(t::MUBUF),
+        Encoding::Mtbuf => find(t::MTBUF),
+        Encoding::Mimg => find(t::MIMG),
+        Encoding::Exp => None,
+        Encoding::Flat => find(t::FLAT),
+        Encoding::Global => find(t::GLOBAL),
+        Encoding::Scratch => find(t::SCRATCH),
     }
 }
 

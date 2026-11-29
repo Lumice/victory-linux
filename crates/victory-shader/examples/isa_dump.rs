@@ -60,6 +60,15 @@ fn main() {
             _ => inputs.push(PathBuf::from(a)),
         }
     }
+    if translate {
+        // The host the translation is for, as `shader_measure` sets it: 32-lane waves, native
+        // 16-bit, no view limit (`VICTORY_HOST_WAVE`, `VICTORY_HOST_NATIVE_16BIT`,
+        // `VICTORY_VIEW_LIMIT` change them). Without a host wave the wave64 forms are not tried.
+        let env = |name: &str| std::env::var(name).ok();
+        victory_shader::emit::set_host_max_wave(env("VICTORY_HOST_WAVE").and_then(|v| v.trim().parse().ok()).unwrap_or(32));
+        victory_shader::emit::set_host_native_16bit(env("VICTORY_HOST_NATIVE_16BIT").is_none_or(|v| v.trim() != "0"));
+        victory_shader::emit::set_view_heap_limit(env("VICTORY_VIEW_LIMIT").and_then(|v| v.trim().parse().ok()).unwrap_or(999_999));
+    }
     for dir in [&extract, &out].into_iter().flatten() {
         fs::create_dir_all(dir).expect("create output directory");
     }
