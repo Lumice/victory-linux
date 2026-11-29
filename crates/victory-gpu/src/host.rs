@@ -4498,6 +4498,69 @@ fn stale_under_flights(runs: &[&HostList]) -> bool {
     spans.iter().any(|(shadow, from, to)| shadow.stale_under_writes(*from, *to - *from))
 }
 
+/// Since the last frame-rate line, the submitting thread's time in each
+/// step of [`Host::submit_with`] (microseconds; [`PREP_STEP_NAMES`]),
+/// and the submissions timed.
+static PREP_STEPS: [std::sync::atomic::AtomicU64; PREP_STEP_NAMES.len() + 1] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; PREP_STEP_NAMES.len() + 1];
+
+/// The steps of [`PREP_STEPS`], in order.
+const PREP_STEP_NAMES: [&str; 11] = [
+    "the submission lock",
+    "settles first",
+    "heap sync",
+    "sweep and slots",
+    "asking and title bytes under flights",
+    "settles for them",
+    "refreshes",
+    "snapshots",
+    "card plans and mirrors",
+    "sending",
+    "after sending",
+];
+
+/// The step timer of one [`Host::submit_with`].
+struct Laps(std::time::Instant);
+
+impl Laps {
+    /// The time since the last lap goes to step `step`.
+    fn lap(&mut self, step: usize) {
+        let now = std::time::Instant::now();
+        PREP_STEPS[step].fetch_add((now - self.0).as_micros() as u64, Ordering::Relaxed);
+        self.0 = now;
+    }
+}
+
+/// [`PREP_STEPS`] as the frame-rate line's words, and taken.
+fn prep_steps_line(frames: f64) -> Option<String> {
+    let taken: Vec<u64> = PREP_STEPS.iter().map(|a| a.swap(0, Ordering::Relaxed)).collect();
+    let submissions = *taken.last()?;
+    if submissions == 0 {
+        return None;
+    }
+    let total: u64 = taken[..PREP_STEP_NAMES.len()].iter().sum();
+    let mut out = format!(
+        "{:.1} ms a frame in {:.1} submissions:",
+        total as f64 / 1000.0 / frames,
+        submissions as f64 / frames
+    );
+    for (name, us) in PREP_STEP_NAMES.iter().zip(&taken) {
+        out.push_str(&format!(" {name} {:.2};", *us as f64 / 1000.0 / frames));
+    }
+    let [own, waited, helped, pieces, calls] = crate::shadow::wide_waits_taken();
+    out.push_str(&format!(
+        " | of the refreshes on several threads ({:.1} calls): {:.2} ms running jobs itself, {:.2} ms waiting for the other \
+         threads' last jobs; compares spread from any thread (VICTORY_WIDE_COMPARE=2): {:.2} ms waiting after its own pieces, \
+         {:.0} pieces",
+        calls as f64 / frames,
+        own as f64 / 1000.0 / frames,
+        waited as f64 / 1000.0 / frames,
+        helped as f64 / 1000.0 / frames,
+        pieces as f64 / frames
+    ));
+    Some(out)
+}
+
 /// Settle decision for `VICTORY_PAGE_WRITES_TRACK=1`.
 enum StaleWait {
     /// Wait only until `line.landed_flight >= target_flight` (narrow per-flight wait).
@@ -7670,6 +7733,7 @@ impl Host {
                 list.close();
             }
         }
+        let mut laps = Laps(std::time::Instant::now());
         #[cfg(feature = "diagnostics")]
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
@@ -7682,6 +7746,7 @@ impl Host {
         let was_working = working(true);
         submitting(1, runs.len());
         crate::timeline::note(crate::timeline::K::Prep, 0, u32::from(own));
+        laps.lap(0);
         // Flights in the air ([`late`]): a submission that is waited for
         // settles them first, one sent ahead only if preparing it reads
         // what they write.
@@ -7696,6 +7761,7 @@ impl Host {
                 self.settle(&mut submitted, why);
             }
         }
+        laps.lap(1);
         // Descriptors the title copied into placed heaps directly, before
         // command lists that index those slots are submitted. The present's
         // own list indexes none (its second plane has a heap of its own,
@@ -7714,6 +7780,7 @@ impl Host {
         } else {
             crate::descriptor::sync_heaps();
         }
+        laps.lap(2);
         let behind = late && flying();
         // Before this submission counts as started: what the sweep lets go
         // of is named by no list, and nothing runs now (behind flights the
@@ -7763,6 +7830,7 @@ impl Host {
         // wait for the card and the copy-back have their own places on the
         // frame line (run 92 showed them twice, "preparing" 250 ms for 135).
         let mut settled = std::time::Duration::ZERO;
+        laps.lap(3);
         // One write-watch asking for everything the submission refreshes
         // (`VICTORY_ASK_ONCE`): per copy, the span of its refreshed ranges.
         if crate::watch::once() {
@@ -7804,6 +7872,11 @@ impl Host {
                 settled += settling.elapsed();
             }
         }
+        // The settles inside the asking go to their own step.
+        let settled_asking = settled.as_micros() as u64;
+        laps.lap(4);
+        PREP_STEPS[4].fetch_sub(settled_asking.min(PREP_STEPS[4].load(Ordering::Relaxed)), Ordering::Relaxed);
+        PREP_STEPS[5].fetch_add(settled_asking, Ordering::Relaxed);
         // What flights in the air may write (after any WHY_READ / WHY_STALE settles).
         let (air, air_gpu_copied) = if late {
             let l = line();
@@ -7820,6 +7893,7 @@ impl Host {
             lists.push(list.list.cast().ok());
         }
         batch.flush();
+        laps.lap(6);
         crate::watch::ask_once_end();
         // The snapshots of the ranges shaders may write, if they were left
         // for now (`crate::shadow::wide_back`): the refreshes are done, the
@@ -7831,6 +7905,7 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::SnapshotUs, snapshots.elapsed().as_micros() as u64);
         }
+        laps.lap(7);
         // Copies in the card's memory: what changed on their CPU side goes
         // up ahead of the lists, and a compare of what the shaders may
         // write follows them in the same submission.
@@ -7854,6 +7929,8 @@ impl Host {
             lists.push(Some(check));
         }
         let prepared = std::time::Instant::now();
+        laps.lap(8);
+        PREP_STEPS[PREP_STEP_NAMES.len()].fetch_add(1, Ordering::Relaxed);
         let mut deferred_publishes = Vec::new();
         for list in runs {
             let mut d = list.deferred();
@@ -7877,6 +7954,7 @@ impl Host {
                 fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
             }
             record_fence_signalled(*submitted);
+            laps.lap(9);
             if !deferred_publishes.is_empty() {
                 crate::descriptor::host::schedule_list_publishes(deferred_publishes, *submitted);
             }
@@ -7925,6 +8003,7 @@ impl Host {
                 writes,
             };
             working(was_working);
+            laps.lap(10);
             return Some((submitted, sent));
         }
         // Diagnostics: each list on its own, timed (`VICTORY_GPU_TIMING`).
@@ -9278,6 +9357,7 @@ impl HostList {
         let Some(slot) = set.slot(offset) else {
             return none(3);
         };
+        crate::indirect::count_clamp(1, kind);
         Some((set.scratch.clone(), u64::from(slot) * u64::from(stride), crate::indirect::GatherSource::Prelude))
     }
 
@@ -9314,6 +9394,7 @@ impl HostList {
                 table.write_volatile(pass.hazard.records);
             }
             SEGMENT_STATS[0].fetch_add(1, Ordering::Relaxed);
+            crate::indirect::count_clamp(2, kind);
             (buffer.clone(), u64::from(pass.pass) * pass_bytes + u64::from(i) * u64::from(stride))
         };
         {
@@ -9399,6 +9480,7 @@ impl HostList {
             table: table.1 as usize,
             hazard: PassHazard::new(src_id, src_raw, src_span, kind, stride),
         });
+        crate::indirect::CLAMP_COUNTS[9].fetch_add(1, Ordering::Relaxed);
         let passes = SEGMENT_STATS[1].fetch_add(1, Ordering::Relaxed) + 1;
         if passes.is_power_of_two() {
             tracing::info!(
@@ -12288,6 +12370,9 @@ impl Meter {
         tracing::info!(
             "indirect mesh and compute dispatches: the largest group count asked for {mesh_largest} (run: at most 65535 a dimension), {mesh_groups:.0} groups asked per frame"
         );
+        if crate::indirect::clamp_batch() != crate::indirect::ClampBatch::Off {
+            tracing::info!("{}", crate::indirect::take_clamp_counts(frames));
+        }
         let [spread_direct, spread_indirect] =
             [0, 1].map(|i| crate::draw::SPREAD[i].swap(0, Ordering::Relaxed) as f64 / frames);
         tracing::info!(
@@ -12334,6 +12419,9 @@ impl Meter {
             }
         }
         crate::shadow::back_line(frames);
+        if let Some(line) = prep_steps_line(frames) {
+            tracing::info!("the submitting thread's preparing by step, per frame (wall time on that thread): {line}");
+        }
         {
             let [passes, pieces, compares] = [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
             if passes + compares > 0.0 {

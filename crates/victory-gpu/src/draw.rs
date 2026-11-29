@@ -244,6 +244,13 @@ fn jump_windows() -> bool {
     }
 }
 
+/// Whether any stage of `p` can store to buffer memory (`crate::pipeline`'s
+/// `stores`: true when its code is not all known). A program that cannot
+/// writes no indirect record or count.
+fn program_stores(p: &HostPipeline) -> bool {
+    p.stages.iter().any(|stage| stage.translated().stores)
+}
+
 /// Whether a single record that misses its window is gathered: given a
 /// slot that the list's prelude fills in one pass with the list's other
 /// such records, in place of a pass of ours in front of its draw
@@ -3230,6 +3237,11 @@ impl State {
     /// closes prelude gathering and checks every open segment pass against the
     /// dispatch's bound UAVs / root UAVs / bindless / raw-memory writes.
     fn dispatch_ends(&self, list: &HostList, p: &HostPipeline) {
+        // A program that cannot store to buffer memory writes no record
+        // (`crate::indirect::clamp_batch`): gathering goes on.
+        if crate::indirect::clamp_batch() != crate::indirect::ClampBatch::Off && !program_stores(p) {
+            return;
+        }
         if !crate::indirect::segments_across() {
             list.gather_close_reason(crate::segment_hazard::CloseReason::DispatchPlain);
             return;
@@ -3248,7 +3260,11 @@ impl State {
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, flags: u32) {
         // It may write the arguments a window holds clamped.
         self.window = None;
-        if !crate::indirect::segments_across() {
+        // With `VICTORY_CLAMP_BATCH`, gathering ends below, once the program
+        // is known, and only if it can store to buffers (a dispatch dropped
+        // before that runs nothing and writes nothing).
+        let batch = crate::indirect::clamp_batch() != crate::indirect::ClampBatch::Off;
+        if !crate::indirect::segments_across() && !batch {
             list.gather_close_reason(crate::segment_hazard::CloseReason::DispatchPlain);
         }
         if let Some(reason) =
@@ -3292,6 +3308,9 @@ impl State {
         if !p.compute {
             once!("a dispatch with a graphics pipeline");
             return;
+        }
+        if batch && !crate::indirect::segments_across() && program_stores(p) {
+            list.gather_close_reason(crate::segment_hazard::CloseReason::DispatchPlain);
         }
         // Counts of threads (`DispatchX` flag 0x20, with
         // `VICTORY_THREAD_DIMENSIONS=1`): the groups that hold them, and the

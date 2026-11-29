@@ -452,6 +452,7 @@ pub(crate) fn bound(
     let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
     let bytes = scratch_bytes(bytes, spec.2, spread)?;
     let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(bytes)?);
+    count_clamp(0, spec.0);
     clamp_into(list, c, &dst, budget, src, count, spec, false, spread).then_some(dst)
 }
 
@@ -472,6 +473,7 @@ pub(crate) fn bound_ahead(
 ) -> Option<ID3D12Resource> {
     let bytes = validate_layout(spec, src.1, None)?;
     let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(bytes)?);
+    count_clamp(0, spec.0);
     clamp_into(list, c, &dst, budget, src, None, spec, true, false).then_some(dst)
 }
 
@@ -852,8 +854,11 @@ pub(crate) const DISPATCH_KIND: u32 = 2;
 pub(crate) const SEGMENT_PASS: u32 = 64;
 /// The passes a list records at most in one recording: its buffer of slots
 /// holds `SEGMENT_PASSES * SEGMENT_PASS` records of [`GATHER_STRIDE`] bytes
-/// (128 KiB).
-pub(crate) const SEGMENT_PASSES: u32 = 64;
+/// (256 KiB, made the first time the list records a segment). 128, up from
+/// 64, for `VICTORY_CLAMP_BATCH`: one list of a gameplay frame records about
+/// 60 passes once its dispatches take slots (a record past the last pass is
+/// clamped alone, as before).
+pub(crate) const SEGMENT_PASSES: u32 = 128;
 
 fn parse_opt_in_mode(value: Option<&str>) -> u8 {
     match value.map(str::trim) {
@@ -930,7 +935,7 @@ pub(crate) fn gather_segments() -> bool {
             }
             on
         }
-        None => segments_across(),
+        None => segments_across() || clamp_batch() != ClampBatch::Off,
     }
 }
 
@@ -957,8 +962,115 @@ pub(crate) fn gather_dispatches() -> bool {
             }
             on
         }
-        None => segments_across(),
+        None => segments_across() || clamp_batch() != ClampBatch::Off,
     }
+}
+
+/// How indirect records are batched into passes of the clamp
+/// (`VICTORY_CLAMP_BATCH`, off by default).
+///
+/// Every clamp of one record is a pass of ours the card runs alone between
+/// the title's work and the execution that reads the record. On the RTX
+/// 3060 (`tests::bench_dispatch_clamp_cost`) one costs 3.7 microseconds
+/// over the dispatch reading its record where the title wrote it, the same
+/// as a pass that only copies the record (so the clamp's own work is not
+/// the cost: the pass is), while a record clamped in a pass with others
+/// costs 0.17. The 1080p cell of `ge-meeyao-gpucost-stats-timeline-r1` had
+/// 422 to 427 clamps a frame at 10.1 microseconds each, about 4.3 ms; most
+/// are of indirect dispatches, which never gathered.
+///
+/// - `1`: indirect dispatches take gathered slots as draws do (the list's
+///   prelude, or a mid-list segment pass: [`gather_dispatches`],
+///   [`gather_segments`]), and a dispatch or indirect dispatch whose
+///   program cannot store to buffer memory (`crate::pipeline`'s `stores`,
+///   from the console's machine code: no buffer, flat, global or scalar
+///   store or atomic, and all of its code known) no longer ends the
+///   prelude's gathering or an open segment. Nothing such a program does
+///   reaches a buffer's host copy, so a record clamped before it holds what
+///   it would hold after. A program that can store still ends both, after
+///   its own record took a slot. Segments still end at every title
+///   barrier, copy, clear, wait, sync and draw that stores.
+/// - `across`: as `1`, and an open segment also outlives the title's
+///   enhanced barrier groups. A segment's pass waits for every earlier
+///   shader write before it runs (`record_segment`), and nothing that can
+///   store has run since, so a group between it and a later record orders
+///   nothing the record could depend on. Legacy barriers (aliasing among
+///   them), syncs, waits and cuts still end it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClampBatch {
+    Off,
+    On,
+    Across,
+}
+
+pub(crate) fn parse_clamp_batch(value: Option<&str>) -> ClampBatch {
+    match value.map(str::trim) {
+        Some("1") => ClampBatch::On,
+        Some("across") => ClampBatch::Across,
+        _ => ClampBatch::Off,
+    }
+}
+
+/// [`ClampBatch`] from `VICTORY_CLAMP_BATCH`, read once.
+pub(crate) fn clamp_batch() -> ClampBatch {
+    static MODE: std::sync::OnceLock<ClampBatch> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = parse_clamp_batch(std::env::var("VICTORY_CLAMP_BATCH").ok().as_deref());
+        if mode != ClampBatch::Off {
+            tracing::info!(
+                ?mode,
+                "indirect records batched into clamp passes: dispatches gather, programs that cannot store to buffers keep gathering open (VICTORY_CLAMP_BATCH)"
+            );
+        }
+        mode
+    })
+}
+
+/// Since the last line ([`take_clamp_counts`]): clamps of one execution's
+/// records recorded where it runs, by kind (draw or indexed draw, dispatch,
+/// mesh); records taken by the list's prelude, by kind (draw, dispatch,
+/// mesh); records taken by mid-list segment passes, by kind; and the segment
+/// passes recorded.
+pub(crate) static CLAMP_COUNTS: [std::sync::atomic::AtomicU64; 10] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+
+/// The [`CLAMP_COUNTS`] slot of a kind: draws 0, dispatches 1, mesh 2.
+pub(crate) fn kind_slot(kind: u32) -> usize {
+    match kind {
+        0 | 1 => 0,
+        DISPATCH_KIND => 1,
+        _ => 2,
+    }
+}
+
+/// Counts one more of [`CLAMP_COUNTS`]'s `group` (0 inline, 1 prelude,
+/// 2 segment) for `kind`.
+pub(crate) fn count_clamp(group: usize, kind: u32) {
+    CLAMP_COUNTS[group * 3 + kind_slot(kind)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The line of [`CLAMP_COUNTS`] per frame over `frames`, and zeroes them.
+pub(crate) fn take_clamp_counts(frames: f64) -> String {
+    let c: Vec<f64> = CLAMP_COUNTS
+        .iter()
+        .map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames)
+        .collect();
+    format!(
+        "indirect records per frame by where they were clamped (VICTORY_CLAMP_BATCH={:?}): {:.1} clamps where they run (draws {:.1}, dispatches {:.1}, mesh {:.1}); \
+         taken by preludes: draws {:.1}, dispatches {:.1}, mesh {:.1}; taken by {:.1} segment passes: draws {:.1}, dispatches {:.1}, mesh {:.1}",
+        clamp_batch(),
+        c[0] + c[1] + c[2],
+        c[0],
+        c[1],
+        c[2],
+        c[3],
+        c[4],
+        c[5],
+        c[9],
+        c[6],
+        c[7],
+        c[8],
+    )
 }
 
 /// Since the start, with [`gather_segments`]: records taken by segments'
@@ -990,11 +1102,27 @@ pub(crate) fn record_segment(
     budget: u64,
     src: &ID3D12Resource,
     table_gpu: u64,
-    (kind, stride): (u32, u32),
+    spec: (u32, u32),
 ) -> bool {
     let Some(c) = clamp() else {
         return false;
     };
+    record_segment_with(c, l, host, (dst, before), at, budget, src, table_gpu, spec)
+}
+
+/// [`record_segment`] with the clamp `c`.
+#[allow(clippy::too_many_arguments)]
+fn record_segment_with(
+    c: &Clamp,
+    l: &ID3D12GraphicsCommandList,
+    host: Option<&HostList>,
+    (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
+    at: u64,
+    budget: u64,
+    src: &ID3D12Resource,
+    table_gpu: u64,
+    (kind, stride): (u32, u32),
+) -> bool {
     // SAFETY: live D3D12 buffer resources.
     let (src_gpu, dst_gpu) = unsafe { (src.GetGPUVirtualAddress(), dst.GetGPUVirtualAddress() + at) };
     if gatherable(src_gpu, 0, (kind, stride)).is_none()
@@ -1522,11 +1650,22 @@ void main() {
             unsafe {
                 let factory: IDXGIFactory4 =
                     CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
-                let adapter: IDXGIAdapter = factory.EnumWarpAdapter().ok()?;
-                let desc = adapter.cast::<IDXGIAdapter1>().ok()?.GetDesc1().ok()?;
-                if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0 {
-                    return None;
-                }
+                // `VICTORY_TEST_ADAPTER=first`: the first adapter instead
+                // of WARP, which Wine has none of (and its own d3d12 none
+                // on lavapipe either): with vkd3d-proton's d3d12 and
+                // d3d12core beside the test exe and `VKD3D_FILTER_DEVICE_NAME`
+                // naming a card, these tests run on that card. Off by
+                // default: the tests skip without WARP.
+                let adapter: IDXGIAdapter = if std::env::var_os("VICTORY_TEST_ADAPTER").is_some_and(|v| v == "first") {
+                    factory.EnumAdapters(0).ok()?
+                } else {
+                    let adapter: IDXGIAdapter = factory.EnumWarpAdapter().ok()?;
+                    let desc = adapter.cast::<IDXGIAdapter1>().ok()?.GetDesc1().ok()?;
+                    if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0 {
+                        return None;
+                    }
+                    adapter
+                };
                 let mut device: Option<ID3D12Device> = None;
                 D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
                 let device = device?;
@@ -3033,6 +3172,390 @@ void main() {
             // SAFETY: the list has run; a mapped buffer.
             let hits = unsafe { (hits_ptr as *const u32).read_volatile() };
             assert_eq!(hits, expected, "every record of both windows runs once");
+        }
+    }
+
+    #[test]
+    fn clamp_batch_parses_opt_in_values_only() {
+        assert_eq!(parse_clamp_batch(None), ClampBatch::Off);
+        assert_eq!(parse_clamp_batch(Some("0")), ClampBatch::Off);
+        assert_eq!(parse_clamp_batch(Some("yes")), ClampBatch::Off);
+        assert_eq!(parse_clamp_batch(Some("1")), ClampBatch::On);
+        assert_eq!(parse_clamp_batch(Some(" 1 ")), ClampBatch::On);
+        assert_eq!(parse_clamp_batch(Some("across")), ClampBatch::Across);
+        assert_eq!([0, 1, DISPATCH_KIND, 10].map(kind_slot), [0, 0, 1, 2]);
+    }
+
+    /// A segment's pass of dispatch records (`VICTORY_CLAMP_BATCH`): the
+    /// records that join after the pass is recorded (their offsets and the
+    /// count written to the table before the list runs) come out clamped as
+    /// each alone would, and every dispatch that reads its slot runs the
+    /// groups the clamp left.
+    #[test]
+    fn warp_segment_clamps_dispatch_records_that_join_after_its_pass() {
+        let Some(mut warp) = WarpHarness::new() else {
+            assert!(std::env::var_os("VICTORY_TEST_ADAPTER").is_none(), "VICTORY_TEST_ADAPTER is set but no adapter was had");
+            return;
+        };
+        const STRIDE: u32 = 12;
+        // Two records the title asks for, one past a dimension's most, one
+        // of garbage (the clamp's group limit empties it) and an empty one.
+        let records: [(u32, [u32; 3]); 5] = [
+            (0x0300, [5, 1, 1]),
+            (0x0018, [3, 2, 1]),
+            (0x0fe0, [70000, 1, 1]),
+            (0x0100, [u32::MAX, u32::MAX, 1]),
+            (0x0c00, [0, 1, 1]),
+        ];
+        let want: [[u32; 3]; 5] = [[5, 1, 1], [3, 2, 1], [65535, 1, 1], [0, 0, 0], [0, 1, 1]];
+        let total = 0x1000usize;
+        let mut src = vec![0x5Au8; total];
+        for (at, words) in records {
+            for (w, word) in words.into_iter().enumerate() {
+                let i = at as usize + w * 4;
+                src[i..i + 4].copy_from_slice(&word.to_le_bytes());
+            }
+        }
+        let slots = u64::from(SEGMENT_PASS * GATHER_STRIDE);
+        let (src_buf, src_ptr, _) = warp.shared_buffer(total as u64);
+        let (_table_buf, table_ptr, table_gpu) = warp.shared_buffer(4 + u64::from(SEGMENT_PASS) * 4);
+        let (_budget_buf, budget_ptr, budget_gpu) = warp.shared_buffer(256);
+        let (_hits_buf, hits_ptr, hits_gpu) = warp.shared_buffer(256);
+        let (readback_buf, readback_ptr, _) = warp.shared_buffer(slots);
+        let dst_buf = warp.default_uav(slots);
+        let signature = warp.signature(DISPATCH_KIND, STRIDE);
+        // SAFETY: mapped buffers of these sizes; the table's count is zero
+        // when the pass is recorded, as a pass recorded for its first record
+        // has it (`HostList::segment_slot` writes the count after it).
+        unsafe {
+            std::ptr::copy_nonoverlapping(src.as_ptr(), src_ptr, total);
+            std::ptr::write_bytes(table_ptr, 0, 4 + SEGMENT_PASS as usize * 4);
+            std::ptr::write_bytes(budget_ptr, 0, 256);
+            std::ptr::write_bytes(hits_ptr, 0, 256);
+            std::ptr::write_bytes(readback_ptr, 0xEE, slots as usize);
+        }
+        assert!(record_segment_with(
+            &warp.clamp,
+            &warp.list,
+            None,
+            (&dst_buf, D3D12_RESOURCE_STATE_COMMON),
+            0,
+            budget_gpu,
+            &src_buf,
+            table_gpu,
+            (DISPATCH_KIND, STRIDE),
+        ));
+        // The records join while the list is recorded, after the pass: each
+        // dispatch reads its slot with no barrier of its own, as a dispatch
+        // of a program that cannot store follows another.
+        for (i, (at, _)) in records.into_iter().enumerate() {
+            // SAFETY: the table holds a count and `SEGMENT_PASS` offsets; the
+            // card reads it when the list runs. Count last, as `take` does.
+            unsafe {
+                (table_ptr as *mut u32).add(1 + i).write_volatile(at);
+                (table_ptr as *mut u32).write_volatile(i as u32 + 1);
+            }
+            // SAFETY: an open list; the worker's root signature and pipeline;
+            // the slot buffer readable as arguments since the pass.
+            unsafe {
+                warp.list.SetComputeRootSignature(&warp.worker.root);
+                warp.list.SetPipelineState(&warp.worker.pso);
+                warp.list.SetComputeRootUnorderedAccessView(0, hits_gpu);
+                warp.list.ExecuteIndirect(&signature, 1, &dst_buf, i as u64 * u64::from(STRIDE), None, 0);
+            }
+        }
+        // SAFETY: an open list; the slots copied for the check.
+        unsafe {
+            warp.list.ResourceBarrier(&[transition(
+                &dst_buf,
+                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            warp.list.CopyBufferRegion(&readback_buf, 0, &dst_buf, 0, slots);
+        }
+        warp.submit_and_wait();
+        // SAFETY: the work is done; mapped buffers.
+        let (spent, hits, out) = unsafe {
+            (
+                (budget_ptr as *const u32).read_volatile(),
+                (hits_ptr as *const u32).read_volatile(),
+                std::slice::from_raw_parts(readback_ptr.cast::<u32>().cast_const(), records.len() * 3).to_vec(),
+            )
+        };
+        for (i, want) in want.iter().enumerate() {
+            assert_eq!(&out[i * 3..i * 3 + 3], want, "slot {i} (the record at {:#x})", records[i].0);
+        }
+        let groups: u32 = want.iter().map(|w| w[0] * w[1] * w[2]).sum();
+        assert_eq!(hits, groups, "each dispatch ran the groups its slot holds");
+        assert_eq!(spent, groups * 64, "each record charged once, as clamped alone");
+    }
+
+    /// A title-like writer of one dispatch record: record `i` asks for
+    /// `groups` groups.
+    const BENCH_WRITER_CS: &str = r#"
+#define RS "RootConstants(num32BitConstants=2, b0), UAV(u0)"
+cbuffer C : register(b0) { uint index; uint groups; };
+RWByteAddressBuffer records : register(u0);
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void main() {
+    records.Store3(index * 12u, uint3(groups, 1u, 1u));
+}
+"#;
+
+    /// The title's indirect dispatch: 64 threads a group, one store each.
+    const BENCH_WORK_CS: &str = r#"
+#define RS "UAV(u0)"
+RWByteAddressBuffer out_words : register(u0);
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    out_words.Store((id.x & 65535u) * 4u, id.x);
+}
+"#;
+
+    /// A pass of ours of the clamp's shape that does no clamping: one
+    /// thread copies the record.
+    const BENCH_COPY_CS: &str = r#"
+#define RS "RootConstants(num32BitConstants=7, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
+cbuffer Record : register(b0) { uint kind; uint stride; uint records; uint args_offset; uint has_count; uint count_offset; uint base; };
+ByteAddressBuffer src_args : register(t0);
+ByteAddressBuffer count_buf : register(t1);
+RWByteAddressBuffer dst_args : register(u0);
+RWByteAddressBuffer budget : register(u1);
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void main() {
+    dst_args.Store3(0, src_args.Load3(args_offset));
+}
+"#;
+
+    /// What sits between the title's writer of a dispatch record (and the
+    /// title's wait after it) and the dispatch that reads the record.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum ClampBench {
+        /// The record read where the title wrote it: no pass of ours.
+        Direct,
+        /// The clamp of one record, as `bound` records it.
+        Clamp,
+        /// Only the clamp's two transitions of the scratch buffer.
+        Transitions,
+        /// The clamp's transitions and binds around a pass that only copies.
+        CopyPass,
+        /// All writers first, one wait, then every record clamped in one
+        /// pass, then the dispatches with nothing between them.
+        Batched,
+        /// As `Batched` without the clamp: the floor for it.
+        BatchedDirect,
+    }
+
+    /// Microseconds of card time a dispatch for `n` dispatches of `groups`
+    /// groups each with `between`, timed by one pair of stamps around the
+    /// whole list.
+    fn clamp_bench_run(warp: &mut WarpHarness, between: ClampBench, n: u32, groups: u32, parts: &ClampBenchParts) -> f64 {
+        let l = warp.list.clone();
+        let records_gpu = unsafe { parts.records.GetGPUVirtualAddress() };
+        let out_gpu = unsafe { parts.out_words.GetGPUVirtualAddress() };
+        let budget_gpu = unsafe { parts.budget.GetGPUVirtualAddress() };
+        let write = |i: u32| unsafe {
+            l.SetComputeRootSignature(&parts.writer.root);
+            l.SetPipelineState(&parts.writer.pso);
+            l.SetComputeRoot32BitConstants(0, 2, [i, groups].as_ptr().cast(), 0);
+            l.SetComputeRootUnorderedAccessView(1, records_gpu);
+            l.Dispatch(1, 1, 1);
+        };
+        let run = |args: &ID3D12Resource, at: u64| unsafe {
+            l.SetComputeRootSignature(&parts.work.root);
+            l.SetPipelineState(&parts.work.pso);
+            l.SetComputeRootUnorderedAccessView(0, out_gpu);
+            l.ExecuteIndirect(&parts.signature, 1, args, at, None, 0);
+        };
+        let mut scratch_state = D3D12_RESOURCE_STATE_COMMON;
+        unsafe {
+            // The budget starts at zero (as `HostList::budget` zeroes it).
+            l.ResourceBarrier(&[transition(&parts.budget, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            l.CopyBufferRegion(&parts.budget, 0, &parts.zeros, 0, 256);
+            l.ResourceBarrier(&[transition(&parts.budget, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+            l.EndQuery(&parts.stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+        }
+        match between {
+            ClampBench::Batched | ClampBench::BatchedDirect => {
+                for i in 0..n {
+                    write(i);
+                }
+                unsafe { l.ResourceBarrier(&[uav_barrier()]) };
+                if between == ClampBench::Batched {
+                    assert!(record_clamp_inner(&warp.clamp, &l, None, (&parts.scratch, scratch_state), budget_gpu, (&parts.records, 0), None, (2, 12, n), false, false, false));
+                    scratch_state = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+                }
+                for i in 0..n {
+                    if between == ClampBench::Batched {
+                        run(&parts.scratch, u64::from(i) * 12);
+                    } else {
+                        run(&parts.records, u64::from(i) * 12);
+                    }
+                }
+            }
+            _ => {
+                for i in 0..n {
+                    write(i);
+                    // The title's wait between its writer and its dispatch.
+                    unsafe { l.ResourceBarrier(&[uav_barrier()]) };
+                    match between {
+                        ClampBench::Direct => run(&parts.records, u64::from(i) * 12),
+                        ClampBench::Clamp => {
+                            assert!(record_clamp_inner(&warp.clamp, &l, None, (&parts.scratch, scratch_state), budget_gpu, (&parts.records, u64::from(i) * 12), None, (2, 12, 1), false, false, false));
+                            scratch_state = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+                            run(&parts.scratch, 0);
+                        }
+                        ClampBench::Transitions => unsafe {
+                            l.ResourceBarrier(&[transition(&parts.scratch, scratch_state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                            l.ResourceBarrier(&[transition(&parts.scratch, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT)]);
+                            scratch_state = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+                            run(&parts.records, u64::from(i) * 12);
+                        },
+                        ClampBench::CopyPass => {
+                            assert!(record_clamp_inner(&parts.copy, &l, None, (&parts.scratch, scratch_state), budget_gpu, (&parts.records, u64::from(i) * 12), None, (2, 12, 1), false, false, false));
+                            scratch_state = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+                            run(&parts.scratch, 0);
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+            }
+        }
+        unsafe {
+            l.EndQuery(&parts.stamps, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+            l.ResolveQueryData(&parts.stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &parts.back, 0);
+            if scratch_state != D3D12_RESOURCE_STATE_COMMON {
+                l.ResourceBarrier(&[transition(&parts.scratch, scratch_state, D3D12_RESOURCE_STATE_COMMON)]);
+            }
+            l.ResourceBarrier(&[transition(&parts.budget, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON)]);
+        }
+        warp.submit_and_wait();
+        let mut data = std::ptr::null_mut();
+        let ticks = unsafe {
+            parts.back.Map(0, None, Some(&mut data)).unwrap();
+            let t = std::slice::from_raw_parts(data.cast::<u64>(), 2);
+            let d = t[1].saturating_sub(t[0]);
+            parts.back.Unmap(0, None);
+            d
+        };
+        let frequency = unsafe { warp.queue.GetTimestampFrequency() }.unwrap_or(1).max(1);
+        ticks as f64 * 1e6 / frequency as f64 / f64::from(n)
+    }
+
+    struct ClampBenchParts {
+        writer: Clamp,
+        work: Clamp,
+        copy: Clamp,
+        records: ID3D12Resource,
+        out_words: ID3D12Resource,
+        budget: ID3D12Resource,
+        zeros: ID3D12Resource,
+        scratch: ID3D12Resource,
+        signature: ID3D12CommandSignature,
+        stamps: ID3D12QueryHeap,
+        back: ID3D12Resource,
+    }
+
+    /// What our clamp of one indirect dispatch record costs on the card
+    /// against the dispatch reading its record where the title wrote it,
+    /// split into its transitions, its pass and its shader: a measurement,
+    /// not a check. Run on a card with `VICTORY_TEST_ADAPTER=first` and
+    /// `VICTORY_CLAMP_WAITS=0` (the trial profiles' setting):
+    /// `<test exe> --ignored --nocapture bench_dispatch_clamp_cost`.
+    #[test]
+    #[ignore = "a measurement on the card: run it by name with --ignored --nocapture"]
+    fn bench_dispatch_clamp_cost() {
+        let Some(mut warp) = WarpHarness::new() else {
+            eprintln!("no adapter; skipped");
+            return;
+        };
+        let n = 256u32;
+        let readback = |size: u64| -> ID3D12Resource {
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: size,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut b: Option<ID3D12Resource> = None;
+            unsafe { warp.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut b).unwrap() };
+            b.unwrap()
+        };
+        let upload_zeros = {
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: 256,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut b: Option<ID3D12Resource> = None;
+            unsafe {
+                warp.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut b).unwrap();
+                let b = b.unwrap();
+                let mut p = std::ptr::null_mut();
+                b.Map(0, None, Some(&mut p)).unwrap();
+                std::ptr::write_bytes(p.cast::<u8>(), 0, 256);
+                b
+            }
+        };
+        let stamps = {
+            let mut q: Option<ID3D12QueryHeap> = None;
+            unsafe {
+                warp.device
+                    .CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2, NodeMask: 0 }, &mut q)
+                    .unwrap()
+            };
+            q.unwrap()
+        };
+        let parts = ClampBenchParts {
+            writer: compile_cs(&warp.device, BENCH_WRITER_CS).expect("writer"),
+            work: compile_cs(&warp.device, BENCH_WORK_CS).expect("work"),
+            copy: compile_cs(&warp.device, BENCH_COPY_CS).expect("copy pass"),
+            records: warp.default_uav(u64::from(n) * 12),
+            out_words: warp.default_uav(65536 * 4),
+            budget: warp.default_uav(256),
+            zeros: upload_zeros,
+            scratch: warp.default_uav(u64::from(n) * 12),
+            signature: warp.signature(2, 12),
+            stamps,
+            back: readback(16),
+        };
+        let desc = unsafe { warp.device.GetAdapterLuid() };
+        eprintln!(
+            "dispatch clamp cost: {n} title dispatches a list, each after a writer of its record and the title's wait (adapter luid {:x}:{:x}; VICTORY_CLAMP_WAITS={:?})",
+            desc.HighPart,
+            desc.LowPart,
+            std::env::var("VICTORY_CLAMP_WAITS").ok()
+        );
+        let variants = [
+            ("(a) the record read where the title wrote it", ClampBench::Direct),
+            ("(b) our clamp of the record, as now", ClampBench::Clamp),
+            ("(c) only the clamp's two transitions", ClampBench::Transitions),
+            ("(d) the clamp's transitions and binds around a one-thread copy", ClampBench::CopyPass),
+            ("(e) all records clamped in one pass after all writers", ClampBench::Batched),
+            ("(f) as (e) without the clamp", ClampBench::BatchedDirect),
+        ];
+        for groups in [1u32, 64] {
+            // A first batch pays for first use.
+            clamp_bench_run(&mut warp, ClampBench::Clamp, n, groups, &parts);
+            for (name, between) in variants {
+                let mut runs: Vec<f64> = (0..5).map(|_| clamp_bench_run(&mut warp, between, n, groups, &parts)).collect();
+                runs.sort_by(f64::total_cmp);
+                eprintln!("{groups:>3} groups {name}: {:.2} us a dispatch (median {:.2}, most {:.2})", runs[0], runs[2], runs[4]);
+            }
         }
     }
 }

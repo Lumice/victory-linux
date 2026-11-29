@@ -16914,6 +16914,62 @@ mod tests {
         }
     }
 
+    /// The console's waterfall over a first-lane table offset run once
+    /// (`VICTORY_SPLIT_WATERFALL=1`): without its back edge (`ir::without_retries`), with the
+    /// proof of the program as built carried over (`resource::carry_waterfall`), the access
+    /// still takes each lane's own heap index and no wave operation is left; without the
+    /// proof the read is the first lane's, one entry for every lane.
+    #[test]
+    fn the_console_waterfall_run_once_keeps_each_lanes_own_entry() {
+        use crate::resource::tests::{WATERFALL_INDEXED_WAVE32, waterfall_loop};
+        let (layout, used) = texture_and_uav_tables();
+        let looped = lower_wave(WATERFALL_INDEXED_WAVE32, layout.clone(), used.clone(), false).unwrap();
+        let code: Vec<u8> = WATERFALL_INDEXED_WAVE32.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 256,
+            layout,
+            used,
+            io: StageIo::Cs(ComputeIo { rsrc2: 1 << 15 | 2 << 1, threads: [1, 1, 1] }),
+            code,
+        };
+        let p = ir::build(&native.code, false, 256).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let proof = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap().waterfall;
+        let q = ir::without_retries(&p, &[waterfall_loop(&p)]).unwrap();
+        let st = structure::structure(&q).unwrap();
+        let io = io::raise(&q, &native).unwrap();
+        for carried in [true, false] {
+            let mut res = resource::track(&q, &native.layout, native.stage, Some(&st)).unwrap();
+            if carried {
+                resource::carry_waterfall(&p, &proof, &q, &mut res.waterfall);
+            }
+            let l = lower(&Parts {
+                native: &native,
+                p: &q,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: vec![],
+                outputs: vec![],
+                prims: vec![],
+                mesh_stride: 0,
+                ieee_mode: false,
+            })
+            .unwrap();
+            if carried {
+                assert_eq!(l.nonuniform_handles, 1);
+                assert!(!l.wave_ops);
+                // (no loop, no iteration counter)
+                assert!(l.dxil.len() < looped.dxil.len());
+            } else {
+                assert_eq!(l.nonuniform_handles, 0);
+                assert!(l.wave_ops);
+            }
+        }
+    }
+
     /// [`texture_tables`] with a raw buffer UAV at dword 16 of the first.
     pub(crate) fn texture_and_uav_tables() -> (Vec<RootParam>, Vec<UsedResource>) {
         let (layout, mut used) = texture_tables();
