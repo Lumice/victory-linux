@@ -1986,8 +1986,16 @@ pub(crate) fn let_go_idle() {
     }
     let video_memory = crate::host::host().and_then(|h| h.video_memory());
     let policy = if crate::vram_sweep::enabled() {
-        let reserved = crate::shadow::card_room_kept().saturating_add(targets_room_kept());
-        crate::vram_sweep::decide(video_memory, room_percent(), reserved)
+        // With `VICTORY_SWEEP_FREE_MB` the texture queue's demand decides:
+        // its last pass refused, or anything was refused since the last sweep.
+        let refusing = crate::vram_sweep::queue_refusing(
+            [
+                crate::draw::HEAP_TEXTURES_FULL.load(Relaxed),
+                crate::draw::HEAP_TEXTURES_REFUSED.load(Relaxed),
+            ],
+            crate::draw::HEAP_TEXTURES_LAST_PASS_REFUSED.load(Relaxed),
+        );
+        crate::vram_sweep::decide(video_memory, refusing)
     } else {
         crate::vram_sweep::SweepPolicy::IdleMs(crate::host::vram_idle_ms(video_memory))
     };
