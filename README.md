@@ -247,7 +247,7 @@ slower.
   to fit in 8 GB.
 - Early boot crashes (a race in the game's job system, about one boot in
   five before) are much rarer with per-page remapping
-  (`VICTORY_REMAP_COALESCE=0`, now in both presets): 0 of 11 test
+  (`VICTORY_REMAP_COALESCE=0`, now in both presets): 0 of 21 test
   boots crashed. If one still happens, start again.
 
 ## More documentation
