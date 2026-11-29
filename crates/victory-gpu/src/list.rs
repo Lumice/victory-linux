@@ -2337,7 +2337,11 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
         && let Some(list) = host_list(this)
     {
         list.flush_copy_barriers();
-        list.segments_close_reason(crate::segment_hazard::CloseReason::TitleSync);
+        // `VICTORY_CLAMP_BATCH=across`: an open segment outlives the group
+        // (`crate::indirect::ClampBatch::Across`).
+        if crate::indirect::clamp_batch() != crate::indirect::ClampBatch::Across {
+            list.segments_close_reason(crate::segment_hazard::CloseReason::TitleSync);
+        }
     }
     // Diagnostics: counted, and left out under `VICTORY_BARRIER_TEST=groups`.
     #[cfg(all(windows, feature = "diagnostics"))]
