@@ -863,6 +863,36 @@ pub(crate) fn whole_sections(p: &Program) -> Option<Program> {
     Some(rename(blocks, p.wave64, p.vgprs))
 }
 
+/// The program without the back edges of the waterfall loops in `loops`
+/// (blocks that end in an `s_cbranch_execnz` back to themselves), each run
+/// once: [`crate::resource::Waterfall`] proved that one pass serves every
+/// lane, so the retry leaves EXEC empty and the branch is never taken.
+/// `None` if no block of `loops` is such a loop.
+pub(crate) fn without_retries(p: &Program, loops: &[usize]) -> Option<Program> {
+    let mut blocks = p.blocks.clone();
+    let mut any = false;
+    for &b in loops {
+        let Some(block) = blocks.get_mut(b) else { continue };
+        let Exit::Branch { taken, not_taken } = block.exit else {
+            continue;
+        };
+        if taken == b && not_taken != b && block.insts.last().is_some_and(|i| i.name() == "s_cbranch_execnz") {
+            block.insts.pop();
+            block.exit = Exit::Jump(not_taken);
+            any = true;
+        }
+    }
+    if !any {
+        return None;
+    }
+    for block in &mut blocks {
+        block.phis.clear();
+    }
+    link(&mut blocks);
+    split_irreducible(&mut blocks).ok()?;
+    Some(rename(blocks, p.wave64, p.vgprs))
+}
+
 /// The program without its early-outs: an `s_cbranch_execz` to a block that
 /// only ends the program (`if (!inBounds) return;`, the outermost branch of
 /// most compute programs) is left out, so the lanes that would have left

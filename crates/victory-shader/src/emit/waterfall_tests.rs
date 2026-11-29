@@ -16,6 +16,13 @@ use crate::{io, ir, resource, structure};
 /// s0 (textures, or with `buffers` structured buffers of dwords, at entries
 /// 0 and 1, a raw UAV at entry 2) and the table of samplers at s1.
 fn build(words: &[u32], buffers: bool) -> HostShader {
+    build_as(words, buffers, false)
+}
+
+/// [`build`]; with `once`, of the program without its waterfall loop's back edge
+/// (`ir::without_retries`) and with the proof of the program as built carried to it
+/// (`resource::carry_waterfall`, `VICTORY_SPLIT_WATERFALL=1`).
+fn build_as(words: &[u32], buffers: bool, once: bool) -> HostShader {
     let table = |user_data: u8| RootParam {
         root: RootType::Table,
         table_offset_dwords: 0,
@@ -58,6 +65,16 @@ fn build(words: &[u32], buffers: bool) -> HostShader {
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
     let st = structure::structure(&p).expect("structure");
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+    let (p, st, res) = if once {
+        let b = resource::tests::waterfall_loop(&p);
+        let q = ir::without_retries(&p, &[b]).expect("without_retries");
+        let st = structure::structure(&q).expect("structure");
+        let mut r = resource::track(&q, &native.layout, native.stage, Some(&st)).expect("track");
+        resource::carry_waterfall(&p, &res.waterfall, &q, &mut r.waterfall);
+        (q, st, r)
+    } else {
+        (p, st, res)
+    };
     let io = io::raise(&p, &native).expect("io::raise");
     let lowered = lower::lower(&lower::Parts {
         native: &native,
@@ -233,6 +250,22 @@ fn lanes_sample_the_entry_their_offset_names_in_the_console_waterfall() {
     assert!(!results.is_empty());
     for (label, red) in results {
         // Even lanes hold entry 0's offset, odd lanes entry 1's.
+        let want: Vec<f32> = (0..32).map(|l| [1.0, 2.0][l & 1]).collect();
+        assert_eq!(red, want, "{label}");
+    }
+}
+
+/// The console's waterfall run once (`VICTORY_SPLIT_WATERFALL=1`): no loop is left, and each
+/// lane still samples the entry its own offset names.
+#[test]
+fn lanes_sample_their_own_entry_in_the_console_waterfall_run_once() {
+    use crate::resource::tests::WATERFALL_INDEXED_WAVE32;
+    let looped = build(WATERFALL_INDEXED_WAVE32, false);
+    let shader = build_as(WATERFALL_INDEXED_WAVE32, false, true);
+    assert!(shader.dxil.len() < looped.dxil.len());
+    let results = sampled(&shader);
+    assert!(!results.is_empty());
+    for (label, red) in results {
         let want: Vec<f32> = (0..32).map(|l| [1.0, 2.0][l & 1]).collect();
         assert_eq!(red, want, "{label}");
     }
