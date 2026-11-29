@@ -374,6 +374,82 @@ pub fn track(
     Ok(out)
 }
 
+/// The waterfall loops `proof` (of [`track`] on `from`) proved, carried to
+/// `to`, a form of `from` made without some of its skips
+/// ([`crate::ir::without_skips`]), added to `out`. Each proved loop is one
+/// block, which such a form keeps as it is (its instructions keep their
+/// offsets; a block copied to break an irreducible loop is copied whole),
+/// and what it adds runs with EXEC clear in the lanes that would have
+/// skipped the loop: they make no access and leave after one pass, as
+/// with their own dwords. There the tracker cannot prove the loops again
+/// itself: the loop's EXEC and its saved mask become joins it cannot tell
+/// apart (`VICTORY_SPLIT_WATERFALL=1`, [`split_waterfall`]).
+pub fn carry_waterfall(from: &Program, proof: &Waterfall, to: &Program, out: &mut Waterfall) {
+    if proof == &Waterfall::default() {
+        return;
+    }
+    // Instructions by offset and name, in `to`.
+    let mut at = std::collections::HashMap::<(usize, &str), Vec<Site>>::new();
+    for (b, block) in to.blocks.iter().enumerate() {
+        for (i, inst) in block.insts.iter().enumerate() {
+            at.entry((inst.machine.offset, inst.name())).or_default().push((b, i));
+        }
+    }
+    let key = |site: Site| {
+        let inst = &from.blocks[site.0].insts[site.1];
+        (inst.machine.offset, inst.name())
+    };
+    let sites = |site: Site| at.get(&key(site)).map(Vec::as_slice).unwrap_or_default();
+    for &c in &proof.compares {
+        for &s in sites(c) {
+            if !out.compares.contains(&s) {
+                out.compares.push(s);
+            }
+        }
+    }
+    for &l in &proof.loads {
+        for &s in sites(l) {
+            if !out.loads.contains(&s) {
+                out.loads.push(s);
+            }
+        }
+    }
+    for &v in &proof.reads {
+        // The read's instruction and which of its writes it is.
+        let def = from.blocks.iter().enumerate().find_map(|(b, block)| {
+            block.insts.iter().enumerate().find_map(|(i, inst)| {
+                let k = inst.writes.iter().position(|w| w.1 == v)?;
+                Some(((b, i), k))
+            })
+        });
+        let Some((site, k)) = def else { continue };
+        for &(b, i) in sites(site) {
+            if let Some(w) = to.blocks[b].insts[i].writes.get(k)
+                && !out.reads.contains(&w.1)
+            {
+                out.reads.push(w.1);
+            }
+        }
+    }
+}
+
+/// Whether the waterfall loops the tracker proves in a program are carried
+/// to its forms without skips ([`carry_waterfall`]): `VICTORY_SPLIT_WATERFALL=1`.
+pub fn split_waterfall() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_SPLIT_WATERFALL.get() {
+        return on;
+    }
+    std::env::var_os("VICTORY_SPLIT_WATERFALL").is_some_and(|v| v == "1")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`split_waterfall`], for its thread only.
+    pub(crate) static TEST_SPLIT_WATERFALL: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// A dword after copy propagation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Term {
@@ -3213,6 +3289,75 @@ pub(crate) mod tests {
         assert_eq!(r.waterfall.compares.len(), 1);
         assert_eq!(r.waterfall.reads.len(), 1);
         assert_eq!(r.waterfall.loads, [load]);
+    }
+
+    /// The loop block of a single-block waterfall: it branches back to itself.
+    pub(crate) fn waterfall_loop(p: &Program) -> usize {
+        (0..p.blocks.len())
+            .find(|&n| matches!(p.blocks[n].exit, Exit::Branch { taken, .. } if taken == n))
+            .expect("a waterfall loop")
+    }
+
+    /// The console's waterfall in a form the tracker cannot prove it in (here: without its
+    /// back edge, `ir::without_retries`), where [`carry_waterfall`] carries the proof from
+    /// the program as built: the same compare, the read the loop's compare uses and the load
+    /// at its offset, by instruction offset.
+    #[test]
+    fn a_waterfall_proved_in_the_program_is_carried_to_a_form_without_its_retry() {
+        let code: Vec<u8> = WATERFALL_INDEXED_WAVE32.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = crate::ir::build(&code, false, 256).unwrap();
+        let layout = [param(Table, 0, 1), param(Table, 1, 1)];
+        let proof = track(&p, &layout, HwStage::Cs, lanes(&p).as_ref()).unwrap().waterfall;
+        assert_eq!((proof.compares.len(), proof.reads.len(), proof.loads.len()), (1, 1, 1));
+        let b = waterfall_loop(&p);
+        let q = crate::ir::without_retries(&p, &[b]).expect("a loop without its back edge");
+        assert!(!q.blocks.iter().enumerate().any(|(n, block)| block.exit.successors().contains(&n)));
+        // Without the back edge the tracker sees a first-lane read outside a loop: the
+        // first lane's offset, one entry for all.
+        let mut r = track(&q, &layout, HwStage::Cs, lanes(&q).as_ref()).unwrap();
+        assert_eq!(r.waterfall, Waterfall::default());
+        carry_waterfall(&p, &proof, &q, &mut r.waterfall);
+        let named = |sites: &[Site], prog: &Program| -> Vec<(usize, &'static str)> {
+            sites
+                .iter()
+                .map(|s| {
+                    let inst = &prog.blocks[s.0].insts[s.1];
+                    (inst.machine.offset, inst.name())
+                })
+                .collect()
+        };
+        assert_eq!(named(&r.waterfall.compares, &q), named(&proof.compares, &p));
+        assert_eq!(named(&r.waterfall.loads, &q), named(&proof.loads, &p));
+        assert_eq!(named(&r.waterfall.loads, &q), [(0x48, "s_load_dwordx8")]);
+        // The read is the value the carried compare reads (s20, the first lane's offset).
+        let (cb, ci) = r.waterfall.compares[0];
+        let compare = &q.blocks[cb].insts[ci];
+        assert_eq!(r.waterfall.reads, [compare.read(Reg::S(20)).unwrap()]);
+        // Carried twice, nothing is added twice.
+        let again = r.waterfall.clone();
+        carry_waterfall(&p, &proof, &q, &mut r.waterfall);
+        assert_eq!(r.waterfall, again);
+    }
+
+    #[test]
+    fn nothing_is_carried_from_a_program_without_a_proved_waterfall() {
+        let code: Vec<u8> = WATERFALL_INDEXED_WAVE32.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = crate::ir::build(&code, false, 256).unwrap();
+        let mut out = Waterfall::default();
+        carry_waterfall(&p, &Waterfall::default(), &p, &mut out);
+        assert_eq!(out, Waterfall::default());
+    }
+
+    #[test]
+    fn split_waterfall_is_off_unless_asked_for() {
+        // (the test's own choice wins over the environment on its thread)
+        TEST_SPLIT_WATERFALL.set(None);
+        if std::env::var_os("VICTORY_SPLIT_WATERFALL").is_none() {
+            assert!(!split_waterfall());
+        }
+        TEST_SPLIT_WATERFALL.set(Some(true));
+        assert!(split_waterfall());
+        TEST_SPLIT_WATERFALL.set(None);
     }
 
     /// [`WATERFALL_JOINED_WAVE32`] with other sources on each path: lanes

@@ -1755,12 +1755,40 @@ fn emit_forms(
         };
         // The program in two other forms: without its early-outs, and
         // without any branch that only skips code no lane is left for.
-        let form = |p: Option<ir::Program>| {
-            p.and_then(|p| {
-                let st = structure::structure(&p).ok()?;
-                let io = io::raise(&p, native).ok()?;
-                let res = resource::track(&p, &native.layout, native.stage, Some(&st)).ok()?;
-                Some((p, st, io, res))
+        // (`VICTORY_SPLIT_WATERFALL=1`: with the waterfall loops proved in `p` carried over,
+        // [`resource::carry_waterfall`])
+        let carry = resource::split_waterfall();
+        let form = |q: Option<ir::Program>| {
+            q.and_then(|q| {
+                let st = structure::structure(&q).ok()?;
+                let io = io::raise(&q, native).ok()?;
+                let mut r = resource::track(&q, &native.layout, native.stage, Some(&st)).ok()?;
+                if carry {
+                    resource::carry_waterfall(p, &res.waterfall, &q, &mut r.waterfall);
+                    // Each such loop then runs once: without its back edge (the form as it
+                    // is if that does not trace). Only a loop all of whose first-lane reads
+                    // are proved: another read there is the first lane's, and the lanes
+                    // that differ wait for a later pass.
+                    let mut loops: Vec<usize> = r.waterfall.compares.iter().map(|s| s.0).collect();
+                    loops.sort_unstable();
+                    loops.dedup();
+                    loops.retain(|&b| {
+                        q.blocks[b].insts.iter().filter(|i| i.name() == "v_readfirstlane_b32").all(|i| {
+                            i.writes.first().is_some_and(|w| r.waterfall.reads.contains(&w.1))
+                        })
+                    });
+                    let once = ir::without_retries(&q, &loops).and_then(|once| {
+                        let st = structure::structure(&once).ok()?;
+                        let io = io::raise(&once, native).ok()?;
+                        let mut w = resource::track(&once, &native.layout, native.stage, Some(&st)).ok()?;
+                        resource::carry_waterfall(&q, &r.waterfall, &once, &mut w.waterfall);
+                        Some((once, st, io, w))
+                    });
+                    if once.is_some() {
+                        return once;
+                    }
+                }
+                Some((q, st, io, r))
             })
         };
         let forms = [
