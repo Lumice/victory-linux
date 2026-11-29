@@ -19,27 +19,32 @@ Licensed GPL-3.0, the same as upstream ([LICENSE](LICENSE)).
 ## Current state (2026-11-29)
 
 Branch to build: `main`, the default branch. It always points at the current
-recommended build, now [`linux/3484a425-next14`](BRANCHES.md).
-next14 is next13 plus four changes, all on in both presets:
+recommended build, now [`linux/3484a425-next15`](BRANCHES.md).
+next15 is next14 plus fixes for the open world's picture and three cuts in
+per-frame cost, all on in both presets:
 
-- The swap chain presents from a queue of its own
-  (`VICTORY_PRESENT_QUEUE=1`). vkd3d-proton does the work of a Present on
-  the submitting thread of the queue it was made on, so the game's next
-  submissions waited behind it for a large part of every frame.
-- Loops that the console's shader compiler closes from more than one place
-  get one latch block each (`VICTORY_SHADER_ONE_LATCH=1`). vkd3d-proton's
-  shader compiler did not expect such loops and never returned on them; a
-  prop pipeline that had to be skipped for this reason now compiles.
-- Less copying of game memory each frame (`VICTORY_PAGE_PARTS=1`,
-  `VICTORY_SHADOW_FAST=1`, `VICTORY_LAZY_CLOSE=1`, ported from VIctory and
-  Vice-Tay).
-- A larger VRAM budget for windows of game memory kept on the card
-  (`VICTORY_CARD_WINDOWS_MB=2048`, `VICTORY_CARD_WINDOWS_PLAIN_MB=768`).
+- Daylight outdoors keeps the game's own diffuse light
+  (`VICTORY_AMBIENT_DAY=0.06:0.12:geo`); the ambient stand-in for
+  ray-traced light stays indoors and at night. No more milky washout.
+- Partly loaded textures are drawn from their loaded mip levels instead of
+  as black tiles (`VICTORY_TEXTURE_PARTIAL_MINLOD=1`); the texture queue may
+  use up to 94 % of the VRAM budget (`VICTORY_TEXTURE_ROOM_PERCENT=94`) and
+  windows of game memory on the card take 1,280 MB instead of 2,048
+  (`VICTORY_CARD_WINDOWS_MB=1280`), so open-world textures find room; the
+  idle VRAM sweep evicts textures only while the texture queue is refusing
+  them (`VICTORY_SWEEP_FREE_MB=1024`, `VICTORY_VRAM_IDLE_MS=30000`).
+- The 1,000 ray-tracing resolve pipelines are no longer skipped
+  (`scripts/deny-raytracing-resolve.txt` is not used): skipped, they left
+  blocky patches in the sky and white blotches on boat hulls.
+- Console wave64 compute programs are folded exactly onto 32-lane host
+  waves (`VICTORY_WAVE_FOLDED=1`, 213 of the game's programs): hair no
+  longer shows as a mosaic.
+- Waterfall loops over per-lane descriptors run as one pass
+  (`VICTORY_SPLIT_WATERFALL=1`), refresh compares are spread across threads
+  (`VICTORY_WIDE_COMPARE=2`), and indirect-argument clamp passes are
+  batched (`VICTORY_CLAMP_BATCH=across`).
 
-It also has two diagnostics that stay off (`VICTORY_TIMELINE`, a per-frame
-timeline of CPU and card work, and `VICTORY_INJECT_DELAY`).
-
-The numbers below come from next14's local confirming runs (600 s,
+**next15 confirming runs in progress.** The numbers below are still next14's local confirming runs (600 s,
 Series S, RTX 5070 12 GB, patched GE-Proton11-14 wineserver). Run ids are the maintainer's local test-run ids; the logs are
 not part of this repo.
 
@@ -131,7 +136,7 @@ export STEAM_COMPAT_DATA_PATH="$HOME/.local/share/victory/compat"
 export STEAM_COMPAT_CLIENT_INSTALL_PATH="$HOME/.steam/steam"
 
 set -a
-. ./scripts/next14-env.sh       # 12 GB preset; next14-env-8gb.sh for smaller cards
+. ./scripts/next15-env.sh       # 12 GB preset; next15-env-8gb.sh for smaller cards
 set +a
 
 "$PROTON/proton" run "$HOME/victory-bin/victory.exe" \
@@ -148,8 +153,8 @@ the example above:
 
 | Script | For | Internal resolution |
 |---|---|---|
-| [scripts/next14-env.sh](scripts/next14-env.sh) | 12 GB cards (recommended) | 1920×1080 |
-| [scripts/next14-env-8gb.sh](scripts/next14-env-8gb.sh) | cards with less VRAM | 1280×720 |
+| [scripts/next15-env.sh](scripts/next15-env.sh) | 12 GB cards (recommended) | 1920×1080 |
+| [scripts/next15-env-8gb.sh](scripts/next15-env-8gb.sh) | cards with less VRAM | 1280×720 |
 
 They hold the runtime switches used for the measurements above, without the
 maintainer's diagnostics. The 8 GB script reads the 12 GB one and then
@@ -166,7 +171,8 @@ likely to change:
 | `VICTORY_TEXTURE_DROP_MIPS=2` | Drops the two largest mip levels to save VRAM. Both presets use 2; 0 (full-size textures) has not been measured yet. |
 | `VICTORY_NO_WATCHDOG=1` | Turns off the game's 30-second GPU watchdog, which fires during slow loading. |
 | `VICTORY_PRESENT_QUEUE=1` | Presents from a queue of its own so the game's submissions do not wait behind Present. Set it to 0 if you see stale or torn frames. |
-| `VICTORY_CARD_WINDOWS_MB=2048`, `VICTORY_CARD_WINDOWS_PLAIN_MB=768` | VRAM for windows of game memory kept on the card. Lower them (for example 512 and 192, next13's values) if VRAM runs short. |
+| `VICTORY_CARD_WINDOWS_MB=1280`, `VICTORY_CARD_WINDOWS_PLAIN_MB=768` | VRAM for windows of game memory kept on the card. Raising them takes room from textures: next14's 2048 left distant ground black in the open world. |
+| `VICTORY_WAVE_FOLDED=1` | Runs console wave64 compute programs exactly on 32-lane host waves. Set it to 0 if a compute effect looks wrong; hair then shows as a mosaic. |
 
 `--console series-s` makes the game see an Xbox Series S. All measurements
 above use it. Without the flag the game sees a Series X.
@@ -249,10 +255,10 @@ slower.
   five before) are much rarer with per-page remapping
   (`VICTORY_REMAP_COALESCE=0`, now in both presets): 0 of 21 test
   boots crashed. If one still happens, start again.
-- Past the prison, in the open world: textures on distant ground flicker
-  black, and black blocks show in the sky when the camera moves. The
-  ambient stand-in for ray-traced light makes daylight scenes look washed
-  out, but without it interiors are too dark. Fixes are in progress.
+- Past the prison, in the open world, next14 showed black flicker on
+  distant ground, blocky patches in the sky and a washed-out daylight
+  picture. next15's presets carry the fixes from the maintainer's play
+  session; some ground flicker may remain.
 - Boats float with `VICTORY_TEXTURE_BACK=1`, now in both presets. Without
   it, the first boat mission fails because the boat sinks.
 

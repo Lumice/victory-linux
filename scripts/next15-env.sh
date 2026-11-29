@@ -1,11 +1,11 @@
-# Runtime settings for branch linux/3484a425-next14: the recommended
+# Runtime settings for branch linux/3484a425-next15: the recommended
 # 12 GB preset (native 1920x1080 internal on Series S), as used for the
 # measurements in README.md. Source it from the repository root with
 # exporting turned on:
 #
-#   set -a; . ./scripts/next14-env.sh; set +a
+#   set -a; . ./scripts/next15-env.sh; set +a
 #
-# For cards with less VRAM, source scripts/next14-env-8gb.sh instead.
+# For cards with less VRAM, source scripts/next15-env-8gb.sh instead.
 # Pass `--console series-s` to victory.exe as well (see README.md, Run).
 # The maintainer's diagnostics (frame logs, stall dumps, GPU meters, MangoHud)
 # and test-harness keys are left out. Most VICTORY_* switches here are off by
@@ -71,9 +71,10 @@ VICTORY_SHADER_ONE_LATCH=1
 # use ray tracing. (fdd56d97a806bcca, a prop pipeline that used to hang,
 # compiles with VICTORY_SHADER_ONE_LATCH=1 and is no longer on the list.)
 VICTORY_DENY_PIPELINES='a1b20bc47e3c9597,e8c962358d862e3f,559d9f0184e15fe3'
-# 1,000 CS_RaytracingResolve pipelines that draw nothing with BVH_NO_HIT=1;
-# skipping them saves compile time. Source this file from the repository root.
-VICTORY_DENY_PIPELINES_FILE="$PWD/scripts/deny-raytracing-resolve.txt"
+# The 1,000 CS_RaytracingResolve pipelines of scripts/deny-raytracing-resolve.txt
+# are no longer skipped: with them skipped, their tiles kept old contents and
+# showed as blocky patches in the sky and white blotches on boat hulls. They
+# compile once at the first world frames (cold cache) and then cost little.
 
 # Map the title's remapped pages one by one instead of merging neighbours
 # into one view: merged views remapped pages under the title's reads (VEH
@@ -112,6 +113,9 @@ VICTORY_AMBIENT_OUTSIDE='0.8:0.04'
 VICTORY_AMBIENT_ROOM_HOLD=0.1
 VICTORY_AMBIENT_SPECULAR='1,0,room'
 VICTORY_AMBIENT_REFLECT='2.5,room'
+# Outside rooms by day, the game's own diffuse light instead of the
+# estimate (no milky washout); the estimate stays indoors and at night.
+VICTORY_AMBIENT_DAY='0.06:0.12:geo'
 VICTORY_SYNC_BARRIER=1
 
 # Fewer copies and views per frame; a fix for a lookup loop in the game.
@@ -169,21 +173,29 @@ VICTORY_KEEP_SHOWN=2
 VICTORY_SHOW_NEW_LATER=1
 VICTORY_TEXTURE_NO_WAIT_MAPPED=1
 VICTORY_TEXTURE_PARTIAL_RETRY=8
-VICTORY_TEXTURE_PARTIAL_MINLOD=0
+# Partly loaded textures are drawn from the mip levels that are loaded
+# instead of as black tiles (distant ground in the open world).
+VICTORY_TEXTURE_PARTIAL_MINLOD=1
 VICTORY_PLACE_RETRY_FRAMES=60
 VICTORY_BAKE_SOURCES=1
+# The idle VRAM sweep runs only while the texture queue refuses slots and
+# less than 1 GiB is free; it then evicts what was idle for 30 s.
 VICTORY_SWEEP_FREE_MB=1024
 VICTORY_VRAM_IDLE_MS=30000
+# The texture queue may fill VRAM up to 94 % of the budget (the rest stays
+# for buffers and windows), so open-world textures find room.
+VICTORY_TEXTURE_ROOM_PERCENT=94
 
 # CPU-side submission cuts, more shader translator fixes, and windows of
-# game memory kept in VRAM (2048 MB cap, at most 768 MB for plain buffers).
+# game memory kept in VRAM (1280 MB cap, at most 768 MB for plain buffers;
+# next14's 2048 MB left too little room for textures in the open world).
 VICTORY_OWN_SKIP_HEAP_SYNC=1
 VICTORY_BURY_ASYNC=1
 VICTORY_SWEEP_ASYNC=1
 VICTORY_SHADER_DERIV_QUADS=1
 VICTORY_PAIRED_LDS_SYNC=1
 VICTORY_WRITELANE_ALL=1
-VICTORY_CARD_WINDOWS_MB=2048
+VICTORY_CARD_WINDOWS_MB=1280
 VICTORY_CARD_WINDOWS_PLAIN_MB=768
 
 # The swap chain presents from a queue of its own, so the game's own
@@ -197,3 +209,17 @@ VICTORY_PRESENT_QUEUE=1
 VICTORY_PAGE_PARTS=1
 VICTORY_SHADOW_FAST=1
 VICTORY_LAZY_CLOSE=1
+
+# Console wave64 compute programs folded exactly onto 32-lane host waves
+# (two console lanes per host lane) where the rewrite covers them: 213 of
+# the game's programs, among them the hair and shadow masks (no more
+# mosaic on hair).
+VICTORY_WAVE_FOLDED=1
+
+# Fewer per-frame costs: the console's waterfall loops over per-lane
+# descriptors become one pass with each lane's own descriptor, refresh
+# compares are spread across threads, and indirect-argument clamp passes
+# are batched, also across waits.
+VICTORY_SPLIT_WATERFALL=1
+VICTORY_WIDE_COMPARE=2
+VICTORY_CLAMP_BATCH=across
