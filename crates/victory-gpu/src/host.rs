@@ -9278,6 +9278,7 @@ impl HostList {
         let Some(slot) = set.slot(offset) else {
             return none(3);
         };
+        crate::indirect::count_clamp(1, kind);
         Some((set.scratch.clone(), u64::from(slot) * u64::from(stride), crate::indirect::GatherSource::Prelude))
     }
 
@@ -9314,6 +9315,7 @@ impl HostList {
                 table.write_volatile(pass.hazard.records);
             }
             SEGMENT_STATS[0].fetch_add(1, Ordering::Relaxed);
+            crate::indirect::count_clamp(2, kind);
             (buffer.clone(), u64::from(pass.pass) * pass_bytes + u64::from(i) * u64::from(stride))
         };
         {
@@ -9399,6 +9401,7 @@ impl HostList {
             table: table.1 as usize,
             hazard: PassHazard::new(src_id, src_raw, src_span, kind, stride),
         });
+        crate::indirect::CLAMP_COUNTS[9].fetch_add(1, Ordering::Relaxed);
         let passes = SEGMENT_STATS[1].fetch_add(1, Ordering::Relaxed) + 1;
         if passes.is_power_of_two() {
             tracing::info!(
@@ -12288,6 +12291,9 @@ impl Meter {
         tracing::info!(
             "indirect mesh and compute dispatches: the largest group count asked for {mesh_largest} (run: at most 65535 a dimension), {mesh_groups:.0} groups asked per frame"
         );
+        if crate::indirect::clamp_batch() != crate::indirect::ClampBatch::Off {
+            tracing::info!("{}", crate::indirect::take_clamp_counts(frames));
+        }
         let [spread_direct, spread_indirect] =
             [0, 1].map(|i| crate::draw::SPREAD[i].swap(0, Ordering::Relaxed) as f64 / frames);
         tracing::info!(
