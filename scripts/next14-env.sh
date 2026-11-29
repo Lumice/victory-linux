@@ -81,6 +81,11 @@ VICTORY_DENY_PIPELINES_FILE="$PWD/scripts/deny-raytracing-resolve.txt"
 # measurable frame rate at 1080p.
 VICTORY_REMAP_COALESCE=0
 
+# Copy the water height and displacement maps that shaders write back into
+# the title's memory: the boat physics reads them on the CPU, and without
+# this copy boats sink through the water (first boat mission fails).
+VICTORY_TEXTURE_BACK=1
+
 # Draws, views and video planes.
 VICTORY_PIPELINE_WAIT_MS=0
 VICTORY_VIEW_GUARD=0

@@ -249,6 +249,12 @@ slower.
   five before) are much rarer with per-page remapping
   (`VICTORY_REMAP_COALESCE=0`, now in both presets): 0 of 21 test
   boots crashed. If one still happens, start again.
+- Past the prison, in the open world: textures on distant ground flicker
+  black, and black blocks show in the sky when the camera moves. The
+  ambient stand-in for ray-traced light makes daylight scenes look washed
+  out, but without it interiors are too dark. Fixes are in progress.
+- Boats float with `VICTORY_TEXTURE_BACK=1`, now in both presets. Without
+  it, the first boat mission fails because the boat sinks.
 
 ## More documentation
 
