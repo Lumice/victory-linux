@@ -196,3 +196,25 @@ its memory accesses swapped for values made from the thread's place, through the
 own folding). In game (HE2): the beard whole with everything folded, no trails on the arm.
 Title: 175 programs folded (173 before), the same 25,781 translated.
 
+
+## On our next14 translator (2026-11-29, offline)
+
+`isa_dump --translate` over the title's 25,889 containers (q12 profile switches, 32-lane
+host, `VICTORY_WAVE_WHY=1`), switch unset vs `VICTORY_WAVE_FOLDED=1`:
+
+- 213 translations change, all to the folded form; none newly fails (25,689 ok, 200
+  refused, the same ones, both ways). dxv: 213 of 213 valid.
+- Before: 60 of them took the paired form where an approximate one translated, 5 the
+  paired form outright, 148 another exact form (without skips / early-outs, local waves
+  of the allocation idiom). On next14 nothing stays APPROXIMATE offline: the paired form
+  already took those; folding replaces the paired form's two-host-wave-halves lowering.
+- Hair: `CS_GenerateShadowMasks_HairOnly` (0a5ecfee6b79e13b) paired -> folded,
+  `CS_GenerateShadowMasks{,HairOnly}_SampleHairScreenSpace` paired -> folded,
+  `CS_HairTileClassify` (bfad8c6743ac5977) without early-outs -> folded.
+- Shadows: `CS_GenerateShadowMasks` (bc76c37f), `_Raytraced`, `CS_TraceShadowRays_Fullres`
+  / `_ScreenSpaceOnlyFullRes`, all nine `CS_ShadowRenderTiled*` variants and
+  `CS_ShadowUnifiedClearRaster`.
+- Not folded (keep the paired form): `CS_ClusterLightsWorldSpace*` (2), `CS_ProjDecalResolve_Scalarized`,
+  `CS_AlphTransmissionPrefilterMip`, `CS_RTConstantCostShadowsTileClassificationNormalCones`.
+- GPU (RTX 3060, vkd3d-proton): `folded_tests` 17/17 bit for bit (with a new hair-mask-shaped
+  LDS exchange test), `wave64_tests` 22/22.
