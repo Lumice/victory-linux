@@ -212,10 +212,13 @@ VICTORY_SHADOW_FAST=1
 VICTORY_LAZY_CLOSE=1
 
 # Console wave64 compute programs folded exactly onto 32-lane host waves
-# (two console lanes per host lane) where the rewrite covers them: 213 of
-# the game's programs, among them the hair and shadow masks (no more
-# mosaic on hair).
-VICTORY_WAVE_FOLDED=1
+# (two console lanes per host lane) when no cheaper exact form takes them,
+# and always before an approximate or paired form (82 of the game's
+# programs, among them the hair and shadow masks: no more mosaic on hair).
+# CS_HairTileClassify is folded first, as in the run that cleared the
+# hair mosaic. Folding everything first cost card time and spills.
+VICTORY_WAVE_FOLDED=late
+VICTORY_WAVE_FOLDED_FIRST=CS_HairTileClassify
 
 # Fewer per-frame costs: the console's waterfall loops over per-lane
 # descriptors become one pass with each lane's own descriptor, refresh
