@@ -39,19 +39,18 @@ next14 is next13 plus four changes, all on in both presets:
 It also has two diagnostics that stay off (`VICTORY_TIMELINE`, a per-frame
 timeline of CPU and card work, and `VICTORY_INJECT_DELAY`).
 
-**next14 confirming runs in progress.** The numbers below are still
-next13's (600 s, Series S, RTX 5070 12 GB, patched GE-Proton11-14
-wineserver). Run ids are the maintainer's local test-run ids; the logs are
+The numbers below come from next14's local confirming runs (600 s,
+Series S, RTX 5070 12 GB, patched GE-Proton11-14 wineserver). Run ids are the maintainer's local test-run ids; the logs are
 not part of this repo.
 
 | | 12 GB preset (recommended) | 8 GB preset |
 |---|---|---|
 | Internal resolution | 1920×1080 (`VICTORY_RENDER_SCALE=1.0` + pool patches) | 1280×720 (`VICTORY_RENDER_SCALE=0.667` + pool patches) |
-| Frame rate | 14.63 fps standing, 13.85 walking (1% low 6.88 / 4.76) | 14.41 fps standing, 13.61 walking (1% low 11.71 / 5.61) |
-| VRAM | peak 9,553 MiB of 12,227 | peak 8,546 MiB of 12,227 |
-| Test run | `ge-meeyao-next13-q12-r2` | `ge-meeyao-next13-walk-r2` |
+| Frame rate | 17.53 fps standing, 14.39 walking (1% low 11.31 / 4.97) | 16.58 fps standing, 15.19 walking (1% low 13.39 / 5.57) |
+| VRAM | peak 9,158 MiB of 12,227 | peak 8,082 MiB of 12,227 |
+| Test run | `ge-meeyao-next14b-q12-r1` | `ge-meeyao-pqfix-walk-r1` |
 
-All five confirming runs ended at their time limit with 0 crashes, and the player walked
+Both runs ended at their time limit with 0 crashes, and the player walked
 from the cell through the corridor to the Social Room (~580 s). Native
 1080p costs no frame rate on this card: the GPU is about 36-52 % busy, so
 the limit is on the CPU side. The picture is lit and textured, with no
@@ -229,8 +228,9 @@ slower.
 
 ## Known issues
 
-- About 13-14 fps on an RTX 5070, at 1280×720 and at native 1920×1080
-  alike: the limit is on the CPU side, not the card.
+- About 14-17 fps on an RTX 5070, at 1280×720 and at native 1920×1080
+  alike. Most of each frame is the title's own GPU work plus our copies of
+  its memory.
 - The frame rate drops for a moment when the camera turns fast or the player
   enters a new area (1% lows of about 5 fps while walking).
 - A veil in the yard flickers.
@@ -245,8 +245,9 @@ slower.
   3D frame (~70 s). Start again if it happens.
 - For cards with less than 12 GB, use the 8 GB preset; it is not confirmed
   to fit in 8 GB.
-- Rarely (about one boot in four in our tests), a race in the game's job
-  system crashes it in the first minute. Start again if it happens.
+- Sometimes (about one boot in four or five in our tests), a race in the
+  game's job system crashes it in the first minute. Start again if it
+  happens.
 
 ## More documentation
 
