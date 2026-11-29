@@ -1008,7 +1008,7 @@ fn lds_flag_region(p: &Program, st: &Structured, blocks: &[usize]) -> bool {
         let Reg::V(x) = r else { return false };
         ops.iter().any(|op| {
             matches!(*op, Operand::Vector { reg, dwords }
-                if (u16::from(reg)..u16::from(reg) + u16::from(dwords.max(1))).contains(&u16::from(x)))
+                if (reg..reg + u16::from(dwords.max(1))).contains(&x))
         })
     };
     // per instruction: the registers it reads for its lanes, and those it writes in full
