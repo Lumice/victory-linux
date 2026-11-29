@@ -925,12 +925,29 @@ static DROPS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 /// `@n` counter once per call.
 #[cfg(windows)]
 pub(crate) fn check_skip(this: This, frame: u64) -> Option<String> {
+    crate::stale::note_pipeline(this);
     if this.is_null() {
         return None;
     }
     let p = pipeline(this);
     let stage_hashes: Vec<&str> = p.shaders.iter().map(|s| s.hash.as_str()).collect();
     crate::drawdebug::check_skip(p.host.key(), &stage_hashes, frame)
+}
+
+/// For the stale-copy detector (`crate::stale`): how output names `this`
+/// (program names and stage hashes), and the hashes `VICTORY_STALE_PIPELINES`
+/// is matched with (the pipeline's key and its stage hashes).
+#[cfg(windows)]
+pub(crate) fn stale_label(this: This) -> (String, Vec<String>) {
+    if this.is_null() {
+        return ("no pipeline".to_owned(), Vec::new());
+    }
+    let p = pipeline(this);
+    let names: Vec<&str> = p.shaders.iter().map(|s| s.program_name().unwrap_or("?")).collect();
+    let stages: Vec<&str> = p.shaders.iter().map(|s| s.hash.as_str()).collect();
+    let mut hashes = vec![p.host.key().to_owned()];
+    hashes.extend(stages.iter().map(|h| (*h).to_owned()));
+    (format!("{} [{}]", names.join("+"), stages.join(",")), hashes)
 }
 
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped

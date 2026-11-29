@@ -4089,6 +4089,34 @@ impl Shadow {
         self.id
     }
 
+    /// For the stale-copy detector (`crate::stale`): the copy's bytes for
+    /// title memory `[address, address + out.len())` into `out`; false in
+    /// place (nothing is copied) or outside the copy.
+    pub(crate) fn stale_read_copy(&self, address: usize, out: &mut [u8]) -> bool {
+        if self.place.is_some() {
+            return false;
+        }
+        let start = self.start as usize;
+        if address < start || address + out.len() > start + self.len as usize {
+            return false;
+        }
+        // SAFETY: inside the copy's persistent mapping (`[start, start +
+        // len)` maps `data`); the bytes are copied, not borrowed, as the
+        // card or another thread may be writing them.
+        unsafe { std::ptr::copy_nonoverlapping(self.data.add(address - start).cast_const(), out.as_mut_ptr(), out.len()) };
+        true
+    }
+
+    /// For the stale-copy detector: the ranges shaders of submissions not
+    /// copied back yet may be writing (title addresses), where title memory
+    /// is older than the copy by design.
+    pub(crate) fn stale_pending(&self) -> Vec<(usize, usize)> {
+        if !self.has_pending.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     /// Offset of a title address from the buffer's start.
     pub(crate) fn offset(&self, address: u64) -> u64 {
         address - self.start + self.place.as_ref().map_or(0, |place| place.1)
@@ -4115,6 +4143,7 @@ impl Shadow {
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         let len = len.min(self.start + self.len - address);
+        crate::stale::note_read(self, address, len);
         list.defer_refresh(self, address as usize, len as usize);
     }
 
@@ -6535,6 +6564,14 @@ pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
     let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
     spans.extend(loose.keys().map(|&(start, len)| (start, len, true)));
     spans
+}
+
+/// For the stale-copy detector (`crate::stale`): every copy alive in the
+/// tables, title buffers' and windows'.
+pub(crate) fn live_copies() -> Vec<Arc<Shadow>> {
+    let mut out: Vec<Arc<Shadow>> = buffers_shared().values().filter_map(|e| e.shadow.clone()).collect();
+    out.extend(LOOSE.read().unwrap_or_else(|e| e.into_inner()).values().cloned());
+    out
 }
 
 /// The copy of the innermost title buffer holding `[address, address +

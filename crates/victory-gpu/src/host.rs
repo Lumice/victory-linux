@@ -7971,6 +7971,27 @@ impl Host {
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
+        // The stale-copy detector (`VICTORY_STALE_CHECK=1`, inside its
+        // window): what this submission reads, against title memory now.
+        if crate::stale::checking() {
+            let mut sending = crate::stale::Sending::default();
+            for list in runs {
+                for step in &list.deferred().copies {
+                    match step {
+                        Step::Refresh(shadow, address, len) => sending.refreshed.push((shadow.clone(), *address, *len)),
+                        Step::Copy(dst, _, len) => sending.changed.push((*dst, *dst + *len)),
+                        Step::GpuWrite(_, address, len, _) => sending.changed.push((*address, *address + *len)),
+                        Step::GpuCopy(g) => sending.changed.push((g.dst, g.dst + g.len)),
+                        Step::Texture(staging) => {
+                            let (memory, bytes) = staging.memory();
+                            sending.textures.push((std::sync::Arc::as_ptr(staging) as usize, memory, bytes));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            crate::stale::at_send(&sending);
+        }
         let prepared = std::time::Instant::now();
         laps.lap(8);
         PREP_STEPS[PREP_STEP_NAMES.len()].fetch_add(1, Ordering::Relaxed);

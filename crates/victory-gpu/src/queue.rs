@@ -1400,6 +1400,8 @@ fn present_now(this: This, planes: u32, plane_parameters: *const Plane) -> HRESU
     }
     #[cfg(windows)]
     crate::drawdebug::present(frame, crate::draw::drawn());
+    #[cfg(windows)]
+    crate::stale::present(frame);
     #[cfg(all(windows, feature = "diagnostics"))]
     {
         crate::capture::frame_drew(frame, crate::draw::drawn());

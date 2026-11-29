@@ -101,6 +101,8 @@ pub mod shader_cache;
 mod memory;
 #[cfg(windows)]
 mod shadow;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod stale;
 #[cfg(windows)]
 mod tiles;
 #[cfg_attr(not(windows), allow(dead_code))]
