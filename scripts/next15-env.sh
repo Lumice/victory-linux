@@ -71,10 +71,11 @@ VICTORY_SHADER_ONE_LATCH=1
 # use ray tracing. (fdd56d97a806bcca, a prop pipeline that used to hang,
 # compiles with VICTORY_SHADER_ONE_LATCH=1 and is no longer on the list.)
 VICTORY_DENY_PIPELINES='a1b20bc47e3c9597,e8c962358d862e3f,559d9f0184e15fe3'
-# The 1,000 CS_RaytracingResolve pipelines of scripts/deny-raytracing-resolve.txt
-# are no longer skipped: with them skipped, their tiles kept old contents and
-# showed as blocky patches in the sky and white blotches on boat hulls. They
-# compile once at the first world frames (cold cache) and then cost little.
+# Skip the 1,000 CS_RaytracingResolve pipelines of
+# scripts/deny-raytracing-resolve.txt. Running them cost about 3.5 fps at
+# 1080p (13.2 against 16.8 fps in the cell, mostly in our sync work); skipped,
+# their tiles keep old contents, which shows as white blotches on boat hulls.
+VICTORY_DENY_PIPELINES_FILE="$PWD/scripts/deny-raytracing-resolve.txt"
 
 # Map the title's remapped pages one by one instead of merging neighbours
 # into one view: merged views remapped pages under the title's reads (VEH

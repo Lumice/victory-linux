@@ -33,9 +33,10 @@ per-frame cost, all on in both presets:
   (`VICTORY_CARD_WINDOWS_MB=1280`), so open-world textures find room; the
   idle VRAM sweep evicts textures only while the texture queue is refusing
   them (`VICTORY_SWEEP_FREE_MB=1024`, `VICTORY_VRAM_IDLE_MS=30000`).
-- The 1,000 ray-tracing resolve pipelines are no longer skipped
-  (`scripts/deny-raytracing-resolve.txt` is not used): skipped, they left
-  blocky patches in the sky and white blotches on boat hulls.
+- The 1,000 ray-tracing resolve pipelines stay skipped
+  (`scripts/deny-raytracing-resolve.txt`): running them cost about 3.5 fps
+  at 1080p. Skipped, they leave white blotches on boat hulls (see Known
+  issues).
 - Console wave64 compute programs are folded exactly onto 32-lane host
   waves (`VICTORY_WAVE_FOLDED=1`, 213 of the game's programs): hair no
   longer shows as a mosaic.
@@ -255,10 +256,11 @@ slower.
   five before) are much rarer with per-page remapping
   (`VICTORY_REMAP_COALESCE=0`, now in both presets): 0 of 21 test
   boots crashed. If one still happens, start again.
-- Past the prison, in the open world, next14 showed black flicker on
-  distant ground, blocky patches in the sky and a washed-out daylight
-  picture. next15's presets carry the fixes from the maintainer's play
-  session; some ground flicker may remain.
+- Past the prison, in the open world, next14 showed black textures and a
+  washed-out daylight picture; next15's presets fix both. Still open:
+  outdoor ground flickers (also in the prison yard and outside the diner
+  window), clear-sky blocks show inside clouds in daylight, and boat hulls
+  get white blotches because the ray-tracing resolve passes are skipped.
 - Boats float with `VICTORY_TEXTURE_BACK=1`, now in both presets. Without
   it, the first boat mission fails because the boat sinks.
 
