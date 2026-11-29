@@ -900,6 +900,29 @@ pub fn upscale_stretch(
     done
 }
 
+/// Host work a library records into title list `this` at this place of it
+/// (DLSS in place of the title's upscaling, `crate::streamline`): `work`
+/// runs on the host list, after which the title's draw state is set again
+/// (a library's passes leave their own pipeline, root signature and heaps;
+/// with manual hooking nothing restores them). False if `this` records
+/// nowhere (no host list); `work` then does not run.
+///
+/// Ported from victory-nvidia (trustno1-coder/victory-nvidia @ 829188e9,
+/// `crate::list::external`), without its thin-list path.
+#[cfg(windows)]
+pub(crate) fn external(this: *const std::ffi::c_void, work: impl FnOnce(&crate::host::HostList) -> bool) -> bool {
+    let this: This = this.cast();
+    if this.is_null() || host_list(this).is_none() {
+        return false;
+    }
+    with_state(this, |list, state| {
+        list.flush_copy_barriers();
+        let _ = work(list);
+        state.replay(list);
+    });
+    true
+}
+
 /// Moves a title texture's host copy to `state` in the list, if needed.
 #[cfg(windows)]
 pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: u32) {

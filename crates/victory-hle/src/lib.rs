@@ -19,6 +19,9 @@ pub mod runtime;
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
 pub use victory_gpu::console;
+/// DLSS, DLSS Frame Generation and Reflex (`VICTORY_DLSS`, `VICTORY_FRAMEGEN`).
+#[cfg(windows)]
+pub use victory_gpu::streamline;
 
 /// Frames presented by the GPU queue so far (lock-free atomic read).
 pub fn presented_frames() -> u64 {
