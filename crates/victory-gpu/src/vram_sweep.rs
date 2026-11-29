@@ -4,19 +4,20 @@
 //! Both switches default to `0` (off), preserving the legacy `host::vram_idle_ms`
 //! schedule (`5000 / 2500 / 1000 ms`).
 //!
-//! With `VICTORY_SWEEP_FREE_MB=<MB>` enabled (for example `1024`), idle-time
-//! eviction in `resource::let_go_idle` is skipped while effective VRAM headroom
-//! (bounded by both raw DXGI `budget - used` and `resource::room()`'s line
-//! `budget * room_percent / 100 - (used + reserved)`) stays at or above the
-//! target threshold, while unmapped (`source_gone`) placed textures are still
-//! reclaimed promptly. Below the threshold, textures idle for the base time
-//! (`VICTORY_VRAM_IDLE_MS`, 30 s when unset) go; below a quarter of it, those
-//! idle for `1000 ms` go, before `resource::room()` slams shut and parks new
-//! textures in `TextureQueue::held`. The share of the budget in use plays no
-//! part then: with `VICTORY_TEXTURE_ROOM_PERCENT=94` the texture queue fills
-//! the card well past 75 %, and fixed 75 % / 85 % steps kept a 5 s / 1 s sweep
-//! on all the time (~20k evictions and ~2 GB of re-uploads a minute, the
-//! open world's ground flicker: briefs/openworld-black-20261129.md, fix 3).
+//! With `VICTORY_SWEEP_FREE_MB=<MB>` enabled (any value above 0; the number
+//! itself no longer matters), eviction follows the texture queue's demand:
+//! filled textures idle for the base time (`VICTORY_VRAM_IDLE_MS`, 30 s when
+//! unset; never 1 s) are let go only while the queue refuses slots for lack
+//! of room, that is when its last pass refused or any refusal ("no room"
+//! pass or held slot) happened since the last sweep. Otherwise only unmapped
+//! (`source_gone`) placed textures are reclaimed.
+//!
+//! Why: deciding by headroom against a line did not work, because the texture
+//! queue fills the card right up to `resource::room()`'s line
+//! (`used + kept < budget * room_percent / 100`). With the 75 % / 85 % steps
+//! (fix 3) and with headroom against `VICTORY_SWEEP_FREE_MB` (fix 4, 84 of 194
+//! decisions at 1 s) the sweep evicted ~23k textures a minute either way
+//! (briefs/openworld-black-20261129.md, "Fix 4 result").
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -49,34 +50,23 @@ pub(crate) enum SweepReason {
     Legacy = 0,
     /// `VICTORY_VRAM_IDLE_MS` alone: its time, shortened at 75 % / 85 % use.
     IdleByUse = 1,
-    /// No DXGI numbers (or a zero budget): the base idle time.
-    NoTelemetry = 2,
-    /// Headroom at or above `VICTORY_SWEEP_FREE_MB`: unmapped textures only.
-    Headroom = 3,
-    /// Headroom under the line: textures idle for the base time.
-    UnderLine = 4,
-    /// Headroom under a quarter of the line: textures idle for `1000 ms`.
-    NearlyFull = 5,
+    /// `VICTORY_SWEEP_FREE_MB`: the texture queue refuses slots, so textures
+    /// idle for the base time go.
+    QueueRefusing = 2,
+    /// `VICTORY_SWEEP_FREE_MB`: the texture queue has room, so only unmapped
+    /// textures go.
+    QueueHasRoom = 3,
 }
 
 impl SweepReason {
-    const ALL: [Self; 6] = [
-        Self::Legacy,
-        Self::IdleByUse,
-        Self::NoTelemetry,
-        Self::Headroom,
-        Self::UnderLine,
-        Self::NearlyFull,
-    ];
+    const ALL: [Self; 4] = [Self::Legacy, Self::IdleByUse, Self::QueueRefusing, Self::QueueHasRoom];
 
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Legacy => "legacy schedule by use",
             Self::IdleByUse => "idle ms by use",
-            Self::NoTelemetry => "no memory numbers",
-            Self::Headroom => "headroom over the line",
-            Self::UnderLine => "headroom under the line",
-            Self::NearlyFull => "headroom under a quarter of the line",
+            Self::QueueRefusing => "queue refusing: idle sweep",
+            Self::QueueHasRoom => "queue has room: unmapped only",
         }
     }
 }
@@ -143,25 +133,24 @@ pub(crate) fn legacy_vram_idle_ms(video_memory: Option<[u64; 4]>) -> u64 {
 #[cfg(test)]
 pub(crate) fn sweep_policy(
     video_memory: Option<[u64; 4]>,
-    room_percent: u64,
-    reserved_bytes: u64,
     free_mb: u64,
     idle_ms_override: u64,
+    queue_refusing: bool,
 ) -> SweepPolicy {
-    sweep_decision(video_memory, room_percent, reserved_bytes, free_mb, idle_ms_override).0
+    sweep_decision(video_memory, free_mb, idle_ms_override, queue_refusing).0
 }
 
-/// [`sweep_policy`] and why. With `free_mb > 0` the headroom against that
-/// line alone decides (the share of the budget in use does not): at or over
-/// it, unmapped textures only; under it, the base idle time
-/// (`idle_ms_override`, or [`DEFAULT_HEADROOM_IDLE_MS`]); under a quarter of
-/// it, [`MIN_IDLE_MS`]. Without it, as before.
+/// [`sweep_policy`] and why. With `free_mb > 0` the texture queue's demand
+/// alone decides: while it refuses slots (`queue_refusing`), filled textures
+/// idle for the base time (`idle_ms_override`, or
+/// [`DEFAULT_HEADROOM_IDLE_MS`]) go; otherwise unmapped textures only. The
+/// card's numbers play no part then. Without it, as before (the queue's
+/// state is not looked at).
 pub(crate) fn sweep_decision(
     video_memory: Option<[u64; 4]>,
-    room_percent: u64,
-    reserved_bytes: u64,
     free_mb: u64,
     idle_ms_override: u64,
+    queue_refusing: bool,
 ) -> (SweepPolicy, SweepReason) {
     if free_mb == 0 && idle_ms_override == 0 {
         return (SweepPolicy::IdleMs(legacy_vram_idle_ms(video_memory)), SweepReason::Legacy);
@@ -169,69 +158,61 @@ pub(crate) fn sweep_decision(
     if free_mb == 0 {
         let base = idle_ms_override.clamp(MIN_IDLE_MS, MAX_IDLE_MS);
         let moderate = (base / 2).clamp(MIN_IDLE_MS, 5_000).min(base);
-        let Some([budget, used, ..]) = video_memory else {
-            return (SweepPolicy::IdleMs(base), SweepReason::NoTelemetry);
-        };
-        if budget == 0 {
-            return (SweepPolicy::IdleMs(base), SweepReason::NoTelemetry);
-        }
-        let used_pct = (u128::from(used) * 100) / u128::from(budget);
-        let ms = if used_pct >= 85 {
-            MIN_IDLE_MS
-        } else if used_pct >= 75 {
-            moderate
-        } else {
-            base
+        let ms = match video_memory {
+            Some([budget, used, ..]) if budget > 0 => {
+                let used_pct = (u128::from(used) * 100) / u128::from(budget);
+                if used_pct >= 85 {
+                    MIN_IDLE_MS
+                } else if used_pct >= 75 {
+                    moderate
+                } else {
+                    base
+                }
+            }
+            _ => base,
         };
         return (SweepPolicy::IdleMs(ms), SweepReason::IdleByUse);
     }
-
-    let base = if idle_ms_override > 0 {
-        idle_ms_override.clamp(MIN_IDLE_MS, MAX_IDLE_MS)
+    if queue_refusing {
+        let base = if idle_ms_override > 0 {
+            idle_ms_override.clamp(MIN_IDLE_MS, MAX_IDLE_MS)
+        } else {
+            DEFAULT_HEADROOM_IDLE_MS
+        };
+        (SweepPolicy::IdleMs(base), SweepReason::QueueRefusing)
     } else {
-        DEFAULT_HEADROOM_IDLE_MS
-    };
-    let free_target = free_mb.min(MAX_FREE_MB) << 20;
-    let Some([budget, used, ..]) = video_memory else {
-        return (SweepPolicy::IdleMs(base), SweepReason::NoTelemetry);
-    };
-    if budget == 0 {
-        return (SweepPolicy::IdleMs(base), SweepReason::NoTelemetry);
+        (SweepPolicy::UnmappedOnly, SweepReason::QueueHasRoom)
     }
-    let raw_free = budget.saturating_sub(used);
-    let room_limit = (budget / 100).saturating_mul(room_percent.clamp(50, 97));
-    let room_free = room_limit.saturating_sub(used.saturating_add(reserved_bytes));
-    let effective_free = raw_free.min(room_free);
+}
 
-    if effective_free >= free_target {
-        (SweepPolicy::UnmappedOnly, SweepReason::Headroom)
-    } else if effective_free < free_target / 4 {
-        (SweepPolicy::IdleMs(MIN_IDLE_MS), SweepReason::NearlyFull)
-    } else {
-        (SweepPolicy::IdleMs(base), SweepReason::UnderLine)
-    }
+/// Whether the texture queue refuses slots, from its counters
+/// (`[no-room passes, refused slots]` since the start) and whether its last
+/// pass refused: that pass, or any refusal since the counters were last seen
+/// (`seen`, updated here).
+pub(crate) fn refusing_since(seen: &mut [u64; 2], now: [u64; 2], last_pass_refused: bool) -> bool {
+    let since = now[0] != seen[0] || now[1] != seen[1];
+    *seen = now;
+    last_pass_refused || since
+}
+
+/// [`refusing_since`] against the counters the last sweep saw.
+pub(crate) fn queue_refusing(now: [u64; 2], last_pass_refused: bool) -> bool {
+    static SEEN: std::sync::Mutex<[u64; 2]> = std::sync::Mutex::new([0, 0]);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    refusing_since(&mut seen, now, last_pass_refused)
 }
 
 /// Evaluates [`sweep_decision`] using the configured environment switches
 /// and notes it for the sweep line ([`last_decision`], [`REASONS`]).
-pub(crate) fn decide(
-    video_memory: Option<[u64; 4]>,
-    room_percent: u64,
-    reserved_bytes: u64,
-) -> SweepPolicy {
-    let (policy, reason) = sweep_decision(
-        video_memory,
-        room_percent,
-        reserved_bytes,
-        sweep_free_mb(),
-        vram_idle_ms_override(),
-    );
+pub(crate) fn decide(video_memory: Option<[u64; 4]>, queue_refusing: bool) -> SweepPolicy {
+    let (policy, reason) =
+        sweep_decision(video_memory, sweep_free_mb(), vram_idle_ms_override(), queue_refusing);
     note_decision(policy, reason);
     policy
 }
 
 /// Sweeps by the reason [`decide`] gave, since the start (index: `SweepReason as usize`).
-pub(crate) static REASONS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+pub(crate) static REASONS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// The last decision: idle ms (0: unmapped only) in the low 56 bits, the
 /// reason in the top 8 (`u64::MAX`: none yet).
 static LAST: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -275,7 +256,7 @@ pub(crate) fn decision_summary() -> String {
 }
 
 /// Telemetry counters since the start:
-/// - `[0]` sweeps that skipped idle-time eviction (headroom above threshold)
+/// - `[0]` sweeps that skipped idle-time eviction (unmapped only)
 /// - `[1]` sweeps that ran idle-time eviction
 /// - `[2]` filled host copies evicted as unmapped (`source_gone`)
 /// - `[3]` filled host copies evicted as idle
@@ -336,126 +317,94 @@ mod tests {
             Some([10_000 * MIB, 12_000 * MIB, 0, 0]),
         ];
         for vm in cases {
-            assert_eq!(
-                sweep_policy(vm, 90, 700 * MIB, 0, 0),
-                SweepPolicy::IdleMs(legacy_vram_idle_ms(vm))
-            );
+            // Unset: the queue's state is not looked at.
+            for refusing in [false, true] {
+                assert_eq!(
+                    sweep_decision(vm, 0, 0, refusing),
+                    (SweepPolicy::IdleMs(legacy_vram_idle_ms(vm)), SweepReason::Legacy)
+                );
+            }
         }
-    }
-
-    #[test]
-    fn headroom_gated_skips_idle_when_plenty_and_ramps_before_room_cutoff() {
-        // Mirrors RTX 5070 12 GiB DXGI budget (~9,982 MiB), room_percent=90 (~8,984 MiB),
-        // reserved=700 MiB (room cutoff ~8,284 MiB), free_mb=1024 MiB.
-        let budget = 9_982 * MIB;
-        let reserved = 700 * MIB;
-        let free_mb = 1024;
-        let idle = 30_000;
-
-        // 6,500 MiB used -> ~1,784 MiB room headroom >= 1,024 MiB -> skip idle eviction.
-        assert_eq!(
-            sweep_policy(Some([budget, 6_500 * MIB, 0, 0]), 90, reserved, free_mb, idle),
-            SweepPolicy::UnmappedOnly
-        );
-        // 7,400 MiB used -> ~884 MiB headroom (< 1,024) -> the base 30s idle.
-        assert_eq!(
-            sweep_decision(Some([budget, 7_400 * MIB, 0, 0]), 90, reserved, free_mb, idle),
-            (SweepPolicy::IdleMs(30_000), SweepReason::UnderLine)
-        );
-        // 7,900 MiB used -> ~384 MiB headroom (< 1,024, >= 256) -> still the base
-        // idle: no 5 s step (it kept the sweep on, briefs/openworld-black-20261129.md).
-        assert_eq!(
-            sweep_decision(Some([budget, 7_900 * MIB, 0, 0]), 90, reserved, free_mb, idle),
-            (SweepPolicy::IdleMs(30_000), SweepReason::UnderLine)
-        );
-        // 8,100 MiB used -> ~184 MiB headroom (< 256) -> aggressive 1s idle before room() fails.
-        assert_eq!(
-            sweep_decision(Some([budget, 8_100 * MIB, 0, 0]), 90, reserved, free_mb, idle),
-            (SweepPolicy::IdleMs(1_000), SweepReason::NearlyFull)
-        );
-        // 8,600 MiB used (86 % of the budget), room 94, no reservations: ~783 MiB of
-        // headroom under the room line -> the base idle; the share in use no
-        // longer forces 1 s.
-        assert_eq!(
-            sweep_decision(Some([budget, 8_600 * MIB, 0, 0]), 94, 0, free_mb, idle),
-            (SweepPolicy::IdleMs(30_000), SweepReason::UnderLine)
-        );
-        // No DXGI telemetry -> safe fallback to base idle timeout (never disable eviction blindly).
-        assert_eq!(
-            sweep_decision(None, 90, reserved, free_mb, idle),
-            (SweepPolicy::IdleMs(30_000), SweepReason::NoTelemetry)
-        );
-        // Default base when idle_ms_override == 0 is 30_000 ms.
-        assert_eq!(
-            sweep_policy(Some([budget, 7_400 * MIB, 0, 0]), 90, reserved, free_mb, 0),
-            SweepPolicy::IdleMs(DEFAULT_HEADROOM_IDLE_MS)
-        );
     }
 
     #[test]
     fn idle_override_without_free_mb_scales_under_pressure() {
         let budget = 10_000 * MIB;
-        assert_eq!(
-            sweep_policy(Some([budget, 5_000 * MIB, 0, 0]), 90, 0, 0, 20_000),
-            SweepPolicy::IdleMs(20_000)
-        );
-        assert_eq!(
-            sweep_policy(Some([budget, 7_600 * MIB, 0, 0]), 90, 0, 0, 20_000),
-            SweepPolicy::IdleMs(5_000)
-        );
-        assert_eq!(
-            sweep_policy(Some([budget, 8_600 * MIB, 0, 0]), 90, 0, 0, 20_000),
-            SweepPolicy::IdleMs(1_000)
-        );
+        for refusing in [false, true] {
+            assert_eq!(
+                sweep_policy(Some([budget, 5_000 * MIB, 0, 0]), 0, 20_000, refusing),
+                SweepPolicy::IdleMs(20_000)
+            );
+            assert_eq!(
+                sweep_policy(Some([budget, 7_600 * MIB, 0, 0]), 0, 20_000, refusing),
+                SweepPolicy::IdleMs(5_000)
+            );
+            assert_eq!(
+                sweep_policy(Some([budget, 8_600 * MIB, 0, 0]), 0, 20_000, refusing),
+                SweepPolicy::IdleMs(1_000)
+            );
+            assert_eq!(sweep_policy(None, 0, 20_000, refusing), SweepPolicy::IdleMs(20_000));
+        }
     }
 
     #[test]
-    fn headroom_alone_decides_at_room_94() {
-        // The play profile: 12 GiB card (~9,982 MiB budget), ROOM_PERCENT=94,
-        // SWEEP_FREE_MB=1024, VRAM_IDLE_MS=30000. Before, 75 % use (7,487 MiB)
-        // gave 5 s and 85 % (8,485 MiB) 1 s, whatever the headroom.
+    fn with_free_mb_the_queue_alone_decides() {
+        // The play profile: 12 GiB card (~9,982 MiB budget), SWEEP_FREE_MB=1024,
+        // VRAM_IDLE_MS=30000. The card's numbers play no part, whatever its use
+        // (fix 4: 1 s for 84 of 194 decisions with the queue at its line).
         let budget = 9_982 * MIB;
-        let (room, free_mb, idle) = (94, 1024, 30_000);
-        for (used, reserved, want) in [
-            // 76 % in use, 1.9 GiB under the room line: nothing idle goes.
-            (7_600, 0, (SweepPolicy::UnmappedOnly, SweepReason::Headroom)),
-            // 80 % in use, 1.3 GiB headroom: still over the line.
-            (8_000, 0, (SweepPolicy::UnmappedOnly, SweepReason::Headroom)),
-            // 84 % in use, 0.9 GiB headroom: the profile's 30 s idle, not 5 s.
-            (8_400, 0, (SweepPolicy::IdleMs(30_000), SweepReason::UnderLine)),
-            // 88 % in use, ~580 MiB headroom: 30 s, not 1 s.
-            (8_800, 0, (SweepPolicy::IdleMs(30_000), SweepReason::UnderLine)),
-            // 92 % in use, ~180 MiB headroom: 1 s before room() refuses.
-            (9_200, 0, (SweepPolicy::IdleMs(1_000), SweepReason::NearlyFull)),
-            // Reservations count against the room line (~280 MiB left).
-            (7_600, 1_500, (SweepPolicy::IdleMs(30_000), SweepReason::UnderLine)),
+        for vm in [
+            None,
+            Some([0, 0, 0, 0]),
+            Some([budget, 6_500 * MIB, 0, 0]),
+            Some([budget, 8_600 * MIB, 0, 0]),
+            Some([budget, 9_300 * MIB, 0, 0]),
+            Some([budget, 10_400 * MIB, 0, 0]),
         ] {
             assert_eq!(
-                sweep_decision(Some([budget, used * MIB, 0, 0]), room, reserved * MIB, free_mb, idle),
-                want,
-                "used {used} MiB, reserved {reserved} MiB"
+                sweep_decision(vm, 1024, 30_000, false),
+                (SweepPolicy::UnmappedOnly, SweepReason::QueueHasRoom)
             );
+            assert_eq!(
+                sweep_decision(vm, 1024, 30_000, true),
+                (SweepPolicy::IdleMs(30_000), SweepReason::QueueRefusing)
+            );
+            // Never 1 s: the base time, VRAM_IDLE_MS's own or 30 s.
+            assert_eq!(sweep_policy(vm, 1024, 0, true), SweepPolicy::IdleMs(DEFAULT_HEADROOM_IDLE_MS));
+            assert_eq!(sweep_policy(vm, 1024, 120_000, true), SweepPolicy::IdleMs(120_000));
+            assert_eq!(sweep_policy(vm, 1024, 2_000, true), SweepPolicy::IdleMs(2_000));
         }
-        // The idle time is VRAM_IDLE_MS's own, long or short.
-        assert_eq!(
-            sweep_policy(Some([budget, 8_800 * MIB, 0, 0]), room, 0, free_mb, 120_000),
-            SweepPolicy::IdleMs(120_000)
-        );
-        assert_eq!(
-            sweep_policy(Some([budget, 8_800 * MIB, 0, 0]), room, 0, free_mb, 2_000),
-            SweepPolicy::IdleMs(2_000)
-        );
+    }
+
+    #[test]
+    fn refusing_follows_the_last_pass_and_refusals_since_the_last_sweep() {
+        let mut seen = [0u64; 2];
+        // Nothing refused yet, the last pass had room.
+        assert!(!refusing_since(&mut seen, [0, 0], false));
+        // The last pass began without room (a no-room pass counted).
+        assert!(refusing_since(&mut seen, [1, 0], true));
+        // A second sweep before the next pass: still that pass's state.
+        assert!(refusing_since(&mut seen, [1, 0], true));
+        // The next pass had room and refused nothing: idle eviction stops.
+        assert!(!refusing_since(&mut seen, [1, 0], false));
+        // A pass that refused slots mid-way and a pass after it with room,
+        // both since the last sweep: the refusal still counts once.
+        assert!(refusing_since(&mut seen, [1, 40], false));
+        assert!(!refusing_since(&mut seen, [1, 40], false));
+        // A no-room pass since the last sweep counts even if the last pass had room.
+        assert!(refusing_since(&mut seen, [2, 40], false));
+        assert_eq!(seen, [2, 40]);
     }
 
     #[test]
     fn decisions_are_noted_for_the_sweep_line() {
-        note_decision(SweepPolicy::IdleMs(30_000), SweepReason::UnderLine);
-        assert_eq!(last_decision(), Some((Some(30_000), SweepReason::UnderLine)));
-        assert!(decision_summary().starts_with("last decision: idle 30000 ms (headroom under the line)"));
-        note_decision(SweepPolicy::UnmappedOnly, SweepReason::Headroom);
-        assert_eq!(last_decision(), Some((None, SweepReason::Headroom)));
+        note_decision(SweepPolicy::IdleMs(30_000), SweepReason::QueueRefusing);
+        assert_eq!(last_decision(), Some((Some(30_000), SweepReason::QueueRefusing)));
+        assert!(decision_summary().starts_with("last decision: idle 30000 ms (queue refusing: idle sweep)"));
+        note_decision(SweepPolicy::UnmappedOnly, SweepReason::QueueHasRoom);
+        assert_eq!(last_decision(), Some((None, SweepReason::QueueHasRoom)));
         let line = decision_summary();
-        assert!(line.contains("headroom over the line"), "{line}");
+        assert!(line.contains("queue has room: unmapped only"), "{line}");
         assert!(line.contains("by reason:"), "{line}");
     }
 }

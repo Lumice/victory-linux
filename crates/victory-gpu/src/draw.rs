@@ -632,6 +632,13 @@ pub(crate) static HEAP_TEXTURES_WAITING: AtomicU64 = AtomicU64::new(0);
 /// Passes that made no texture because the card had no room
 /// (`crate::resource::room`), for the memory line.
 pub(crate) static HEAP_TEXTURES_FULL: AtomicU64 = AtomicU64::new(0);
+/// Slots the texture queue refused for lack of room (held back or left due),
+/// since the start; and whether the last pass refused (no room when it began,
+/// or a slot refused during it). The idle sweep runs on these with
+/// `VICTORY_SWEEP_FREE_MB` (`crate::vram_sweep::queue_refusing`).
+pub(crate) static HEAP_TEXTURES_REFUSED: AtomicU64 = AtomicU64::new(0);
+pub(crate) static HEAP_TEXTURES_LAST_PASS_REFUSED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Frames after a whole upload of a texture picked by index at which its
 /// memory is looked at again, each counted from the look before.
@@ -2544,6 +2551,7 @@ impl State {
         // 192 MB and more, and one asking a pass let the queue run some
         // 400 MB past its line while the world loaded: run 193).
         let mut since_asked = 0u64;
+        HEAP_TEXTURES_LAST_PASS_REFUSED.store(!room, Ordering::Relaxed);
         if !room {
             HEAP_TEXTURES_FULL.fetch_add(1, Ordering::Relaxed);
             once!("textures picked by index: the card has no room for more; they wait");
@@ -2836,6 +2844,8 @@ impl State {
                     && heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle));
                 if !has_its_texture {
                     refused += 1;
+                    HEAP_TEXTURES_REFUSED.fetch_add(1, Ordering::Relaxed);
+                    HEAP_TEXTURES_LAST_PASS_REFUSED.store(true, Ordering::Relaxed);
                     if full_card_pass() {
                         // Held back for the frames of about four seconds
                         // (`most`), or until the card has room; the pass
