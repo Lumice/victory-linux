@@ -3889,7 +3889,11 @@ impl<'a> Lower<'a> {
             // Code reading other lanes needs the console's wave size and
             // lane order; so do lane masks read as numbers, and LDS shared
             // within one wave, where the console compiler leaves out barriers.
-            console_lanes = insts().any(|i| {
+            // (a folded program, `crate::fold`, is the console's lane layout throughout: one
+            // host wave of 32 per console wave, whatever cross-lane code it has; its only one
+            // may be a `v_permlane`, which the list below does not name)
+            console_lanes = FOLDED.get()
+                || insts().any(|i| {
                 let n = i.name();
                 n.starts_with("ds_swizzle")
                     || n.contains("permute")
