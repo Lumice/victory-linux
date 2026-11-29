@@ -53,14 +53,57 @@ const SCC: u8 = 253;
 /// VGPRs past the twins the rewrite uses itself.
 const TEMP_VGPRS: u16 = 2;
 
-/// Whether console wave64 compute programs that a 32-lane host cannot run in
-/// another exact form are folded: off unless `VICTORY_WAVE_FOLDED=1` (upstream
-/// VIctory-NVIDIA has it on by default; here it is opt-in until trials on
-/// NVIDIA/Proton confirm it). Part of the translation: `build.rs` lists the
-/// switch in `VICTORY_SHADER_SWITCHES`, so the shader cache keys on it.
+/// Where in the order of wave64 forms (`emit/mod.rs` `emit_forms`) a console wave64
+/// compute program that a 32-lane host cannot run as it is gets folded
+/// (`VICTORY_WAVE_FOLDED`). Part of the translation: `build.rs` lists the switch in
+/// `VICTORY_SHADER_SWITCHES`, so the shader cache keys on its value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Order {
+    /// Unset or any other value: never folded (opt-in here).
+    Off,
+    /// `=1`: folded before every other form.
+    First,
+    /// `=late` (VIctory-NVIDIA `05d1c564`, with `5c262d7b` turning folding-first off for
+    /// its card time): the plain retries (without early-outs, without skips) and the exact
+    /// local-waves idiom first, which cost less card time than the folded program; folded
+    /// before every form that costs group barriers (deep skips, wave-wide branches), the
+    /// paired form (which races on LDS around its barriers) and the approximate forms, and
+    /// before the paired form a program no form takes ends with.
+    /// `VICTORY_WAVE_FOLDED_FIRST=<text>,...` folds containers holding one of the texts
+    /// first all the same.
+    Late,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`order`], for its thread only.
+    pub(crate) static TEST_ORDER: std::cell::Cell<Option<Order>> = const { std::cell::Cell::new(None) };
+}
+
+/// [`Order`] from `VICTORY_WAVE_FOLDED`.
+pub fn order() -> Order {
+    #[cfg(test)]
+    if let Some(order) = TEST_ORDER.get() {
+        return order;
+    }
+    static ORDER: std::sync::OnceLock<Order> = std::sync::OnceLock::new();
+    *ORDER.get_or_init(|| match std::env::var_os("VICTORY_WAVE_FOLDED") {
+        Some(v) if v == "1" => Order::First,
+        Some(v) if v == "late" => Order::Late,
+        _ => Order::Off,
+    })
+}
+
+/// Whether console wave64 compute programs are folded before every other form
+/// (`VICTORY_WAVE_FOLDED=1`).
 pub fn enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_FOLDED").is_some_and(|v| v == "1"))
+    order() == Order::First
+}
+
+/// Whether they are folded after the plain retries and the exact local-waves idiom
+/// (`VICTORY_WAVE_FOLDED=late`, [`Order::Late`]).
+pub fn late() -> bool {
+    order() == Order::Late
 }
 
 /// Which console half a copy of a vector instruction runs for.

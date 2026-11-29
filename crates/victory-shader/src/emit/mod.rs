@@ -1670,6 +1670,24 @@ fn fold_named(c: &Container) -> bool {
     only.as_ref().is_none_or(holds) && !skip.as_ref().is_some_and(holds)
 }
 
+/// With `VICTORY_WAVE_FOLDED=late` ([`crate::fold::Order::Late`]), whether `c` is folded
+/// first all the same: `VICTORY_WAVE_FOLDED_FIRST=<text>,...` names the containers (by a
+/// text they hold, as [`fold_named`]). `CS_HairTileClassify` is one: a plain retry takes it,
+/// and it moved to the folded form in the run that cleared the hair mosaic.
+fn fold_first_named(c: &Container) -> bool {
+    static FIRST: std::sync::OnceLock<Vec<Vec<u8>>> = std::sync::OnceLock::new();
+    let first = FIRST.get_or_init(|| {
+        std::env::var("VICTORY_WAVE_FOLDED_FIRST")
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(|t| t.as_bytes().to_vec())
+            .collect()
+    });
+    first.iter().any(|t| c.parts.iter().any(|p| p.data.windows(t.len()).any(|w| w == t.as_slice())))
+}
+
 /// `native` (a console wave64 compute program) folded for a host of 32-lane waves
 /// ([`crate::fold`], VIctory-NVIDIA `8f0a0c24`): the wave32 program the rewrite makes, through
 /// every stage as any wave32 program goes (its own retries included). The descriptor-load
@@ -1811,12 +1829,27 @@ fn emit_any(
         Ok((_, wave)) => *wave == Some(64),
         Err(e) => matches!(e, ShaderError::Unsupported { .. }),
     };
-    if refused
-        && native.stage == HwStage::Cs
-        && native.wave64
-        && lower::host_max_wave() == 32
-        && pairs_on()
-    {
+    let wave64_on_32 = native.stage == HwStage::Cs && native.wave64 && lower::host_max_wave() == 32;
+    // With `VICTORY_WAVE_FOLDED=late`, folded before that paired form (VIctory-NVIDIA
+    // `05d1c564` folds such a program as a last resort): the paired form races on LDS
+    // around its barriers (the hair mosaic), the folded one is exact.
+    if refused && wave64_on_32 && crate::fold::late() && fold_named(c) {
+        let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
+        match folded(c, native, why) {
+            Ok(shader) => {
+                if why {
+                    eprintln!("WAVE64-RETRY folded (last resort): wave Some(32)");
+                }
+                return Ok(shader);
+            }
+            Err(e) => {
+                if why {
+                    eprintln!("WAVE64-RETRY folded (last resort): {e}");
+                }
+            }
+        }
+    }
+    if refused && wave64_on_32 && pairs_on() {
         let again = paired(c, native, p, io, res);
         if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
             match &again {
@@ -1904,21 +1937,30 @@ fn emit_forms(
         let done = |r: &Result<(HostShader, Option<u32>), ShaderError>| matches!(r, Ok((_, wave)) if *wave != Some(64));
         // Two console lanes per host lane (`crate::fold`, VIctory-NVIDIA `8f0a0c24`), exact
         // wherever the rewrite covers the program, before every other form
-        // (`VICTORY_WAVE_FOLDED=1`; off by default here).
-        if crate::fold::enabled() && fold_named(c) {
+        // (`VICTORY_WAVE_FOLDED=1`; off by default here). With `=late` only the containers
+        // `VICTORY_WAVE_FOLDED_FIRST` names; the others below (`fold_late`).
+        let fold_now = |what: &str| -> Option<(HostShader, Option<u32>)> {
             match folded(c, native, why) {
                 Ok(shader) => {
                     if why {
-                        eprintln!("WAVE64-RETRY folded: wave Some(32)");
+                        eprintln!("WAVE64-RETRY {what}: wave Some(32)");
                     }
-                    return Ok((shader, Some(32)));
+                    Some((shader, Some(32)))
                 }
                 Err(e) => {
                     if why {
-                        eprintln!("WAVE64-RETRY folded: {e}");
+                        eprintln!("WAVE64-RETRY {what}: {e}");
                     }
+                    None
                 }
             }
+        };
+        let fold_late = crate::fold::late() && fold_named(c);
+        if (crate::fold::enabled() || fold_late && fold_first_named(c))
+            && fold_named(c)
+            && let Some(r) = fold_now("folded")
+        {
+            return Ok(r);
         }
         // Each host wave as a wave of its own (`lower::with_local_waves`),
         // for programs still stopped where not every lane runs.
@@ -2023,6 +2065,15 @@ fn emit_forms(
         // form; no barriers), then the other exact forms; then approximate
         for exact in [true, false] {
             if !exact {
+                // `VICTORY_WAVE_FOLDED=late` (VIctory-NVIDIA `05d1c564`): what the plain
+                // retries and the exact local-waves idiom above did not take is folded here,
+                // before the forms that cost group barriers (deep skips, wave-wide branches),
+                // the paired form and the approximate ones. Folded programs cost card time
+                // (VIctory-NVIDIA `5c262d7b` turned folding first off for it); with folding off
+                // those forms flickered foliage there and raced on LDS here (the hair mosaic).
+                if fold_late && let Some(r) = fold_now("folded (before deep skips)") {
+                    return Ok(r);
+                }
                 // Before anything approximate, the exact forms that cost group barriers.
                 // Every skip left out that the code after it cannot see
                 // ([`ir::without_skips`], `deep`): most of the body is then code every

@@ -1105,17 +1105,8 @@ fn paired_lanes_or_a_wave_inside_a_lane_branch() {
     eprintln!("ran on the hardware device: the OR of both halves in every case");
 }
 
-/// One console wave of 64 threads, thread t holding the bit `1 << (t >> 1)`: the threads below
-/// s0 OR theirs over the wave inside `if (t < s0) { ... }` ([`super::wave::WAVE_OR_V7_TO_S7`]
-/// into s7, which holds 0x77 before), and every thread stores s7 after the branch: the wave's
-/// OR, or 0x77 when no thread took the branch and the wave skipped it. A wave-wide value used
-/// past a per-lane branch, as the title's tile classification and light clustering programs
-/// use theirs: no form in two host waves takes it (they would meet inside the branch, and the
-/// skip cannot be left out: s7 would no longer keep 0x77), and the approximate form, each host
-/// wave a wave of its own, gives each half its own OR, 0x77 to the upper half while s0 <= 32.
-/// The title's 39 such programs ran approximate; [`super::emit`] now gives the paired form.
-#[test]
-fn a_wave_value_used_past_a_lane_branch_takes_the_paired_form_not_an_approximate_one() {
+/// The program of [`a_wave_value_used_past_a_lane_branch_takes_the_paired_form_not_an_approximate_one`].
+fn wave_value_past_a_lane_branch() -> NativeProgram {
     let mut w = vec![
         sop1(0x03, 7, LIT), // s_mov_b32 s7, 0x77
         0x77,
@@ -1132,7 +1123,21 @@ fn a_wave_value_used_past_a_lane_branch_takes_the_paired_form_not_an_approximate
         vop1(0x01, 8, 7),     // v_mov_b32 v8, s7
     ]);
     w.extend(stores([8, 7, 6, 0]));
-    let native = native_with(&w, true, 64, 0);
+    native_with(&w, true, 64, 0)
+}
+
+/// One console wave of 64 threads, thread t holding the bit `1 << (t >> 1)`: the threads below
+/// s0 OR theirs over the wave inside `if (t < s0) { ... }` ([`super::wave::WAVE_OR_V7_TO_S7`]
+/// into s7, which holds 0x77 before), and every thread stores s7 after the branch: the wave's
+/// OR, or 0x77 when no thread took the branch and the wave skipped it. A wave-wide value used
+/// past a per-lane branch, as the title's tile classification and light clustering programs
+/// use theirs: no form in two host waves takes it (they would meet inside the branch, and the
+/// skip cannot be left out: s7 would no longer keep 0x77), and the approximate form, each host
+/// wave a wave of its own, gives each half its own OR, 0x77 to the upper half while s0 <= 32.
+/// The title's 39 such programs ran approximate; [`super::emit`] now gives the paired form.
+#[test]
+fn a_wave_value_used_past_a_lane_branch_takes_the_paired_form_not_an_approximate_one() {
+    let native = wave_value_past_a_lane_branch();
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
     let st = structure::structure(&p).expect("structure");
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
@@ -1172,6 +1177,47 @@ fn a_wave_value_used_past_a_lane_branch_takes_the_paired_form_not_an_approximate
     assert_eq!((want(10)[0], want(10)[4 * 40]), (0x1F, 0x1F));
     assert_eq!((halves[0], halves[4 * 40]), (0x1F, 0x77), "the approximate form's lanes 0 and 40");
     eprintln!("ran on the hardware device: the wave's OR past the branch in every lane, not each half's");
+}
+
+/// With `VICTORY_WAVE_FOLDED=late` ([`crate::fold::Order::Late`]) the same program is folded,
+/// not paired: no plain retry or exact local-waves idiom takes it, and the folded form comes
+/// before the paired one (which races on LDS around its barriers, the hair mosaic). On the
+/// card it gives the console's OR past the branch in every lane.
+#[test]
+fn late_folding_takes_a_program_before_the_paired_form() {
+    let native = wave_value_past_a_lane_branch();
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let bytes = crate::dxbc::build(&[]);
+    let c = super::Container::parse(&bytes).expect("container");
+    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    let pairs = super::paired(&c, &native, &p, &io, &res);
+    let order = crate::fold::TEST_ORDER.replace(Some(crate::fold::Order::Late));
+    let chosen = super::emit(&c, &native, &p, &st, &io, &res);
+    let folded = super::folded(&c, &native, false);
+    crate::fold::TEST_ORDER.set(order);
+    lower::TEST_HOST_WAVE.set(was);
+    let (chosen, folded) = (chosen.expect("emit"), folded.expect("the folded form"));
+    let (pairs, _) = pairs.expect("the paired form");
+    assert!(chosen.dxil == folded.dxil, "emit's choice with late folding is not the folded form");
+    assert!(chosen.dxil != pairs.dxil, "late folding still gives the paired form");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = chosen.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    let want = |s0: u32| -> Vec<u32> {
+        let or = (0..64u32).filter(|&t| t < s0).fold(0u32, |m, t| m | 1 << (t >> 1));
+        let s7 = if s0 == 0 { 0x77 } else { or };
+        (0..64u32).flat_map(|t| [s7, 1 << (t >> 1), t >> 1, t]).collect()
+    };
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for s0 in [64u32, 40, 33, 32, 10, 1, 0] {
+        let Some(got) = run_paired(&chosen, [s0, 0, 0, 0], 256) else { return };
+        same_as_console(&got, &want(s0));
+    }
+    eprintln!("ran on the hardware device: late folding, the wave's OR past the branch in every lane");
 }
 
 /// [`half_sum_program`] in the paired form: each half's tree over its 32 lanes, then the two
