@@ -5263,6 +5263,14 @@ fn late_line(frames: f64) {
                 p[10],
             );
         }
+        if crate::watch::journal_split() {
+            let [views, shared, told] = crate::watch::split_stats().map(|n| n as f64 / frames);
+            tracing::info!(
+                "the journal per frame (VICTORY_JOURNAL_SPLIT=1): {views:.0} view ranges asked ahead at submissions' \
+                 starts, {shared:.0} askings answered under the shared lock, {told:.0} writes told while view memory \
+                 stood asked (their ranges asked again)"
+            );
+        }
         if crate::shadow::compare_times() {
             tracing::info!(
                 "the refresh step's time per frame, by kind and thread (VICTORY_REFRESH_COMPARE_TIMES=1; ms/calls){}",

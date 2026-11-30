@@ -75,17 +75,37 @@ struct Journal {
     /// other ahead asking is made, and `ahead` stays, until
     /// [`ask_once_end`].
     kept: bool,
+    /// With [`journal_split`]: view memory asked about at the submission's
+    /// start ([`ask_once`]), page ranges the guards answered for: `writes`
+    /// answers a range inside one from the journal, under the shared lock,
+    /// while nothing changed the mappings (`views_seq`: the remap and
+    /// mapping-event numbers then) and no write we were told of
+    /// (`told`, byte ranges; `told_full` when it had no room) lies in it.
+    views_ahead: Vec<(usize, usize)>,
+    views_seq: (u64, u64),
+    told: Vec<(usize, usize)>,
+    told_full: bool,
 }
 
-static JOURNAL: Mutex<Journal> = Mutex::new(Journal {
-    asked: 0,
-    written: BTreeMap::new(),
-    parts: BTreeMap::new(),
-    found: Vec::new(),
-    ahead: Vec::new(),
-    ahead_asked: 0,
-    kept: false,
-});
+static JOURNAL: std::sync::RwLock<Journal> = std::sync::RwLock::new(Journal::new());
+
+impl Journal {
+    const fn new() -> Journal {
+        Journal {
+            asked: 0,
+            written: BTreeMap::new(),
+            parts: BTreeMap::new(),
+            found: Vec::new(),
+            ahead: Vec::new(),
+            ahead_asked: 0,
+            kept: false,
+            views_ahead: Vec::new(),
+            views_seq: (0, 0),
+            told: Vec::new(),
+            told_full: false,
+        }
+    }
+}
 
 /// The 4 KiB parts of a page ([`KERNEL_PAGE`]).
 const PARTS: usize = PAGE / KERNEL_PAGE;
@@ -180,7 +200,11 @@ pub(crate) fn parts_written(pages: &[(usize, u64)]) -> Vec<u16> {
     if !parts_on() {
         return vec![WHOLE; pages.len()];
     }
-    let j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+    if journal_split() {
+        let j = JOURNAL.read().unwrap_or_else(|e| e.into_inner());
+        return pages.iter().map(|&(page, taken)| parts_since_in(&j.parts, page, taken)).collect();
+    }
+    let j = JOURNAL.write().unwrap_or_else(|e| e.into_inner());
     pages.iter().map(|&(page, taken)| parts_since_in(&j.parts, page, taken)).collect()
 }
 
@@ -312,7 +336,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     let mut spare_found = prepare_found(max_run_pages.saturating_mul(PAGE / KERNEL_PAGE));
     let mut spare_ahead = prepare_ahead(pieces.len());
     {
-        let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+        let mut j = JOURNAL.write().unwrap_or_else(|e| e.into_inner());
         let j = &mut *j;
         // The submission's one asking stands ([`ask_once`]): what it does not
         // hold is left to `writes`.
@@ -377,7 +401,7 @@ pub(crate) fn slow_asks() -> [u64; 3] {
 
 /// The submission's refreshes are done: `writes` asks the kernel again.
 pub(crate) fn ask_ahead_done() {
-    let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut j = JOURNAL.write().unwrap_or_else(|e| e.into_inner());
     if !j.kept {
         j.ahead.clear();
     }
@@ -446,7 +470,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     let mut spare_found = prepare_found(max_pages.saturating_mul(PAGE / KERNEL_PAGE));
     let mut spare_ahead = prepare_ahead(singles.len().saturating_mul(2));
     {
-        let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+        let mut j = JOURNAL.write().unwrap_or_else(|e| e.into_inner());
         let j = &mut *j;
         ensure_found(j, max_pages.saturating_mul(PAGE / KERNEL_PAGE), &mut spare_found);
         ensure_ahead(j, j.ahead.len().saturating_add(singles.len()), &mut spare_ahead);
@@ -472,24 +496,190 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     }
     drop(spare_found);
     drop(spare_ahead);
+    if journal_split() {
+        views_ahead(ranges);
+    }
+}
+
+/// Whether the journal answers a submission's askings about view memory
+/// from one asking at its start, under a shared lock
+/// (`VICTORY_JOURNAL_SPLIT=1`; off by default: every asking about view
+/// memory asks the guards, holding the journal alone, as before).
+///
+/// ge-meeyao-refreshpre3-dry-r1: the refreshes asked about view memory
+/// some 2,500 times a frame, each holding the one journal lock for 4-7 µs
+/// while the guards answered (`guard_into`; the kernel's write watch was
+/// asked 6 times a frame). The submitting thread waited 10.4 ms a frame for
+/// that lock and the wide threads 30.8 ms; the title's threads waited 15 ms
+/// for the guards' lock the askings took inside it. With the switch the
+/// submission's view memory is asked about once, at its start, as
+/// `VICTORY_ASK_ONCE` already does for write-watched memory, and the
+/// refreshes read the answer side by side.
+pub(crate) fn journal_split() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_JOURNAL_SPLIT").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!(
+                "view memory is asked about once per submission and the journal answers under a shared lock (VICTORY_JOURNAL_SPLIT=1)"
+            );
+        }
+        on
+    })
+}
+
+/// The mapping numbers a views-ahead answer stands on.
+fn views_seq_now() -> (u64, u64) {
+    (REMAP_SEQ.load(std::sync::atomic::Ordering::SeqCst), mapping_seq())
+}
+
+/// With [`journal_split`], at the submission's start (after [`ask_once`]'s
+/// asking of write-watched memory): the view memory of `ranges`, joined
+/// where it touches, is asked about range by range as `writes` asks (the
+/// guards drain and guard again, the pages are noted), and the ranges the
+/// guards answered stand for the submission: later askings inside one are
+/// answered from the journal ([`views_answer`]). The standing asking moves
+/// past them, so a copy taken at it has every page noted by them.
+fn views_ahead(ranges: &[(usize, usize)]) {
+    let known_views = known_views_on();
+    let mut views: Vec<(usize, usize)> = ranges
+        .iter()
+        .filter(|&&(start, end)| start < end && if known_views { known_view_range(start, end) } else { known_view(start) })
+        .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
+        .collect();
+    if views.is_empty() {
+        return;
+    }
+    views.sort_unstable();
+    let mut joined: Vec<(usize, usize)> = Vec::with_capacity(views.len());
+    for (a, b) in views {
+        match joined.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => joined.push((a, b)),
+        }
+    }
+    // Before the guards are asked: a mapping changed after this makes the
+    // answers not stand.
+    let seq = views_seq_now();
+    let mut answered: Vec<(usize, usize)> = Vec::with_capacity(joined.len());
+    let mut scratch: Vec<(usize, u64)> = Vec::new();
+    for &(first, last) in &joined {
+        let result = writes_into_with_detail(first * PAGE, last * PAGE, true, known_views, &mut scratch, None);
+        if matches!(result, WriteWatchResult::Watched { .. }) {
+            answered.push((first, last));
+        }
+    }
+    let mut told = Vec::with_capacity(4096);
+    {
+        let mut j = JOURNAL.write().unwrap_or_else(|e| e.into_inner());
+        let j = &mut *j;
+        // Every note of these askings is at or before `asked`.
+        j.ahead_asked = j.asked;
+        std::mem::swap(&mut j.views_ahead, &mut answered);
+        j.views_seq = seq;
+        std::mem::swap(&mut j.told, &mut told);
+        j.told.clear();
+        j.told_full = false;
+        j.kept = !j.ahead.is_empty() || !j.views_ahead.is_empty();
+        JOURNAL_KEPT.store(j.kept, std::sync::atomic::Ordering::Release);
+    }
+    SPLIT_STATS[0].fetch_add(joined.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    drop(told);
+    drop(answered);
+}
+
+/// With [`journal_split`]: the answer to an asking about pages
+/// `[first, last)` from the journal under its shared lock, if the
+/// submission's asking stands for them: write-watched memory asked ahead
+/// (as `writes` answers it holding the lock alone), or view memory asked
+/// ahead while no mapping changed and no told write lies in it. The pages'
+/// notes go into `written`; the asking's number is returned.
+fn shared_answer(first: usize, last: usize, written: &mut Vec<(usize, u64)>) -> Option<u64> {
+    if CHANGED_ANY.load(std::sync::atomic::Ordering::Acquire) {
+        return None;
+    }
+    shared_answer_in(&JOURNAL, first, last, written, views_seq_now)
+}
+
+/// [`shared_answer`] of `journal`, with the mapping numbers from `seq`
+/// (read under the lock, after the journal's state).
+fn shared_answer_in(
+    journal: &std::sync::RwLock<Journal>,
+    first: usize,
+    last: usize,
+    written: &mut Vec<(usize, u64)>,
+    seq: impl Fn() -> (u64, u64),
+) -> Option<u64> {
+    let j = journal.read().unwrap_or_else(|e| e.into_inner());
+    let inside = |r: &[(usize, usize)]| r.iter().any(|&(a, b)| a <= first && last <= b);
+    let by_views = || {
+        !j.told_full
+            && j.views_seq == seq()
+            && inside(&j.views_ahead)
+            && !j.told.iter().any(|&(a, b)| a < last * PAGE && b > first * PAGE)
+    };
+    if !(inside(&j.ahead) || by_views()) {
+        return None;
+    }
+    written.extend(j.written.range(first..last).map(|(&p, &w)| (p, w)));
+    Some(j.ahead_asked)
+}
+
+/// With [`journal_split`] and view memory asked ahead: title memory
+/// `[at, at + len)` is about to be written by us or by the runtime's
+/// kernel (not by a title store, which faults): askings about it are no
+/// longer answered from the submission's start, but by the guards, as
+/// without the switch. Never from the fault handler.
+fn told(at: usize, len: usize) {
+    if !journal_split() || !JOURNAL_KEPT.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    told_in(&JOURNAL, at, len);
+}
+
+/// [`told`] into `journal`: when it returns, no shared answer covers
+/// `[at, at + len)` until the next views-ahead asking.
+fn told_in(journal: &std::sync::RwLock<Journal>, at: usize, len: usize) {
+    let mut j = journal.write().unwrap_or_else(|e| e.into_inner());
+    if j.views_ahead.is_empty() {
+        return;
+    }
+    if j.told.len() < j.told.capacity() {
+        j.told.push((at, at.saturating_add(len)));
+    } else {
+        j.told_full = true;
+    }
+    SPLIT_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Since the last frame line: view ranges asked ahead, askings answered
+/// under the shared lock, writes told while view memory was asked ahead.
+pub(crate) static SPLIT_STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// [`SPLIT_STATS`], taken.
+pub(crate) fn split_stats() -> [u64; 3] {
+    std::array::from_fn(|i| SPLIT_STATS[i].swap(0, std::sync::atomic::Ordering::Relaxed))
 }
 
 /// The submission's one asking stands no longer: its refreshes are done,
 /// or title memory was written in a way the journal was not told.
 pub(crate) fn ask_once_end() {
-    let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut j = JOURNAL.write().unwrap_or_else(|e| e.into_inner());
     if j.kept {
         j.kept = false;
         JOURNAL_KEPT.store(false, std::sync::atomic::Ordering::Release);
         j.ahead.clear();
     }
+    j.views_ahead.clear();
+    j.told.clear();
+    j.told_full = false;
 }
 
 /// We wrote title memory `[at, at + len)` while a submission's one asking
 /// stands (the title's buffer copies, done at submission): its pages count
 /// as written after that asking, so the refreshes that follow copy them.
 pub(crate) fn wrote(at: usize, len: usize) {
-    let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut j = JOURNAL.write().unwrap_or_else(|e| e.into_inner());
     if !j.kept || len == 0 {
         return;
     }
@@ -528,7 +718,7 @@ pub(crate) fn wrote(at: usize, len: usize) {
 /// `others` (they show the same physical page); [`WHOLE`] notes it all.
 pub(crate) fn wrote_own(page: usize, others: &[usize], parts: u16) -> (u64, u64) {
     let these = own_note(own_part_notes(), parts_on(), parts);
-    let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut j = JOURNAL.write().unwrap_or_else(|e| e.into_inner());
     let j = &mut *j;
     j.asked += 1;
     let now = j.asked;
@@ -659,7 +849,7 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let mut out = Vec::with_capacity(last.saturating_sub(first));
     let asked = {
-        let j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+        let j = JOURNAL.write().unwrap_or_else(|e| e.into_inner());
         if !j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
             return None;
         }
@@ -825,6 +1015,14 @@ fn writes_into_with_detail(
     // Pre-reserve all buffers and drain `CHANGED` BEFORE taking `JOURNAL`/`GUARDS`
     // so neither lock path needs to grow or free `Vec`s on `ProcessHeap`.
     written.reserve(page_count);
+    if journal_split() && JOURNAL_KEPT.load(std::sync::atomic::Ordering::Acquire) {
+        let shared = crate::reftime::span(crate::reftime::T::JournalShared);
+        if let Some(now) = shared_answer(first, last, written) {
+            SPLIT_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return WriteWatchResult::Watched { now, split_rescued: false };
+        }
+        drop(shared);
+    }
     let needed_found = page_count.saturating_mul(PAGE / KERNEL_PAGE);
     let mut spare_found = prepare_found(needed_found);
     let mut guard_out = if guarded {
@@ -846,7 +1044,7 @@ fn writes_into_with_detail(
 
     let result = {
         let waiting = crate::reftime::span(crate::reftime::T::JournalWait);
-        let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+        let mut j = JOURNAL.write().unwrap_or_else(|e| e.into_inner());
         drop(waiting);
         let _held = crate::reftime::span(crate::reftime::T::JournalHeld);
         let j = &mut *j;
@@ -2743,6 +2941,7 @@ pub(crate) fn writing_ours(at: usize, len: usize) {
     if !part_notes() {
         return writing(at, len);
     }
+    told(at, len);
     parts_room();
     open_parts(&mut guards(), at, at.saturating_add(len));
     crate::descriptor::host::remapped(at, len);
@@ -2752,6 +2951,7 @@ pub(crate) fn writing_ours(at: usize, len: usize) {
 /// `[at, at + len)`: opens its guarded blocks whole. Our own writes, whose
 /// bytes are exactly these, go through [`writing_ours`].
 pub fn writing(at: usize, len: usize) {
+    told(at, len);
     // The length is the title's (`fread`'s size times count, saturated).
     open(&mut guards(), at, at.saturating_add(len));
     // A placed texture there changes with no descriptor written.
@@ -3555,6 +3755,112 @@ mod tests {
     /// and the parts cover its bytes; the journal then gives another copy
     /// that took the page after the last write just those parts, and one
     /// that took it before every part.
+    /// A journal with view pages `[100, 200)` asked ahead at asking 7,
+    /// page 150 noted at 6 and room for told writes.
+    fn views_journal() -> std::sync::RwLock<Journal> {
+        let mut j = Journal::new();
+        j.asked = 7;
+        j.ahead_asked = 7;
+        j.kept = true;
+        j.views_ahead = vec![(100, 200)];
+        j.views_seq = (3, 4);
+        j.told = Vec::with_capacity(4);
+        j.written.insert(150, 6);
+        std::sync::RwLock::new(j)
+    }
+
+    /// Answered from the submission's start only inside the ranges asked
+    /// ahead, with the mapping numbers unchanged and no told write in the
+    /// range; the answer is the standing asking and the pages' notes.
+    #[test]
+    fn view_askings_are_answered_only_while_they_stand() {
+        let j = views_journal();
+        let seq = || (3, 4);
+        let mut w = Vec::new();
+        assert_eq!(shared_answer_in(&j, 140, 160, &mut w, seq), Some(7));
+        assert_eq!(w, [(150, 6)]);
+        w.clear();
+        assert_eq!(shared_answer_in(&j, 90, 120, &mut w, seq), None, "partly outside");
+        assert_eq!(shared_answer_in(&j, 140, 160, &mut w, || (3, 5)), None, "a mapping changed");
+        assert_eq!(shared_answer_in(&j, 140, 160, &mut w, || (4, 4)), None, "a remap");
+        told_in(&j, 155 * PAGE + 10, 20);
+        assert_eq!(shared_answer_in(&j, 140, 160, &mut w, seq), None, "a told write inside");
+        assert_eq!(shared_answer_in(&j, 160, 170, &mut w, seq), Some(7), "beside it");
+        assert_eq!(shared_answer_in(&j, 156, 170, &mut w, seq), Some(7), "the told write's page ends at 156");
+        // Out of room: nothing is answered from the start any more.
+        for k in 0..4 {
+            told_in(&j, (180 + k) * PAGE, 1);
+        }
+        assert!(j.read().unwrap().told_full);
+        assert_eq!(shared_answer_in(&j, 160, 170, &mut w, seq), None);
+        // Write-watched memory asked ahead is answered as before.
+        let mut k = Journal::new();
+        k.ahead = vec![(10, 20)];
+        k.ahead_asked = 9;
+        let k = std::sync::RwLock::new(k);
+        assert_eq!(shared_answer_in(&k, 12, 14, &mut w, seq), Some(9));
+    }
+
+    /// Many readers and a writer that tells of writes: once `told_in` has
+    /// returned for a range, no reader gets a shared answer for it; and
+    /// notes made under the exclusive lock are seen by every later reader.
+    #[test]
+    fn a_told_write_is_never_answered_around() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let mut j = Journal::new();
+        j.asked = 7;
+        j.ahead_asked = 7;
+        j.kept = true;
+        j.views_ahead = vec![(0, 4096)];
+        j.views_seq = (1, 1);
+        j.told = Vec::with_capacity(8192);
+        let j = Arc::new(std::sync::RwLock::new(j));
+        let told: Arc<Vec<AtomicBool>> = Arc::new((0..4096).map(|_| AtomicBool::new(false)).collect());
+        let noted = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut readers = Vec::new();
+        for r in 0..4 {
+            let (j, told, noted, stop) = (j.clone(), told.clone(), noted.clone(), stop.clone());
+            readers.push(std::thread::spawn(move || {
+                let mut w = Vec::new();
+                let mut n = r;
+                while !stop.load(Ordering::Relaxed) {
+                    let page = (n * 7919) % 4096;
+                    n += 1;
+                    let was_told = told[page].load(Ordering::Acquire);
+                    let notes_before = noted.load(Ordering::Acquire);
+                    w.clear();
+                    let answer = shared_answer_in(&j, page, page + 1, &mut w, || (1, 1));
+                    if was_told {
+                        assert_eq!(answer, None, "page {page} answered after its write was told");
+                    }
+                    if answer.is_some() && page < notes_before {
+                        assert_eq!(w, [(page, 8)], "a note made before is seen");
+                    }
+                }
+            }));
+        }
+        for page in 0..4096usize {
+            if page % 2 == 0 {
+                // A note under the exclusive lock, as an asking makes it.
+                j.write().unwrap().written.insert(page, 8);
+            }
+            if page % 3 == 0 {
+                told_in(&j, page * PAGE + 5, 1);
+                told[page].store(true, Ordering::Release);
+            }
+            if page % 2 == 1 {
+                j.write().unwrap().written.insert(page, 8);
+            }
+            noted.store(page + 1, Ordering::Release);
+        }
+        stop.store(true, Ordering::Relaxed);
+        for r in readers {
+            r.join().unwrap();
+        }
+    }
+
     #[test]
     fn own_view_writes_are_noted_by_their_parts() {
         let page = 0x7_1234usize;
@@ -4737,6 +5043,7 @@ mod parts_tests {
             ahead: Vec::new(),
             ahead_asked: 0,
             kept: false,
+            ..Journal::new()
         };
         j.note_found(4, 9);
         assert_eq!(j.written.iter().map(|(&p, &w)| (p, w)).collect::<Vec<_>>(), [(3, 9), (4, 9), (6, 9)]);

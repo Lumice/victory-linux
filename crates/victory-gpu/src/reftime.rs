@@ -23,6 +23,9 @@ pub(crate) enum T {
     /// Holding the journal's lock in an asking (all of the asking's work
     /// is done holding it: kernel askings, guards).
     JournalHeld,
+    /// An asking tried under the journal's shared lock
+    /// (`VICTORY_JOURNAL_SPLIT=1`), answered or not.
+    JournalShared,
     /// The kernel's write watch (`GetWriteWatch`), each call.
     Gww,
     /// The guards' part of an asking (`guard_into`), whole.
@@ -78,6 +81,7 @@ const NAMES: [&str; KINDS] = [
     "asking",
     "journal wait",
     "journal held",
+    "journal shared",
     "GetWriteWatch",
     "guards",
     "guards wait",
