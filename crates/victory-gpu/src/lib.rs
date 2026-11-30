@@ -53,6 +53,8 @@ mod guard_reentry;
 #[cfg(windows)]
 mod heap_worker;
 #[cfg(windows)]
+mod external;
+#[cfg(windows)]
 mod host;
 #[cfg(windows)]
 mod over;
@@ -99,6 +101,8 @@ mod sampler;
 mod segment_hazard;
 #[cfg(windows)]
 pub mod shader_cache;
+#[cfg(windows)]
+pub mod streamline;
 #[cfg(windows)]
 mod memory;
 #[cfg(windows)]

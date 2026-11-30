@@ -24,6 +24,23 @@ pub fn run(
         victory_hle::modules::xmem::low_guards::install();
     }
     let cfg = victory_core::Config::load()?;
+    // DLSS and frame generation (`VICTORY_DLSS`, `VICTORY_FRAMEGEN`):
+    // Streamline is loaded before anything of the title or the host GPU, and
+    // fails soft; only if it offers one of them does the title render
+    // through its FidelityFX path (`upscaler_path`). Neither asked: nothing
+    // is loaded and the title is patched as before.
+    let mut asked = victory_hle::streamline::Asked::from_env().map_err(anyhow::Error::msg)?;
+    if asked.fit_console(matches!(console, Console::SeriesS)) {
+        println!("upscaling      no DLAA on Series S (its 1920x1080 scene stops the title at the start, victory-nvidia #663): quality instead");
+    }
+    let available = victory_hle::streamline::init(&asked);
+    if asked.any() {
+        println!(
+            "upscaling      DLSS {}, frame generation {}",
+            if available.dlss { "on" } else if asked.dlss { "asked, not available" } else { "off" },
+            if available.framegen { "on (with Reflex)" } else if asked.framegen { "asked, not available" } else { "off" },
+        );
+    }
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let mut prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
@@ -32,7 +49,29 @@ pub fn run(
         Some(build) => println!("build          {} ({hash})", build.label),
         None => println!("build          unknown ({hash})"),
     }
-    apply_title_patches(&mut prepared, build)?;
+    let upscaler = if available.dlss || available.framegen {
+        match crate::upscaler_path::patches(&prepared, asked.mode) {
+            Ok(patches) => Some(patches),
+            Err(e) => {
+                println!("upscaling      the title's FidelityFX path was not patched in: {e:#}; DLSS and frame generation have nothing to take");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    if upscaler.is_some() {
+        // The own temporal pass's scale (`VICTORY_RENDER_SCALE`) is not what
+        // sizes this path's scene: left alone.
+        // SAFETY: nothing else runs yet; the loader reads it later.
+        unsafe { std::env::remove_var("VICTORY_RENDER_SCALE") };
+        println!(
+            "upscaling      the title's FidelityFX path at the {} scale ({}); VICTORY_RENDER_SCALE left out",
+            asked.mode.name(),
+            asked.mode.scale()
+        );
+    }
+    apply_title_patches(&mut prepared, build, upscaler)?;
 
     let images = cfg.cache_subdir("images")?;
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
@@ -110,6 +149,9 @@ pub fn run(
             && let Some(real) = dll.export("ffxDispatch")
         {
             victory_hle::modules::ffx::set_real_dispatch(real);
+            if let (Some(create), Some(destroy)) = (dll.export("ffxCreateContext"), dll.export("ffxDestroyContext")) {
+                victory_hle::modules::ffx::set_real_contexts(create, destroy);
+            }
         }
         println!("title dll      {name} at {:#x}", dll.base());
         victory_hle::runtime::set_image_path(dll.base(), &title_dir.join(name));
@@ -148,11 +190,22 @@ pub fn run(
             dll: &str,
             symbol: &victory_pe::ImportSymbol,
         ) -> victory_loader::Resolution {
-            let ours = dll.eq_ignore_ascii_case(victory_hle::modules::ffx::LOADER)
-                && matches!(symbol, victory_pe::ImportSymbol::Name { name, .. } if name == "ffxDispatch");
-            if ours {
+            use victory_hle::modules::ffx;
+            let name = match symbol {
+                victory_pe::ImportSymbol::Name { name, .. } if dll.eq_ignore_ascii_case(ffx::LOADER) => name.as_str(),
+                _ => "",
+            };
+            // With DLSS or frame generation, the context's creation and
+            // destruction too (its flags; DLSS frees what it made).
+            let ours = match name {
+                "ffxDispatch" => Some(ffx::dispatch_address()),
+                "ffxCreateContext" if ffx::takes_contexts() => Some(ffx::create_address()),
+                "ffxDestroyContext" if ffx::takes_contexts() => Some(ffx::destroy_address()),
+                _ => None,
+            };
+            if let Some(address) = ours {
                 return victory_loader::Resolution::Found {
-                    address: victory_hle::modules::ffx::dispatch_address(),
+                    address,
                     provenance: victory_loader::Provenance::Hle,
                 };
             }
@@ -419,10 +472,18 @@ fn hex_str(bytes: &[u8]) -> String {
 fn apply_title_patches(
     prepared: &mut victory_loader::PreparedImage,
     build: Option<&victory_game::KnownBuild>,
+    upscaler: Option<Vec<(u32, Vec<u8>, Vec<u8>)>>,
 ) -> Result<()> {
     let mut patches = Vec::new();
     let mut names = Vec::new();
-    if std::env::var("VICTORY_TITLE_PATCHES").as_deref() != Ok("0") {
+    // The title's FidelityFX path (DLSS, frame generation): the build's
+    // upscaler choice is left to the title, and its renderer patched to it.
+    if let Some(upscaler) = upscaler {
+        for p in upscaler {
+            patches.push(p);
+            names.push("FidelityFX path (DLSS / frame generation)".to_owned());
+        }
+    } else if std::env::var("VICTORY_TITLE_PATCHES").as_deref() != Ok("0") {
         for p in build.map_or(&[][..], |b| b.patches) {
             patches.push((p.rva, p.expect.to_vec(), p.write.to_vec()));
             names.push(p.name.to_owned());

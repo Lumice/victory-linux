@@ -9,6 +9,8 @@ mod run;
 mod shader;
 mod stallwatch;
 mod translate;
+#[cfg(windows)]
+mod upscaler_path;
 
 use std::path::PathBuf;
 
