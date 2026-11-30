@@ -1,11 +1,11 @@
-# Runtime settings for branch linux/3484a425-next15: the recommended
+# Runtime settings for branch linux/3484a425-next16: the recommended
 # 12 GB preset (native 1920x1080 internal on Series S), as used for the
 # measurements in README.md. Source it from the repository root with
 # exporting turned on:
 #
-#   set -a; . ./scripts/next15-env.sh; set +a
+#   set -a; . ./scripts/next16-env.sh; set +a
 #
-# For cards with less VRAM, source scripts/next15-env-8gb.sh instead.
+# For cards with less VRAM, source scripts/next16-env-8gb.sh instead.
 # Pass `--console series-s` to victory.exe as well (see README.md, Run).
 # The maintainer's diagnostics (frame logs, stall dumps, GPU meters, MangoHud)
 # and test-harness keys are left out. Most VICTORY_* switches here are off by
@@ -227,3 +227,19 @@ VICTORY_WAVE_FOLDED_FIRST=CS_HairTileClassify
 VICTORY_SPLIT_WATERFALL=1
 VICTORY_WIDE_COMPARE=2
 VICTORY_CLAMP_BATCH=across
+
+# Refreshes of game memory kept on the card: a written 4 KiB part whose
+# hash matches the copy's is left without reading the copy
+# (VICTORY_REFRESH_PREFILTER=1); our own landing writes are noted by the
+# 4 KiB parts they write instead of whole 64 KiB pages
+# (VICTORY_OWN_PART_NOTES=1); and a submission asks about its view memory
+# once, in one hold, after which the refreshes are answered under a shared
+# lock instead of all waiting on one journal lock (VICTORY_JOURNAL_SPLIT=1).
+# Together +6.7 % standing and +18.7 % walking at 1080p (README.md).
+VICTORY_REFRESH_PREFILTER=1
+VICTORY_OWN_PART_NOTES=1
+VICTORY_JOURNAL_SPLIT=1
+
+# DLSS, DLSS Frame Generation and Reflex are off here. To try them, see
+# README.md (DLSS and Frame Generation) and docs/dlss.md: you supply
+# NVIDIA's Streamline DLLs yourself; none are in this repository.

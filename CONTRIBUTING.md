@@ -12,7 +12,7 @@ Open an issue with the bug report template. Include:
 - Proton version (for example GE-Proton11-14), and whether the wineserver is
   patched.
 - The branch and commit you built (`git rev-parse HEAD`).
-- Your settings: which `scripts/next15-env.sh` (or `next15-env-8gb.sh`) values you changed, the
+- Your settings: which `scripts/next16-env.sh` (or `next16-env-8gb.sh`) values you changed, the
   `--console` flag, and `VICTORY_RENDER_SCALE`.
 - What happened and where in the game (for example "after the intro movie,
   in the cell"), and how long into the run.

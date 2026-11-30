@@ -13,6 +13,9 @@ In any form (files, string literals, fixtures, snapshots, docs):
   resources, code beyond the signatures below;
 * anything derived from those: converted assets, decompiled or
   disassembled code, shader dumps, extracted tables, screenshots.
+* third-party binaries such as NVIDIA's Streamline and DLSS DLLs
+  (`sl.*.dll`, `nvngx_*.dll`): users download them from NVIDIA themselves
+  (docs/dlss.md).
 
 ## Allowed
 

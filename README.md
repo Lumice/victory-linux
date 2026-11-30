@@ -16,51 +16,47 @@ but an 8 GB-friendly preset stays available as an option (see
 
 Licensed GPL-3.0, the same as upstream ([LICENSE](LICENSE)).
 
-## Current state (2026-11-29)
+## Current state (2026-11-30)
 
 Branch to build: `main`, the default branch. It always points at the current
-recommended build, now [`linux/3484a425-next15`](BRANCHES.md).
-next15 is next14 plus fixes for the open world's picture and three cuts in
-per-frame cost, all on in both presets:
+recommended build, now [`linux/3484a425-next16`](BRANCHES.md).
+next16 is next15 plus less waiting in the per-frame refresh of game memory
+kept on the card, on in both presets, and an opt-in port of DLSS, DLSS Frame
+Generation and Reflex, off in both presets:
 
-- Daylight outdoors keeps the game's own diffuse light
-  (`VICTORY_AMBIENT_DAY=0.06:0.12:geo`); the ambient stand-in for
-  ray-traced light stays indoors and at night. No more milky washout.
-- Partly loaded textures are drawn from their loaded mip levels instead of
-  as black tiles (`VICTORY_TEXTURE_PARTIAL_MINLOD=1`); the texture queue may
-  use up to 94 % of the VRAM budget (`VICTORY_TEXTURE_ROOM_PERCENT=94`) and
-  windows of game memory on the card take 1,280 MB instead of 2,048
-  (`VICTORY_CARD_WINDOWS_MB=1280`), so open-world textures find room; the
-  idle VRAM sweep evicts textures only while the texture queue is refusing
-  them (`VICTORY_SWEEP_FREE_MB=1024`, `VICTORY_VRAM_IDLE_MS=30000`).
-- The 1,000 ray-tracing resolve pipelines stay skipped
-  (`scripts/deny-raytracing-resolve.txt`): running them cost about 3.5 fps
-  at 1080p. Skipped, they leave white blotches on boat hulls (see Known
-  issues).
-- Console wave64 compute programs are folded exactly onto 32-lane host
-  waves (`VICTORY_WAVE_FOLDED=1`, 213 of the game's programs): hair no
-  longer shows as a mosaic.
-- Waterfall loops over per-lane descriptors run as one pass
-  (`VICTORY_SPLIT_WATERFALL=1`), refresh compares are spread across threads
-  (`VICTORY_WIDE_COMPARE=2`), and indirect-argument clamp passes are
-  batched (`VICTORY_CLAMP_BATCH=across`).
+- A written 4 KiB part whose hash matches the card's copy is left without
+  reading the copy (`VICTORY_REFRESH_PREFILTER=1`).
+- Our own writes into game memory are noted by the 4 KiB parts they write
+  instead of whole 64 KiB pages (`VICTORY_OWN_PART_NOTES=1`).
+- Each submission asks about the game memory it reads once, in one hold;
+  the refreshes after it are answered under a shared lock instead of every
+  thread waiting on one journal lock (`VICTORY_JOURNAL_SPLIT=1`).
+- DLSS Super Resolution, DLSS Frame Generation 2x and Reflex, ported from
+  victory-nvidia (see [DLSS and Frame Generation](#dlss-and-frame-generation)).
+  Off by default; you supply NVIDIA's DLLs yourself.
 
-**next15 confirming runs in progress.** The numbers below are still next14's local confirming runs (600 s,
-Series S, RTX 5070 12 GB, patched GE-Proton11-14 wineserver). Run ids are the maintainer's local test-run ids; the logs are
-not part of this repo.
+next15 had added the open-world picture fixes (the game's own daylight
+outdoors, partly loaded textures drawn from their loaded mips, more VRAM
+for textures), the exact wave64 fold (no hair mosaic) and three per-frame
+cuts; see [BRANCHES.md](BRANCHES.md).
+
+The 12 GB numbers below come from a local run with exactly these switches
+(420 s, Series S, RTX 5070 12 GB, patched GE-Proton11-14 wineserver); the
+8 GB column is still next14's. Run ids are the maintainer's local test-run
+ids; the logs are not part of this repo.
 
 | | 12 GB preset (recommended) | 8 GB preset |
 |---|---|---|
 | Internal resolution | 1920×1080 (`VICTORY_RENDER_SCALE=1.0` + pool patches) | 1280×720 (`VICTORY_RENDER_SCALE=0.667` + pool patches) |
-| Frame rate | 17.53 fps standing, 14.39 walking (1% low 11.31 / 4.97) | 16.58 fps standing, 15.19 walking (1% low 13.39 / 5.57) |
-| VRAM | peak 9,158 MiB of 12,227 | peak 8,082 MiB of 12,227 |
-| Test run | `ge-meeyao-next14b-q12-r1` | `ge-meeyao-pqfix-walk-r1` |
+| Frame rate | 18.95 fps standing, 17.15 looking around (1% low 11.25 / 5.70) | 16.58 fps standing, 15.19 walking (1% low 13.39 / 5.57), next14 |
+| VRAM | peak 10,007 MiB of 12,227 | peak 8,082 MiB of 12,227, next14 |
+| Test run | `ge-meeyao-refreshpre5-q12-b1` | `ge-meeyao-pqfix-walk-r1` |
 
-Both runs ended at their time limit with 0 crashes, and the player walked
-from the cell through the corridor to the Social Room (~580 s). Native
-1080p costs no frame rate on this card: the GPU is about 36-52 % busy, so
-the limit is on the CPU side. The picture is lit and textured, with no
-black surfaces on the walk; what is still wrong is under
+The 12 GB run ended at its time limit with 0 crashes and no frame over
+250 ms. Against the same build with the three switches off it is +6.7 %
+standing and +18.7 % moving; part of the moving gain may be scene variance.
+The card is not the limit: the frame is bound by our CPU-side work and
+syncing. What is still wrong in the picture is under
 [Known issues](#known-issues).
 
 ## Requirements
@@ -137,7 +133,7 @@ export STEAM_COMPAT_DATA_PATH="$HOME/.local/share/victory/compat"
 export STEAM_COMPAT_CLIENT_INSTALL_PATH="$HOME/.steam/steam"
 
 set -a
-. ./scripts/next15-env.sh       # 12 GB preset; next15-env-8gb.sh for smaller cards
+. ./scripts/next16-env.sh       # 12 GB preset; next16-env-8gb.sh for smaller cards
 set +a
 
 "$PROTON/proton" run "$HOME/victory-bin/victory.exe" \
@@ -154,8 +150,8 @@ the example above:
 
 | Script | For | Internal resolution |
 |---|---|---|
-| [scripts/next15-env.sh](scripts/next15-env.sh) | 12 GB cards (recommended) | 1920×1080 |
-| [scripts/next15-env-8gb.sh](scripts/next15-env-8gb.sh) | cards with less VRAM | 1280×720 |
+| [scripts/next16-env.sh](scripts/next16-env.sh) | 12 GB cards (recommended) | 1920×1080 |
+| [scripts/next16-env-8gb.sh](scripts/next16-env-8gb.sh) | cards with less VRAM | 1280×720 |
 
 They hold the runtime switches used for the measurements above, without the
 maintainer's diagnostics. The 8 GB script reads the 12 GB one and then
@@ -174,6 +170,7 @@ likely to change:
 | `VICTORY_PRESENT_QUEUE=1` | Presents from a queue of its own so the game's submissions do not wait behind Present. Set it to 0 if you see stale or torn frames. |
 | `VICTORY_CARD_WINDOWS_MB=1280`, `VICTORY_CARD_WINDOWS_PLAIN_MB=768` | VRAM for windows of game memory kept on the card. Raising them takes room from textures: next14's 2048 left distant ground black in the open world. |
 | `VICTORY_WAVE_FOLDED=1` | Runs console wave64 compute programs exactly on 32-lane host waves. Set it to 0 if a compute effect looks wrong; hair then shows as a mosaic. |
+| `VICTORY_REFRESH_PREFILTER=1`, `VICTORY_OWN_PART_NOTES=1`, `VICTORY_JOURNAL_SPLIT=1` | Less reading and waiting when game memory kept on the card is refreshed each frame. All three are exact: they leave out only work whose result is known. |
 
 `--console series-s` makes the game see an Xbox Series S. All measurements
 above use it. Without the flag the game sees a Series X.
@@ -226,6 +223,36 @@ the runtime cannot tell when you are in a vehicle: W and S become the right
 and left trigger (accelerate and brake) and Space becomes the right bumper
 (handbrake). Press it again on foot.
 
+### DLSS and Frame Generation
+
+next16 carries a port of victory-nvidia's DLSS Super Resolution, DLSS Frame
+Generation and Reflex ([docs/dlss.md](docs/dlss.md)). It is off in both
+presets. With it off, no NVIDIA library is loaded. It is not part of the
+measurements above.
+
+The NVIDIA Streamline and DLSS DLLs are **not** in this repository and must
+never be committed to it. Download them yourself from NVIDIA's official
+Streamline release on GitHub (tested: Streamline 2.14.16 with DLSS
+310.9.16), and put `sl.interposer.dll`, its plugins and the `nvngx_dlss*.dll`
+files in one folder. The runtime checks their signatures before it loads
+them and never downloads anything.
+
+To turn it on, add these to the preset's settings:
+
+| Variable | Meaning |
+|---|---|
+| `WINEDLLOVERRIDES=d3d12=n;d3d12core=n;dxgi=n;d3d11=n;d3dcompiler_47=n;nvapi64=n` | Also use dxvk-nvapi, which DLSS and Reflex need. |
+| `VICTORY_STREAMLINE_DIR` | The folder with the Streamline and DLSS DLLs, as a Windows path (for example `Z:\home\you\streamline\bin\x64`). |
+| `VICTORY_DLSS=1`, `VICTORY_DLSS_MODE=quality` | DLSS Super Resolution. The game then renders through its own FidelityFX path at the mode's scale (1280×720 for a 1920×1080 output) and `VICTORY_RENDER_SCALE` is not used. |
+| `VICTORY_FRAMEGEN=1`, `VICTORY_FRAMEGEN_X=2` | DLSS Frame Generation, one generated frame for each rendered one. Reflex is on while it is on. |
+| `VICTORY_TEXTURE_ROOM_PERCENT=86` | Leaves VRAM for DLSS and frame generation (about 0.5-1.0 GB at 1080p). |
+
+In one local test (`ge-meeyao-dlssfg-walk-r1`, on the port before next16)
+DLSS upscaled every frame, frame generation showed about 33 fps from
+16.4 rendered, and the picture was sharper than the stretched one. Frame
+generation is poor below about 25 rendered fps, and DLSS upscaling gains
+little while the frame is CPU-bound.
+
 ### Optional: patched wineserver
 
 A GE-Proton11-14 wineserver rebuilt with GE's patch 0078 (RB-tree views)
@@ -235,12 +262,11 @@ slower.
 
 ## Known issues
 
-- About 14-17 fps on an RTX 5070, at 1280×720 and at native 1920×1080
-  alike. Most of each frame is the title's own GPU work plus our copies of
-  its memory.
+- About 17-19 fps on an RTX 5070 at native 1920×1080. The frame is bound
+  by our CPU-side work (copying and syncing the game's memory with the
+  card), not by the card.
 - The frame rate drops for a moment when the camera turns fast or the player
   enters a new area (1% lows of about 5 fps while walking).
-- A veil in the yard flickers.
 - Ray tracing is off. The game's ray-traced passes are skipped
   (`VICTORY_BVH_NO_HIT=1` and the deny list in the presets); a port of
   upstream's ray tracing is included but switched off while it is work in
@@ -256,11 +282,13 @@ slower.
   five before) are much rarer with per-page remapping
   (`VICTORY_REMAP_COALESCE=0`, now in both presets): 0 of 21 test
   boots crashed. If one still happens, start again.
-- Past the prison, in the open world, next14 showed black textures and a
-  washed-out daylight picture; next15's presets fix both. Still open:
-  outdoor ground flickers (also in the prison yard and outside the diner
-  window), clear-sky blocks show inside clouds in daylight, and boat hulls
-  get white blotches because the ray-tracing resolve passes are skipped.
+- Outdoor ground flickers (in the prison yard, outside the diner window and
+  in the open world). The cause is in this runtime or its shader
+  translation (the same build flickers on native Windows D3D12, while
+  victory-nvidia on the same Linux setup does not); it is still unknown.
+- Clear-sky blocks show inside clouds in daylight.
+- Boat hulls get white blotches because the ray-tracing resolve passes are
+  skipped (`scripts/deny-raytracing-resolve.txt`).
 - Boats float with `VICTORY_TEXTURE_BACK=1`, now in both presets. Without
   it, the first boat mission fails because the boat sinks.
 
