@@ -108,12 +108,13 @@ const NAMES: [&str; KINDS] = [
 
 /// By thread: the submitting thread in its refresh step, a kept wide thread,
 /// any other. Nanoseconds and counts.
-static NS: [[AtomicU64; KINDS]; 3] = [const { [const { AtomicU64::new(0) }; KINDS] }; 3];
-static N: [[AtomicU64; KINDS]; 3] = [const { [const { AtomicU64::new(0) }; KINDS] }; 3];
+static NS: [[AtomicU64; KINDS]; 4] = [const { [const { AtomicU64::new(0) }; KINDS] }; 4];
+static N: [[AtomicU64; KINDS]; 4] = [const { [const { AtomicU64::new(0) }; KINDS] }; 4];
 
 thread_local! {
-    /// This is the submitting thread, inside its refresh step.
-    static IN_STEP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// This is the submitting thread: 1 inside its refresh step, 2 asking at
+    /// a submission's start (`watch::ask_once`); 0 any other.
+    static IN_STEP: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 
 /// Whether the timers run: armed from an ordinary thread ([`arm`]), so a
@@ -134,9 +135,12 @@ pub(crate) fn arm() {
 }
 
 fn class() -> usize {
-    if IN_STEP.get() {
-        0
-    } else if crate::shadow::on_wide_worker() {
+    match IN_STEP.get() {
+        1 => return 0,
+        2 => return 3,
+        _ => {}
+    }
+    if crate::shadow::on_wide_worker() {
         1
     } else {
         2
@@ -145,7 +149,22 @@ fn class() -> usize {
 
 /// The submitting thread enters (`true`) or leaves its refresh step.
 pub(crate) fn in_step(on: bool) {
-    IN_STEP.set(on);
+    IN_STEP.set(u8::from(on));
+}
+
+/// While the returned guard lives, this thread's time counts as the
+/// submitting thread's asking at a submission's start; the state before
+/// comes back when it is dropped.
+pub(crate) fn asking_at_start() -> AskingAtStart {
+    AskingAtStart(IN_STEP.replace(2))
+}
+
+pub(crate) struct AskingAtStart(u8);
+
+impl Drop for AskingAtStart {
+    fn drop(&mut self) {
+        IN_STEP.set(self.0);
+    }
 }
 
 /// A timed stretch: counted when dropped.
@@ -182,7 +201,10 @@ pub(crate) fn add(t: T, ns: u64) {
 /// The frame line's text over `frames` frames, and the counters taken.
 pub(crate) fn line(frames: f64) -> String {
     let mut out = String::new();
-    for (c, who) in ["submitting thread in its step", "wide threads", "other threads"].iter().enumerate() {
+    for (c, who) in ["submitting thread in its step", "wide threads", "other threads", "submitting thread asking at the start"]
+        .iter()
+        .enumerate()
+    {
         out.push_str(&format!(" | {who}:"));
         for k in 0..KINDS {
             let ns = NS[c][k].swap(0, Relaxed);
@@ -214,5 +236,13 @@ mod tests {
         assert!(first.contains("submitting thread in its step: step fill 2.00 ms/1"), "{first}");
         assert!(first.contains("other threads: step fill 1.00 ms/1"), "{first}");
         assert!(!line(1.0).contains("step fill"), "taken");
+        {
+            let _asking = asking_at_start();
+            add(T::Guard, 3_000_000);
+        }
+        add(T::Guard, 1_000_000);
+        let second = line(1.0);
+        assert!(second.contains("asking at the start: guards 3.00 ms/1"), "{second}");
+        assert!(second.contains("other threads: guards 1.00 ms/1"), "{second}");
     }
 }

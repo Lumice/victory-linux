@@ -438,6 +438,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     if !once() {
         return;
     }
+    let _timed = crate::reftime::asking_at_start();
     ask_once_end();
     ask_ahead(ranges);
     // Filter known views and compute needed capacities before taking `JOURNAL`.
@@ -535,11 +536,14 @@ fn views_seq_now() -> (u64, u64) {
 
 /// With [`journal_split`], at the submission's start (after [`ask_once`]'s
 /// asking of write-watched memory): the view memory of `ranges`, joined
-/// where it touches, is asked about range by range as `writes` asks (the
-/// guards drain and guard again, the pages are noted), and the ranges the
-/// guards answered stand for the submission: later askings inside one are
-/// answered from the journal ([`views_answer`]). The standing asking moves
-/// past them, so a copy taken at it has every page noted by them.
+/// where it touches, is asked about in one asking under one hold of the
+/// journal (the guards drain and guard again each range, as `writes`'s
+/// asking of a view does, and the pages are noted at the asking), and the
+/// ranges the guards answered stand for the submission: later askings
+/// inside one are answered from the journal ([`shared_answer`]). The
+/// standing asking is this one, so a copy taken at it has every page noted
+/// by it. (Range by range through `writes` cost 8.6 µs a range held,
+/// 1,551 ranges a frame, ge-meeyao-refreshpre4-dry-r1.)
 fn views_ahead(ranges: &[(usize, usize)]) {
     let known_views = known_views_on();
     let mut views: Vec<(usize, usize)> = ranges
@@ -561,20 +565,51 @@ fn views_ahead(ranges: &[(usize, usize)]) {
     // Before the guards are asked: a mapping changed after this makes the
     // answers not stand.
     let seq = views_seq_now();
+    // Room for every range's answer, and the runtime's told commits, made
+    // before the lock (nothing grows under it).
+    let pages: usize = joined.iter().map(|&(a, b)| b - a).sum();
+    let mut guard_out = GUARD_OUT.take();
+    guard_out.clear();
+    guard_out.reserve(pages.saturating_mul(2));
+    let changed = drain_changed();
+    let (mut untold_blocks, mut untold_n, mut guard_ran) = ([0usize; 8], 0usize, false);
     let mut answered: Vec<(usize, usize)> = Vec::with_capacity(joined.len());
-    let mut scratch: Vec<(usize, u64)> = Vec::new();
-    for &(first, last) in &joined {
-        let result = writes_into_with_detail(first * PAGE, last * PAGE, true, known_views, &mut scratch, None);
-        if matches!(result, WriteWatchResult::Watched { .. }) {
-            answered.push((first, last));
-        }
-    }
     let mut told = Vec::with_capacity(4096);
     {
+        let waiting = crate::reftime::span(crate::reftime::T::JournalWait);
         let mut j = JOURNAL.write().unwrap_or_else(|e| e.into_inner());
+        drop(waiting);
+        let _held = crate::reftime::span(crate::reftime::T::JournalHeld);
         let j = &mut *j;
-        // Every note of these askings is at or before `asked`.
-        j.ahead_asked = j.asked;
+        // Every range drained under this one hold, as one asking: no asking
+        // reads the journal between a drain and its note.
+        for &(first, last) in &joined {
+            let (range_start, range_end) = (first * PAGE, last * PAGE);
+            let (a, b) = known_view_ends(range_start, range_end);
+            let slice = if guard_ran { &[][..] } else { &changed[..] };
+            let outcome = guard_into(
+                range_start,
+                range_end,
+                a && b,
+                slice,
+                &mut guard_out,
+                &mut untold_blocks,
+                &mut untold_n,
+                &mut guard_ran,
+            );
+            // Anything else (part not a view, unmapped, changing) is left to
+            // the askings of its copies; what was drained is noted below.
+            if outcome == GuardOutcome::Guarded {
+                answered.push((first, last));
+            }
+        }
+        j.asked += 1;
+        let now = j.asked;
+        for &v in &guard_out {
+            let (page, parts) = noted_page(v);
+            j.note(page, parts, now);
+        }
+        j.ahead_asked = now;
         std::mem::swap(&mut j.views_ahead, &mut answered);
         j.views_seq = seq;
         std::mem::swap(&mut j.told, &mut told);
@@ -582,6 +617,15 @@ fn views_ahead(ranges: &[(usize, usize)]) {
         j.told_full = false;
         j.kept = !j.ahead.is_empty() || !j.views_ahead.is_empty();
         JOURNAL_KEPT.store(j.kept, std::sync::atomic::Ordering::Release);
+    }
+    if !guard_ran && !changed.is_empty() {
+        requeue_changed(changed);
+    } else {
+        drop(changed);
+    }
+    GUARD_OUT.set(guard_out);
+    for &block in &untold_blocks[..untold_n] {
+        untold(block);
     }
     SPLIT_STATS[0].fetch_add(joined.len() as u64, std::sync::atomic::Ordering::Relaxed);
     drop(told);
@@ -3859,6 +3903,46 @@ mod tests {
         for r in readers {
             r.join().unwrap();
         }
+    }
+
+    /// The batched asking at a submission's start: a block the title wrote
+    /// (its guard faulted) is noted at the standing asking, guarded again,
+    /// and the range stands; a later asking inside it is answered from the
+    /// journal with that note; a told write sends it back to the guards.
+    #[test]
+    fn view_memory_asked_at_the_start_stands_for_the_submission() {
+        use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile};
+        // SAFETY: a pagefile section of four blocks, mapped read-write.
+        let view = unsafe {
+            let section = CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, (4 * BLOCK) as u32, std::ptr::null());
+            assert!(!section.is_null());
+            MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 4 * BLOCK).Value as usize
+        };
+        assert_ne!(view, 0);
+        assert!(guard(view, view + 4 * BLOCK).is_some());
+        // The title writes block 2: its guard faults and opens it.
+        // SAFETY: our view; the handler gives write access back.
+        unsafe { ((view + 2 * BLOCK + 8) as *mut u8).write(5) };
+        views_ahead(&[(view, view + 4 * BLOCK)]);
+        let (now, standing) = {
+            let j = JOURNAL.read().unwrap();
+            (j.ahead_asked, j.views_ahead.clone())
+        };
+        let (first, last) = (view / PAGE, view / PAGE + 4);
+        assert!(standing.iter().any(|&(a, b)| a <= first && last <= b), "{standing:?}");
+        let mut w = Vec::new();
+        assert_eq!(shared_answer_in(&JOURNAL, first, last, &mut w, views_seq_now), Some(now));
+        assert_eq!(w.iter().find(|&&(p, _)| p == first + 2), Some(&(first + 2, now)), "noted at the asking: {w:?}");
+        // Guarded again: a second write faults and leaves the block unclean
+        // for the next asking, not for this one.
+        // SAFETY: as above.
+        unsafe { ((view + 2 * BLOCK + 16) as *mut u8).write(6) };
+        // A told write in block 1 sends the range back to the guards.
+        told_in(&JOURNAL, view + BLOCK + 100, 4);
+        assert_eq!(shared_answer_in(&JOURNAL, first, last, &mut w, views_seq_now), None);
+        ask_once_end();
+        assert!(JOURNAL.read().unwrap().views_ahead.is_empty());
+        writing(view, 4 * BLOCK);
     }
 
     #[test]
