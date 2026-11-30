@@ -522,7 +522,12 @@ pub(crate) fn wrote(at: usize, len: usize) {
 /// that holds them takes at its next refresh. Returns the asking that had
 /// last found `page` written (0: never) and the new one, for the copy
 /// that wrote to note itself current.
-pub(crate) fn wrote_own(page: usize, others: &[usize]) -> (u64, u64) {
+///
+/// With [`own_part_notes`], `parts` (the 4 KiB parts written, a bit each;
+/// [`own_parts`]) is what is noted, at `page` and at the same offsets of
+/// `others` (they show the same physical page); [`WHOLE`] notes it all.
+pub(crate) fn wrote_own(page: usize, others: &[usize], parts: u16) -> (u64, u64) {
+    let these = own_note(own_part_notes(), parts_on(), parts);
     let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
     let j = &mut *j;
     j.asked += 1;
@@ -533,14 +538,54 @@ pub(crate) fn wrote_own(page: usize, others: &[usize]) -> (u64, u64) {
     if j.kept || !j.ahead.is_empty() {
         j.ahead_asked = now;
     }
-    let before = j.note(page, WHOLE, now);
+    let before = j.note(page, these, now);
     for &other in others {
         if other != page {
-            j.note(other, WHOLE, now);
+            j.note(other, these, now);
         }
     }
-    PART_STATS[8].fetch_add(1 + others.iter().filter(|&&o| o != page).count() as u64, std::sync::atomic::Ordering::Relaxed);
+    let pages = 1 + others.iter().filter(|&&o| o != page).count() as u64;
+    if these == WHOLE {
+        PART_STATS[8].fetch_add(pages, std::sync::atomic::Ordering::Relaxed);
+    } else {
+        PART_STATS[11].fetch_add(pages * u64::from(these.count_ones()), std::sync::atomic::Ordering::Relaxed);
+    }
     (before, now)
+}
+
+/// What [`wrote_own`] notes: the parts written with both switches on and
+/// some part given, else the page whole.
+fn own_note(own_parts_on: bool, page_parts_on: bool, parts: u16) -> u16 {
+    if own_parts_on && page_parts_on && parts != 0 { parts } else { WHOLE }
+}
+
+/// The 4 KiB parts of its 64 KiB page that a write of `len` bytes at `at`
+/// touches (for [`wrote_own`]; the write lies in one page).
+pub(crate) fn own_parts(at: usize, len: usize) -> u16 {
+    part_mask(at / PAGE, at, at.saturating_add(len.max(1)))
+}
+
+/// Whether our own-view writes (`crate::inplace::write_own`, the landings'
+/// way with `VICTORY_BACK_OWN_VIEW`) are noted by the 4 KiB parts they
+/// write, at their page and the same offsets of its other views
+/// (`VICTORY_OWN_PART_NOTES=1`; off by default: the whole 64 KiB pages).
+///
+/// Run ge-meeyao-refreshpre2-stale-r1: 37-40 MB a frame of pages noted whole
+/// came from these writes, and every other copy of those pages compared
+/// all 64 KiB. Such a write stores known bytes inside one page through a
+/// view of ours; the title's guards are not touched, so a title write
+/// anywhere in the page still faults (or sets the kernel's bit) and is
+/// noted as before. The bytes that change without either are exactly the
+/// ones written here, and those parts are noted.
+pub(crate) fn own_part_notes() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_OWN_PART_NOTES").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("our own-view writes are noted by the 4 KiB parts they write (VICTORY_OWN_PART_NOTES=1)");
+        }
+        on
+    })
 }
 
 /// One kernel asking for `pieces` (page ranges in order); by halves if it
@@ -2648,11 +2693,11 @@ fn open_fault(g: &mut Guards, at: usize) -> bool {
 /// parts; parts opened for our own writes (calls); title faults that opened
 /// a part only; pages noted whole by [`wrote`]; parts noted by [`wrote`];
 /// pages noted by [`wrote_own`]; blocks the recheck left clean (one view);
-/// blocks it looked up.
-pub(crate) static PART_STATS: [std::sync::atomic::AtomicU64; 11] = [const { std::sync::atomic::AtomicU64::new(0) }; 11];
+/// blocks it looked up; parts noted by [`wrote_own`] (pages times parts).
+pub(crate) static PART_STATS: [std::sync::atomic::AtomicU64; 12] = [const { std::sync::atomic::AtomicU64::new(0) }; 12];
 
 /// [`PART_STATS`], taken.
-pub(crate) fn part_stats() -> [u64; 11] {
+pub(crate) fn part_stats() -> [u64; 12] {
     std::array::from_fn(|i| PART_STATS[i].swap(0, std::sync::atomic::Ordering::Relaxed))
 }
 
@@ -3487,6 +3532,33 @@ mod tests {
     /// [`known_view`] says of the range's first block.
     fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         super::guard(start, end, known_view(start))
+    }
+
+    /// An own-view write is noted by its parts only with both switches,
+    /// and the parts cover its bytes; the journal then gives another copy
+    /// that took the page after the last write just those parts, and one
+    /// that took it before every part.
+    #[test]
+    fn own_view_writes_are_noted_by_their_parts() {
+        let page = 0x7_1234usize;
+        let at = page * PAGE + 3 * 4096 + 4000;
+        let parts = own_parts(at, 200); // parts 3 and 4
+        assert_eq!(parts, 0b1_1000);
+        assert_eq!(own_parts(page * PAGE, 0), 0b1);
+        assert_eq!(own_parts(page * PAGE + PAGE - 1, 1), 1 << 15);
+        assert_eq!(own_note(true, true, parts), parts);
+        assert_eq!(own_note(false, true, parts), WHOLE);
+        assert_eq!(own_note(true, false, parts), WHOLE);
+        assert_eq!(own_note(true, true, 0), WHOLE);
+        // The journal's maps, as `wrote_own` leaves them: written whole at
+        // asking 5, then our write's parts at 9, at the page and an alias.
+        let (mut w, mut p) = (BTreeMap::new(), BTreeMap::new());
+        for pg in [page, page + 100] {
+            note_in(&mut w, &mut p, pg, WHOLE, 5, true);
+            assert_eq!(note_in(&mut w, &mut p, pg, own_note(true, true, parts), 9, true), 5);
+            assert_eq!(parts_since_in(&p, pg, 6), parts, "a copy that took it at 6");
+            assert_eq!(parts_since_in(&p, pg, 4), WHOLE, "a copy that took it before 5");
+        }
     }
 
     #[test]

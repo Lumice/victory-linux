@@ -5236,7 +5236,7 @@ fn late_line(frames: f64) {
                 crate::shadow::PART_TABLE_BYTES.load(Ordering::Relaxed) as f64 / (1 << 20) as f64,
             );
         }
-        if crate::shadow::compare_times() || crate::watch::part_notes() {
+        if crate::shadow::compare_times() || crate::watch::part_notes() || crate::watch::own_part_notes() {
             let p = crate::watch::part_stats().map(|n| n as f64 / frames);
             let kb64 = |pages: f64| pages * 64.0 / 1024.0;
             let kb4 = |parts: f64| parts * 4.0 / 1024.0;
@@ -5244,7 +5244,8 @@ fn late_line(frames: f64) {
                 "pages noted written per frame, by source (VICTORY_PART_NOTES={}): guards, blocks given back whole and \
                  guarded again {:.1} MB, blocks still read-only (recheck, views mapped, the runtime's word) {:.1} MB, blocks \
                  opened by parts {:.0} ({:.1} MB of parts); our writes opening parts {:.0}, title faults opening a part {:.0}; \
-                 our buffer copies (wrote) {:.1} MB whole, {:.1} MB of parts; our own views {:.1} MB; the recheck left {:.0} \
+                 our buffer copies (wrote) {:.1} MB whole, {:.1} MB of parts; our own views {:.1} MB whole, {:.1} MB of parts \
+                 (VICTORY_OWN_PART_NOTES={}); the recheck left {:.0} \
                  of {:.0} blocks it looked at clean (one view, VICTORY_VIEW_RECHECK_ALIASED)",
                 u8::from(crate::watch::part_notes()),
                 kb64(p[0]),
@@ -5256,6 +5257,8 @@ fn late_line(frames: f64) {
                 kb64(p[6]),
                 kb4(p[7]),
                 kb64(p[8]),
+                kb4(p[11]),
+                u8::from(crate::watch::own_part_notes()),
                 p[9],
                 p[10],
             );
