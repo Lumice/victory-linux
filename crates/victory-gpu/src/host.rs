@@ -5236,6 +5236,30 @@ fn late_line(frames: f64) {
                 crate::shadow::PART_TABLE_BYTES.load(Ordering::Relaxed) as f64 / (1 << 20) as f64,
             );
         }
+        if crate::shadow::compare_times() || crate::watch::part_notes() {
+            let p = crate::watch::part_stats().map(|n| n as f64 / frames);
+            let kb64 = |pages: f64| pages * 64.0 / 1024.0;
+            let kb4 = |parts: f64| parts * 4.0 / 1024.0;
+            tracing::info!(
+                "pages noted written per frame, by source (VICTORY_PART_NOTES={}): guards, blocks given back whole and \
+                 guarded again {:.1} MB, blocks still read-only (recheck, views mapped, the runtime's word) {:.1} MB, blocks \
+                 opened by parts {:.0} ({:.1} MB of parts); our writes opening parts {:.0}, title faults opening a part {:.0}; \
+                 our buffer copies (wrote) {:.1} MB whole, {:.1} MB of parts; our own views {:.1} MB; the recheck left {:.0} \
+                 of {:.0} blocks it looked at clean (one view, VICTORY_VIEW_RECHECK_ALIASED)",
+                u8::from(crate::watch::part_notes()),
+                kb64(p[0]),
+                kb64(p[1]),
+                p[2],
+                kb4(p[3]),
+                p[4],
+                p[5],
+                kb64(p[6]),
+                kb4(p[7]),
+                kb64(p[8]),
+                p[9],
+                p[10],
+            );
+        }
         if crate::shadow::compare_times() {
             let (t, k) = crate::shadow::compare_times_taken();
             let ms = |ns: u64| ns as f64 / 1e6 / frames;
@@ -11639,7 +11663,7 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     }
     if title_dst {
         // The kernel writes the destination: it must not be guarded.
-        crate::watch::writing(dst as usize, len);
+        crate::watch::writing_ours(dst as usize, len);
     }
     #[cfg(feature = "diagnostics")]
     let moved = std::time::Instant::now();
