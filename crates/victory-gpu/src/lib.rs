@@ -70,6 +70,8 @@ pub mod object;
 mod page_writes;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod parthash;
+#[cfg(windows)]
+mod reftime;
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) mod partial_minlod;
 pub mod pipeline;

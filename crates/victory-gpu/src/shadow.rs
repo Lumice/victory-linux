@@ -2591,6 +2591,11 @@ pub(crate) fn refresh_compare() -> bool {
 /// were taken, and their runs.
 static COMPARED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
+/// Whether this thread is one of those kept for the wide jobs.
+pub(crate) fn on_wide_worker() -> bool {
+    WIDE_WORKER.get()
+}
+
 /// The memory of the copies' part hashes made so far
 /// (`VICTORY_REFRESH_PREFILTER`).
 pub(crate) static PART_TABLE_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -5779,6 +5784,7 @@ impl Shadow {
     /// since it was last copied (all of it if the memory is not
     /// write-watched). Returns the bytes copied.
     pub(crate) fn update(&self, address: usize, len: usize) -> usize {
+        let _timed = crate::reftime::span(crate::reftime::T::Update);
         // In place: the card reads title memory itself.
         if self.place.is_some() {
             return 0;
@@ -5834,6 +5840,7 @@ impl Shadow {
             let watch_log = crate::watch::watch_log();
             let mut detail = crate::guard_reentry::WatchProbeDetail::default();
             let mut written = WRITTEN.take();
+            let asking = crate::reftime::span(crate::reftime::T::Ask);
             let outcome = crate::watch::writes_into_detail(
                 from,
                 to,
@@ -5841,6 +5848,7 @@ impl Shadow {
                 &mut written,
                 watch_log.then_some(&mut detail),
             );
+            drop(asking);
             match outcome {
                 crate::watch::WriteWatchResult::Watched { now, split_rescued } => {
                     let copied = self.copy_stale(from, to, now, &written);
@@ -6028,7 +6036,10 @@ impl Shadow {
     fn copy_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)]) -> usize {
         let base = self.start as usize / PAGE;
         let compare = refresh_compare();
+        let waiting = crate::reftime::span(crate::reftime::T::CopiedWait);
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        drop(waiting);
+        let planning = crate::reftime::span(crate::reftime::T::Plan);
         // Pages taken before and written since, in page order, with the
         // asking they were taken at ([`crate::watch::parts_on`]).
         let mut again_at: Vec<(usize, u64)> = Vec::new();
@@ -6045,8 +6056,10 @@ impl Shadow {
             }
             runs = by_parts(runs, &again_at, &parts);
         }
+        drop(planning);
         // The runs to compare, each `[from, to)`, and the bytes taken whole.
         let (mut compared, mut bytes): (Vec<(usize, usize)>, usize) = (Vec::new(), 0);
+        let whole = crate::reftime::span(crate::reftime::T::Whole);
         for (a, b, fresh) in runs {
             if compare && !fresh {
                 compared.push((a, b));
@@ -6054,6 +6067,7 @@ impl Shadow {
                 bytes += self.copy(a, b);
             }
         }
+        drop(whole);
         if compare_times() {
             let total: usize = compared.iter().map(|&(a, b)| b - a).sum();
             let part_bytes = part_bytes.min(total);
@@ -6063,6 +6077,7 @@ impl Shadow {
             COMPARE_KINDS[4].fetch_add(bytes as u64, Ordering::Relaxed);
         }
         if !compared.is_empty() {
+            let _comparing = crate::reftime::span(crate::reftime::T::Compare);
             bytes += self.copy_changed_runs(&compared);
         }
         drop(copied);

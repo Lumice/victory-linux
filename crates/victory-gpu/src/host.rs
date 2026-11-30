@@ -5264,6 +5264,10 @@ fn late_line(frames: f64) {
             );
         }
         if crate::shadow::compare_times() {
+            tracing::info!(
+                "the refresh step's time per frame, by kind and thread (VICTORY_REFRESH_COMPARE_TIMES=1; ms/calls){}",
+                crate::reftime::line(frames)
+            );
             let (t, k) = crate::shadow::compare_times_taken();
             let ms = |ns: u64| ns as f64 / 1e6 / frames;
             let mb = |b: u64| b as f64 / (1 << 20) as f64 / frames;
@@ -7954,6 +7958,8 @@ impl Host {
         } else {
             (Vec::new(), Vec::new())
         };
+        crate::reftime::arm();
+        crate::reftime::in_step(true);
         for list in runs {
             list.run_deferred(&mut batch, &air, &air_gpu_copied);
             firsts.push(lists.len());
@@ -7963,6 +7969,7 @@ impl Host {
             lists.push(list.list.cast().ok());
         }
         batch.flush();
+        crate::reftime::in_step(false);
         laps.lap(6);
         crate::watch::ask_once_end();
         // The snapshots of the ranges shaders may write, if they were left
@@ -11009,6 +11016,20 @@ impl HostList {
         let deferred = self.deferred();
         let copies = &deferred.copies;
         for (idx, step) in copies.iter().enumerate() {
+            let _step_timed = crate::reftime::span_of({
+                use crate::reftime::T;
+                match step {
+                    Step::Copy(..) => Some(T::StepCopy),
+                    Step::GpuCopy(_) => Some(T::StepGpuCopy),
+                    Step::Fill(..) => Some(T::StepFill),
+                    Step::Run(_) | Step::Host(_) => Some(T::StepRun),
+                    Step::GpuWrite(..) => Some(T::StepFlushOne),
+                    Step::Texture(_) => Some(T::StepTexture),
+                    Step::Plane(..) => Some(T::StepPlane),
+                    Step::CbvCheckSnapshot(_) => Some(T::StepCbv),
+                    _ => None,
+                }
+            });
             let (us, copied) = match step {
                 &Step::Copy(dst, src, len) => {
                     #[cfg(feature = "diagnostics")]
@@ -11416,6 +11437,7 @@ impl Batch {
         let started = std::time::Instant::now();
         let copied = shadow.update(from, to - from);
         if copied > 0 {
+            let _after = crate::reftime::span(crate::reftime::T::After);
             note_mirror_cpu_dirty(shadow, from, to);
         }
         let us = started.elapsed().as_micros() as u64;
@@ -11476,6 +11498,7 @@ impl Batch {
                 .filter(|r| !r.0.skip_ask_ahead(r.1, r.2))
                 .map(|r| (r.1, r.2))
                 .collect();
+            let _asking = crate::reftime::span(crate::reftime::T::FlushAsk);
             crate::watch::ask_ahead(&ranges);
             preparing(0, started.elapsed().as_micros() as u64);
         }
@@ -11494,12 +11517,15 @@ impl Batch {
                 .drain(..)
                 .map(|(shadow, from, to)| Box::new(move || Self::update(&shadow, from, to)) as Box<dyn FnOnce() + Send>)
                 .collect();
+            let wide = crate::reftime::span(crate::reftime::T::FlushWide);
             crate::shadow::wide_run(jobs);
+            drop(wide);
             let summed = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before);
             let over = summed.saturating_sub(started.elapsed().as_micros() as u64);
             PREPARING[0].fetch_sub(over, Ordering::Relaxed);
             crate::framelog::sub(crate::framelog::T::CopyUs, over);
         } else {
+            let _serial = crate::reftime::span(crate::reftime::T::FlushSerial);
             for (shadow, from, to) in self.refreshes.drain(..) {
                 Self::update(&shadow, from, to);
                 Self::brought(&mut self.current, &shadow, from, to);
@@ -11508,6 +11534,7 @@ impl Batch {
         if ahead {
             crate::watch::ask_ahead_done();
         }
+        let _textures = crate::reftime::span(crate::reftime::T::FlushTextures);
         self.refresh_textures();
     }
 

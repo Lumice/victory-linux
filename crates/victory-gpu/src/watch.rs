@@ -622,6 +622,7 @@ fn ask_kernel(
     let mut granularity = 0;
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
+    let kernel = crate::reftime::span(crate::reftime::T::Gww);
     // SAFETY: the answer buffer holds `count` entries.
     let failed = unsafe {
         GetWriteWatch(
@@ -633,6 +634,7 @@ fn ask_kernel(
             &mut granularity,
         )
     } != 0;
+    drop(kernel);
     if failed {
         return false;
     }
@@ -843,7 +845,10 @@ fn writes_into_with_detail(
     let mut failed_ask: Option<(usize, usize)> = None;
 
     let result = {
+        let waiting = crate::reftime::span(crate::reftime::T::JournalWait);
         let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+        drop(waiting);
+        let _held = crate::reftime::span(crate::reftime::T::JournalHeld);
         let j = &mut *j;
         // Asked ahead with the submission's other ranges: the journal has it.
         if j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
@@ -895,6 +900,7 @@ fn writes_into_with_detail(
                 count = needed_found;
                 ensure_found(j, count, &mut spare_found);
                 let mut granularity = 0;
+                let kernel = crate::reftime::span(crate::reftime::T::Gww);
                 // SAFETY: the answer buffer holds `count` entries.
                 let status = unsafe {
                     GetWriteWatch(
@@ -906,6 +912,7 @@ fn writes_into_with_detail(
                         &mut granularity,
                     )
                 };
+                drop(kernel);
                 if status != 0 {
                     gww_status = status;
                     // SAFETY: thread-local error code after failed Win32 call.
@@ -1183,6 +1190,7 @@ fn watch_regions_split(
             ensure_found(j, total_found.saturating_add(sub_pages), spare_found);
             let mut sub_count = j.found.len() - *total_found;
             let mut granularity = 0;
+            let kernel = crate::reftime::span(crate::reftime::T::Gww);
             // SAFETY: `j.found[*total_found..]` holds `sub_count` entries.
             let status = unsafe {
                 GetWriteWatch(
@@ -1194,6 +1202,7 @@ fn watch_regions_split(
                     &mut granularity,
                 )
             };
+            drop(kernel);
             if status == 0 {
                 *total_found += sub_count;
                 true
@@ -1586,7 +1595,9 @@ impl Drop for GuardsGuard {
 }
 
 fn guards() -> GuardsGuard {
+    let waiting = crate::reftime::span(crate::reftime::T::GuardsWait);
     let mut guard = GUARDS.lock().unwrap_or_else(|e| e.into_inner());
+    drop(waiting);
     let _hold = crate::guard_reentry::GuardHold::enter();
     drain_reentrant(&mut guard);
     GuardsGuard { guard, _hold }
@@ -1690,6 +1701,7 @@ fn guard_into(
     untold_n: &mut usize,
     applied_changed: &mut bool,
 ) -> GuardOutcome {
+    let _guarding = crate::reftime::span(crate::reftime::T::Guard);
     #[cfg(feature = "diagnostics")]
     {
         use crate::copystat::{C, add};
@@ -1812,7 +1824,9 @@ fn guard_into(
         }
         if let Some(from) = run.take() {
             let before = written.len();
+            let protecting = crate::reftime::span(crate::reftime::T::Protect);
             protect(&mut g, from, block, written, &mut hit_non_mapped);
+            drop(protecting);
             PART_STATS[0].fetch_add((written.len() - before) as u64, std::sync::atomic::Ordering::Relaxed);
         }
     }
@@ -1836,6 +1850,7 @@ fn guard_into(
 /// `VICTORY_GUARD_HOLES=0` inspects only the first region instead of walking
 /// past leading holes.
 fn classify_view(start: usize, end: usize) -> crate::guard_reentry::RangeWatchClass {
+    let _asking = crate::reftime::span(crate::reftime::T::Query);
     use crate::guard_reentry::{RegionInfo, classify_mbi_region, classify_range_regions};
     use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
     static HOLES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -2139,6 +2154,7 @@ fn protect_here(
 
 /// The end (exclusive) of the whole uncommitted blocks starting at `block`.
 fn uncommitted_end(block: usize) -> usize {
+    let _asking = crate::reftime::span(crate::reftime::T::Query);
     use windows_sys::Win32::System::Memory::{
         MEM_FREE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, VirtualQuery,
     };
@@ -3405,6 +3421,7 @@ fn install() {
 
 /// Queries the host's virtual-memory state at `at`.
 fn query_memory(at: usize) -> Option<windows_sys::Win32::System::Memory::MEMORY_BASIC_INFORMATION> {
+    let _asking = crate::reftime::span(crate::reftime::T::Query);
     use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
     // SAFETY: plain data filled in by the query.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
