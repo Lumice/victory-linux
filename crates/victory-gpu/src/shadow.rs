@@ -115,6 +115,10 @@ pub(crate) struct Shadow {
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    /// With `VICTORY_REFRESH_PREFILTER`, of a copy in the card's memory: the
+    /// hash of each 4 KiB part its CPU side holds, where known
+    /// ([`crate::parthash`]). Made at the first refresh that compares.
+    parts: std::sync::OnceLock<crate::parthash::PartTable>,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -2587,6 +2591,10 @@ pub(crate) fn refresh_compare() -> bool {
 /// were taken, and their runs.
 static COMPARED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
+/// The memory of the copies' part hashes made so far
+/// (`VICTORY_REFRESH_PREFILTER`).
+pub(crate) static PART_TABLE_BYTES: AtomicU64 = AtomicU64::new(0);
+
 /// [`COMPARED`], taken.
 pub(crate) fn compared_stats() -> [u64; 3] {
     [0, 1, 2].map(|i| COMPARED[i].swap(0, Ordering::Relaxed))
@@ -2681,37 +2689,189 @@ struct Taken {
 
 /// Reads title memory `[at, to)` a 64 KiB page at a time, compares it with
 /// the copy's bytes for it at `held`, and puts the 4 KiB steps that differ
-/// ([`CHUNK`]) into the copy; what it did is added to `out`.
+/// ([`CHUNK`]) into the copy; what it did is added to `out`. With `parts`
+/// (the copy's hashes, [`crate::parthash`]) a whole 4 KiB part whose hash
+/// is the one kept is left without a look at the copy
+/// ([`take_page_prefiltered`]).
 ///
 /// # Safety
 /// `held` is valid for `to - at` bytes that nothing else reads or writes
 /// meanwhile.
-unsafe fn take_changed(at: usize, to: usize, held: *mut u8, out: &mut Taken) {
+unsafe fn take_changed(at: usize, to: usize, held: *mut u8, out: &mut Taken, parts: Option<&crate::parthash::PartTable>) {
     let (mut title, mut steps) = COMPARED_ROOM.take();
     title.resize(PAGE, 0);
     let first = at;
     let mut at = at;
+    let times = compare_times();
     while at < to {
         let n = (PAGE - at % PAGE).min(to - at);
         let page = &mut title[..n];
-        if crate::host::read_into(at as *const u8, page) {
+        let began = times.then(std::time::Instant::now);
+        let read = crate::host::read_into(at as *const u8, page);
+        if let Some(began) = began {
+            COMPARE_TIMES[0].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        if read {
+            let began = times.then(std::time::Instant::now);
             // SAFETY: the caller's.
             let held = unsafe { std::slice::from_raw_parts_mut(held.add(at - first), n) };
-            changed_chunks_into(page, held, CHUNK, &mut steps);
+            match parts {
+                Some(parts) => {
+                    let stats = take_page_prefiltered(page, held, at, parts, crate::parthash::mode(), &mut steps);
+                    for (i, &v) in stats.iter().enumerate() {
+                        if v != 0 {
+                            crate::parthash::STATS[i].fetch_add(v, Ordering::Relaxed);
+                        }
+                    }
+                }
+                None => {
+                    changed_chunks_into(page, held, CHUNK, &mut steps);
+                    for &(r, m) in &steps {
+                        held[r..r + m].copy_from_slice(&page[r..r + m]);
+                    }
+                }
+            }
             for &(r, m) in &steps {
-                held[r..r + m].copy_from_slice(&page[r..r + m]);
                 match out.runs.last_mut() {
                     Some(last) if last.0 + last.1 == at + r => last.1 += m,
                     _ => out.runs.push((at + r, m)),
                 }
             }
             out.compared += n;
+            if let Some(began) = began {
+                COMPARE_TIMES[1].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
         } else {
             out.unread.push((at, n));
         }
         at += n;
     }
+    if times {
+        COMPARE_TIMES[3].fetch_add(1, Ordering::Relaxed);
+    }
     COMPARED_ROOM.set((title, steps));
+}
+
+/// [`take_changed`]'s work on one page of title memory at `at` as read
+/// (`page`) and the copy's bytes for it (`held`, of one length), with the
+/// copy's part hashes: into `steps`, emptied first, the runs (offset,
+/// bytes) put into the copy, steps next to each other joined.
+///
+/// The page is cut at 4 KiB lines of title memory. A whole part is hashed
+/// where it lies in the cache; when [`crate::parthash::verdict`] says so it
+/// is left as it is (the copy holds these bytes, see the module), else it
+/// is compared and taken if it differs as without the hashes, and its hash
+/// kept: the copy now holds exactly the bytes hashed. A part the page
+/// holds only in part is compared and taken as before, and its hash
+/// forgotten if bytes went in. Returns what it did, as
+/// [`crate::parthash::STATS`] counts it.
+fn take_page_prefiltered(
+    page: &[u8],
+    held: &mut [u8],
+    at: usize,
+    parts: &crate::parthash::PartTable,
+    mode: crate::parthash::Mode,
+    steps: &mut Vec<(usize, usize)>,
+) -> [u64; 10] {
+    use crate::parthash::{self as ph, PART, Verdict};
+    steps.clear();
+    let n = page.len().min(held.len());
+    let (fast, frame) = (shadow_fast(), crate::frame::current());
+    let mut stats = [0u64; 10];
+    let push = |steps: &mut Vec<(usize, usize)>, r: usize, m: usize| match steps.last_mut() {
+        Some(last) if last.0 + last.1 == r => last.1 += m,
+        _ => steps.push((r, m)),
+    };
+    let mut r = 0;
+    while r < n {
+        let addr = at + r;
+        let m = (PART - addr % PART).min(n - r);
+        let (now, was) = (&page[r..r + m], &mut held[r..r + m]);
+        let slot = if m == PART { parts.index(addr) } else { None };
+        let Some(i) = slot else {
+            stats[ph::NOT_WHOLE] += 1;
+            if if fast { differs(now, was) } else { now != &was[..] } {
+                parts.forget(addr, addr + m);
+                was.copy_from_slice(now);
+                parts.forget(addr, addr + m);
+                push(steps, r, m);
+            }
+            r += m;
+            continue;
+        };
+        let part: &[u8; PART] = now.try_into().expect("a whole part");
+        let hash = ph::hash(part);
+        stats[ph::HASHED] += 1;
+        let (seen, kept, again) = parts.look(i, frame);
+        stats[ph::AGAIN] += u64::from(again);
+        let tick = if mode == ph::Mode::Check && kept == Some(hash) { MATCHES.fetch_add(1, Ordering::Relaxed) } else { 0 };
+        match ph::verdict(mode, kept, hash, tick) {
+            Verdict::Skip => stats[ph::SKIPPED] += 1,
+            Verdict::Compare { matched } => {
+                stats[if matched {
+                    ph::MATCH_COMPARED
+                } else if kept.is_some() {
+                    ph::OTHER_HASH
+                } else {
+                    ph::NO_HASH
+                }] += 1;
+                if if fast { differs(now, was) } else { now != &was[..] } {
+                    if matched {
+                        stats[ph::WRONG] += 1;
+                        let ever = ph::WRONG_EVER.fetch_add(1, Ordering::Relaxed) + 1;
+                        if ever <= 16 || ever.is_power_of_two() {
+                            tracing::warn!(
+                                ever,
+                                address = format_args!("{addr:#x}"),
+                                "a 4 KiB part of title memory had the hash kept for the copy's bytes and differs from them \
+                                 (VICTORY_REFRESH_PREFILTER): taken; with the switch at 1 it would have been left stale"
+                            );
+                        }
+                    }
+                    was.copy_from_slice(now);
+                    stats[ph::TAKEN] += 1;
+                    push(steps, r, m);
+                }
+                if !parts.keep(i, seen, hash) {
+                    stats[ph::NOT_KEPT] += 1;
+                }
+            }
+        }
+        r += m;
+    }
+    stats
+}
+
+/// Parts whose hash was the one kept, since the start: numbers the checks
+/// of `VICTORY_REFRESH_PREFILTER=check`.
+static MATCHES: AtomicU64 = AtomicU64::new(0);
+
+/// Whether refreshes that compare time their reads and compares and sort
+/// their bytes by kind (`VICTORY_REFRESH_COMPARE_TIMES=1`; off by default):
+/// one line a frame, for sizing [`crate::parthash`].
+pub(crate) fn compare_times() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_COMPARE_TIMES").is_some_and(|v| v == "1"))
+}
+
+/// With [`compare_times`], since the last frame-rate line, on all threads:
+/// nanoseconds reading title memory, nanoseconds comparing (and hashing)
+/// and taking, unused, and stretches compared.
+pub(crate) static COMPARE_TIMES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// With [`compare_times`], since the last frame-rate line: bytes of pages
+/// taken before and written since, by kind: in copies in the card's memory,
+/// in others; of pages the journal knows only whole (guards, our own
+/// writes, or `VICTORY_PAGE_PARTS` off), of 4 KiB parts the kernel named;
+/// and bytes of pages never taken, copied whole.
+pub(crate) static COMPARE_KINDS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// [`COMPARE_TIMES`] and [`COMPARE_KINDS`], taken.
+pub(crate) fn compare_times_taken() -> ([u64; 4], [u64; 5]) {
+    (
+        std::array::from_fn(|i| COMPARE_TIMES[i].swap(0, Ordering::Relaxed)),
+        std::array::from_fn(|i| COMPARE_KINDS[i].swap(0, Ordering::Relaxed)),
+    )
 }
 
 #[cfg(test)]
@@ -2760,8 +2920,90 @@ mod merge_tests {
     use super::{
         CHUNK, PAGE, PIECE, SNAPS, Taken, WIDE_COMPARE_JOB, back_piece, changed_chunks,
         changed_chunks_into, changed_runs, compare_jobs, forget_snapshots, give_back, pooled,
-        take_changed, take_snapshots,
+        take_changed, take_page_prefiltered, take_snapshots,
     };
+    use crate::parthash::{
+        HASHED, MATCH_COMPARED, Mode, NO_HASH, NOT_WHOLE, OTHER_HASH, PART, PartTable, SKIPPED, TAKEN, WRONG,
+    };
+
+    /// A page as read and the copy's side: parts are compared and taken
+    /// until their hash is kept, then left while the title's bytes keep
+    /// their hash; a change of the title's, or of the copy's that is told,
+    /// is compared and taken again; one that is not told is what a dry run
+    /// finds.
+    #[test]
+    fn the_prefilter_leaves_only_parts_whose_hash_is_kept() {
+        let at = 0x40_0000usize;
+        let title: Vec<u8> = (0..PAGE).map(|i| (i * 131 + 3) as u8).collect();
+        let mut held = title.clone();
+        held[100] ^= 1;
+        held[5 * PART + 7] ^= 2;
+        let parts = PartTable::new(at, 2 * PAGE);
+        let mut steps = Vec::new();
+        let st = take_page_prefiltered(&title, &mut held, at, &parts, Mode::On, &mut steps);
+        assert_eq!(held, title);
+        assert_eq!(steps, vec![(0, PART), (5 * PART, PART)]);
+        assert_eq!((st[HASHED], st[NO_HASH], st[TAKEN], st[SKIPPED]), (16, 16, 2, 0));
+        // Nothing changed: all left.
+        let st = take_page_prefiltered(&title, &mut held, at, &parts, Mode::On, &mut steps);
+        assert!(steps.is_empty());
+        assert_eq!((st[SKIPPED], st[TAKEN]), (16, 0));
+        // The title changes a part.
+        let mut title2 = title.clone();
+        title2[3 * PART + 9] ^= 0x10;
+        let st = take_page_prefiltered(&title2, &mut held, at, &parts, Mode::On, &mut steps);
+        assert_eq!(steps, vec![(3 * PART, PART)]);
+        assert_eq!((st[OTHER_HASH], st[SKIPPED], st[TAKEN]), (1, 15, 1));
+        assert_eq!(held, title2);
+        // The copy's side changes outside a compare, as every such write
+        // tells it: compared, and the title's bytes taken back.
+        parts.forget(at + 7 * PART, at + 7 * PART + 1);
+        held[7 * PART] ^= 0xff;
+        parts.forget(at + 7 * PART, at + 7 * PART + 1);
+        let st = take_page_prefiltered(&title2, &mut held, at, &parts, Mode::On, &mut steps);
+        assert_eq!(steps, vec![(7 * PART, PART)]);
+        assert_eq!((st[NO_HASH], st[TAKEN]), (1, 1));
+        assert_eq!(held, title2);
+        // Not told: `On` leaves it (the hash is the bytes before)...
+        held[9 * PART] ^= 0xff;
+        let st = take_page_prefiltered(&title2, &mut held, at, &parts, Mode::On, &mut steps);
+        assert_eq!((st[SKIPPED], st[WRONG]), (16, 0));
+        assert_ne!(held, title2);
+        // ...and a dry run finds the match that differs, and takes it.
+        let st = take_page_prefiltered(&title2, &mut held, at, &parts, Mode::Dry, &mut steps);
+        assert_eq!((st[SKIPPED], st[MATCH_COMPARED], st[WRONG], st[TAKEN]), (0, 16, 1, 1));
+        assert_eq!(steps, vec![(9 * PART, PART)]);
+        assert_eq!(held, title2);
+    }
+
+    /// A stretch that starts and ends inside parts: those two are compared
+    /// as before, and a part that took bytes so has its hash forgotten.
+    #[test]
+    fn the_prefilter_compares_parts_not_whole_as_before() {
+        let base = 0x40_0000usize;
+        let parts = PartTable::new(base, 8 * PART);
+        let whole: Vec<u8> = (0..4 * PART).map(|i| (i * 7 + 1) as u8).collect();
+        let mut held = whole.clone();
+        let mut steps = Vec::new();
+        take_page_prefiltered(&whole, &mut held, base, &parts, Mode::On, &mut steps);
+        assert!(parts.look(0, 0).1.is_some());
+        // From 1000 bytes into part 0 to 1000 bytes into part 3.
+        let (from, n) = (1000, 3 * PART);
+        let mut title = whole[from..from + n].to_vec();
+        title[10] ^= 1; // part 0, not whole here
+        title[2 * PART] ^= 1; // part 2, whole
+        title[n - 1] ^= 1; // part 3, not whole here
+        let mut held_part = held[from..from + n].to_vec();
+        let st = take_page_prefiltered(&title, &mut held_part, base + from, &parts, Mode::On, &mut steps);
+        assert_eq!(held_part, title);
+        assert_eq!((st[NOT_WHOLE], st[HASHED], st[TAKEN]), (2, 2, 1));
+        let taken: Vec<(usize, usize)> = steps.clone();
+        for (r, m) in [(10usize, 1usize), (2 * PART, 1), (n - 1, 1)] {
+            assert!(taken.iter().any(|&(a, b)| a <= r && r + m <= a + b), "{r} in {taken:?}");
+        }
+        assert!(parts.look(0, 1).1.is_none(), "part 0 took bytes outside a hash");
+        assert!(parts.look(3, 1).1.is_none(), "part 3 took bytes outside a hash");
+    }
 
     #[test]
     fn changed_chunks_hold_every_changed_byte() {
@@ -3045,7 +3287,7 @@ mod merge_tests {
         let from = title.as_ptr() as usize;
         let mut out = Taken::default();
         // SAFETY: `held` is this test's own, `len` bytes.
-        unsafe { take_changed(from, from + len, held.as_mut_ptr(), &mut out) };
+        unsafe { take_changed(from, from + len, held.as_mut_ptr(), &mut out, None) };
         assert_eq!(held, title);
         assert!(out.unread.is_empty());
         assert_eq!(out.compared, len);
@@ -3059,6 +3301,31 @@ mod merge_tests {
         let taken: usize = out.runs.iter().map(|&(_, n)| n).sum();
         assert!(taken <= 4 * CHUNK, "{taken}");
     }
+
+    /// With the copy's part hashes: the same result, and a second refresh
+    /// of unchanged memory takes nothing.
+    #[test]
+    fn take_changed_with_hashes_takes_the_same_and_then_nothing() {
+        let len = 3 * PAGE + 1000;
+        let title: Vec<u8> = (0..len).map(|i| (i * 31 + 7) as u8).collect();
+        let mut held = title.clone();
+        for at in [5000, PAGE - 1, PAGE, len - 1] {
+            held[at] ^= 0x41;
+        }
+        let from = title.as_ptr() as usize;
+        let parts = PartTable::new(from, len);
+        let mut out = Taken::default();
+        // SAFETY: `held` is this test's own, `len` bytes.
+        unsafe { take_changed(from, from + len, held.as_mut_ptr(), &mut out, Some(&parts)) };
+        assert_eq!(held, title);
+        assert!(out.unread.is_empty() && !out.runs.is_empty());
+        assert_eq!(out.compared, len);
+        let mut again = Taken::default();
+        // SAFETY: as above.
+        unsafe { take_changed(from, from + len, held.as_mut_ptr(), &mut again, Some(&parts)) };
+        assert!(again.runs.is_empty(), "{:?}", again.runs);
+        assert_eq!(held, title);
+    }
 }
 
 /// Host copies alive (also those only a list, a descriptor pass or a
@@ -3067,6 +3334,9 @@ static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::Ato
 
 impl Drop for Shadow {
     fn drop(&mut self) {
+        if let Some(table) = self.parts.get() {
+            PART_TABLE_BYTES.fetch_sub(table.bytes() as u64, Ordering::Relaxed);
+        }
         if wide_back() {
             // Only this copy's own queued snapshots (`forget_snapshots`).
             // It used to take every queued one, also those of the
@@ -3877,6 +4147,7 @@ impl Shadow {
             window: false,
             window_plain: false,
             place: None,
+            parts: std::sync::OnceLock::new(),
         }
     }
 
@@ -3946,6 +4217,7 @@ impl Shadow {
         let slice = &bytes[self.start as usize + from - address..][..to - from];
         let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
         if self.card.is_some() {
+            self.forget_parts(from, to);
             // SAFETY: `[from, to)` lies inside `self.len`, which `self.data`
             // maps. Holding `self.before` excludes `card_merge_relay` on
             // `victory-relay`, and `[address, address + bytes.len())` is in
@@ -3953,6 +4225,7 @@ impl Shadow {
             unsafe {
                 std::ptr::copy_nonoverlapping(slice.as_ptr(), self.data.add(from), slice.len());
             }
+            self.forget_parts(from, to);
         } else if let Some(snapshot) = before.as_mut() {
             // SAFETY: `snapshot` holds `self.len` bytes (`writing`).
             unsafe {
@@ -4141,7 +4414,10 @@ impl Shadow {
                 let host = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) };
                 let old = &before[at - from..at - from + n];
                 let read = |first: usize, title: &mut [u8]| crate::host::read_into((start + at + first) as *const u8, title);
-                let Some((first, n)) = back_piece(host, old, &mut title, &mut mask, &mut runs, read) else {
+                self.forget_parts(at, at + n);
+                let piece = back_piece(host, old, &mut title, &mut mask, &mut runs, read);
+                self.forget_parts(at, at + n);
+                let Some((first, n)) = piece else {
                     continue;
                 };
                 let at = at + first;
@@ -4671,7 +4947,9 @@ impl Shadow {
             }
             *runs_left -= runs.len();
             for (r, m) in runs {
+                self.forget_parts(at + r, at + r + m);
                 held[r..r + m].copy_from_slice(&title[r..r + m]);
+                self.forget_parts(at + r, at + r + m);
                 self.card_changed(at + r, at + r + m);
                 *merged_any = true;
                 MERGED[1].fetch_add(1, Ordering::Relaxed);
@@ -5147,7 +5425,9 @@ impl Shadow {
                 }
                 *runs_left -= runs.len();
                 for (r, m) in runs {
+                    self.forget_parts(at + r, at + r + m);
                     held[r..r + m].copy_from_slice(&title[r..r + m]);
+                    self.forget_parts(at + r, at + r + m);
                     self.card_changed(at + r, at + r + m);
                     *merged_any = true;
                     MERGED[1].fetch_add(1, Ordering::Relaxed);
@@ -5726,8 +6006,15 @@ impl Shadow {
         let parts = crate::watch::parts_on();
         let span = (self.start as usize, (self.start + self.len) as usize);
         let mut runs = copied.plan_stale(base, span, (from, to), now, written, shadow_fast(), parts.then_some(&mut again_at));
+        // With `VICTORY_REFRESH_COMPARE_TIMES=1`: the bytes of 4 KiB parts
+        // the kernel named, of the pages taken before and written since.
+        let mut part_bytes = 0;
         if !again_at.is_empty() {
-            runs = by_parts(runs, &again_at, &crate::watch::parts_written(&again_at));
+            let parts = crate::watch::parts_written(&again_at);
+            if compare_times() {
+                part_bytes = parts.iter().filter(|&&p| p != crate::watch::WHOLE).map(|p| p.count_ones() as usize * (PAGE / 16)).sum();
+            }
+            runs = by_parts(runs, &again_at, &parts);
         }
         // The runs to compare, each `[from, to)`, and the bytes taken whole.
         let (mut compared, mut bytes): (Vec<(usize, usize)>, usize) = (Vec::new(), 0);
@@ -5737,6 +6024,14 @@ impl Shadow {
             } else {
                 bytes += self.copy(a, b);
             }
+        }
+        if compare_times() {
+            let total: usize = compared.iter().map(|&(a, b)| b - a).sum();
+            let part_bytes = part_bytes.min(total);
+            COMPARE_KINDS[if self.card.is_some() { 0 } else { 1 }].fetch_add(total as u64, Ordering::Relaxed);
+            COMPARE_KINDS[2].fetch_add((total - part_bytes) as u64, Ordering::Relaxed);
+            COMPARE_KINDS[3].fetch_add(part_bytes as u64, Ordering::Relaxed);
+            COMPARE_KINDS[4].fetch_add(bytes as u64, Ordering::Relaxed);
         }
         if !compared.is_empty() {
             bytes += self.copy_changed_runs(&compared);
@@ -5757,8 +6052,12 @@ impl Shadow {
             runs.iter().map(|&(a, b)| (a.max(start), b.min(end))).filter(|&(a, b)| a < b).collect();
         let total: usize = runs.iter().map(|&(a, b)| b - a).sum();
         let spread = wide_compare() && total >= WIDE_COMPARE && (wide_compare_everywhere() || !WIDE_WORKER.get());
+        let parts = self.part_table();
         let found: Vec<Taken> = if spread {
             let data = self.data as usize;
+            // The table outlives the jobs: this waits for them, and the copy
+            // is held by the caller.
+            let table = parts.map(|t| std::ptr::from_ref(t) as usize);
             let results: Arc<Mutex<Vec<Taken>>> = Arc::default();
             let jobs: Vec<Job> = compare_jobs(&runs)
                 .into_iter()
@@ -5766,12 +6065,14 @@ impl Shadow {
                     let results = results.clone();
                     Box::new(move || {
                         let mut out = Taken::default();
+                        // SAFETY: the copy's table, alive while this runs (above).
+                        let parts = table.map(|t| unsafe { &*(t as *const crate::parthash::PartTable) });
                         for (a, b) in stretches {
                             // SAFETY: inside the mapping, a stretch no other
                             // piece of work has, outside the ranges shaders
                             // are writing (`update`); the caller holds the
                             // copy's pages and waits for this.
-                            unsafe { take_changed(a, b, (data + (a - start)) as *mut u8, &mut out) };
+                            unsafe { take_changed(a, b, (data + (a - start)) as *mut u8, &mut out, parts) };
                         }
                         results.lock().unwrap_or_else(|e| e.into_inner()).push(out);
                     }) as Job
@@ -5785,7 +6086,7 @@ impl Shadow {
                 // SAFETY: inside the mapping (cut to the buffer above) and
                 // outside the ranges shaders are writing (`update`), where
                 // only the refreshing thread writes the copy.
-                unsafe { take_changed(a, b, self.data.add(a - start), &mut out) };
+                unsafe { take_changed(a, b, self.data.add(a - start), &mut out, parts) };
             }
             vec![out]
         };
@@ -5817,7 +6118,9 @@ impl Shadow {
         }
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
+        self.forget_parts(from - start, to - start);
         crate::host::copy_mapped(at, from as *const u8, to - from, false);
+        self.forget_parts(from - start, to - start);
         // After the bytes are in: a snapshot taken meanwhile is not current.
         self.changed(from - start, to - start);
         self.card_changed(from - start, to - start);
@@ -5849,8 +6152,10 @@ impl Shadow {
             let stretches = changed_chunks(&now[..n], held, COPY_CHANGED_CHUNK);
             let mut sent = 0;
             for &(at, len) in &stretches {
+                self.forget_parts(from - start + at, from - start + at + len);
                 // SAFETY: as above; the stretch lies inside both.
                 unsafe { std::ptr::copy_nonoverlapping(now.as_ptr().add(at), self.data.add(from - start + at), len) };
+                self.forget_parts(from - start + at, from - start + at + len);
                 // After the bytes are in: a snapshot taken meanwhile is not current.
                 self.changed(from - start + at, from - start + at + len);
                 self.card_changed(from - start + at, from - start + at + len);
@@ -5870,6 +6175,31 @@ impl Shadow {
             }
             true
         })
+    }
+
+    /// With `VICTORY_REFRESH_PREFILTER` and the compare
+    /// ([`refresh_compare`]), of a copy in the card's memory: its part
+    /// hashes, made now if not yet. `None` for other copies: their side is
+    /// the buffer the card writes, which no hash could follow.
+    fn part_table(&self) -> Option<&crate::parthash::PartTable> {
+        if self.card.is_none() || crate::parthash::mode() == crate::parthash::Mode::Off || !refresh_compare() {
+            return None;
+        }
+        Some(self.parts.get_or_init(|| {
+            let table = crate::parthash::PartTable::new(self.start as usize, self.len as usize);
+            PART_TABLE_BYTES.fetch_add(table.bytes() as u64, Ordering::Relaxed);
+            table
+        }))
+    }
+
+    /// The copy's CPU side changes at offsets `[from, to)` outside a
+    /// compare: the hashes kept for those parts are forgotten. Called
+    /// before such a write and again after it ([`crate::parthash`]).
+    fn forget_parts(&self, from: usize, to: usize) {
+        if let Some(table) = self.parts.get() {
+            let start = self.start as usize;
+            table.forget(start + from, start + to);
+        }
     }
 
     /// Whether shaders read and write this copy in the card's own memory
@@ -6005,6 +6335,8 @@ impl Shadow {
         title.clear();
         title.resize(n, 0);
         let mut written = 0;
+        // The CPU's side changes below, in one branch or the other.
+        self.forget_parts(at, at + n);
         if crate::host::read_into((start + at) as *const u8, title) {
             // The stretch as read: what the card did not change is the
             // title's, and may have been written again since.
@@ -6031,6 +6363,7 @@ impl Shadow {
             // card wrote, as before.
             old.copy_from_slice(gpu);
         }
+        self.forget_parts(at, at + n);
         // The card's side and its "before" take the result.
         self.card_changed(at, at + n);
         written
@@ -6091,12 +6424,14 @@ impl Shadow {
         // title's, and may have been written again since.
         let as_read = (mapped && merge_race_on()).then(|| title.clone());
         let mut changed = false;
+        self.forget_parts(at, at + n);
         for (a, b) in outside(at, at + n, skip) {
             let (a, b) = (a - at, b - at);
             // Title memory that is not mapped: the CPU's side keeps what
             // the card wrote, as before; `title` is scratch then.
             changed |= merge_piece(&gpu[a..b], &mut held[a..b], &mut title[a..b]);
         }
+        self.forget_parts(at, at + n);
         if !mapped || !changed {
             return 0;
         }

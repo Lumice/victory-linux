@@ -5212,6 +5212,49 @@ fn late_line(frames: f64) {
             read / (1 << 20) as f64,
             taken / (1 << 20) as f64
         );
+        if crate::parthash::mode() != crate::parthash::Mode::Off {
+            use crate::parthash as ph;
+            let st = ph::take_stats().map(|n| n as f64 / frames);
+            let mb = |parts: f64| parts * ph::PART as f64 / (1 << 20) as f64;
+            tracing::info!(
+                "refresh prefilter per frame (VICTORY_REFRESH_PREFILTER={:?}): {:.1} MB of whole 4 KiB parts hashed, {:.1} MB \
+                 of them left by their hash; compared {:.1} MB with no hash kept, {:.1} MB with another, {:.1} MB that matched \
+                 (checks, dry runs), {:.1} MB taken; {:.1} MB looked at again in the frame; {:.0} parts not whole, {:.1} hashes \
+                 not kept (forgotten meanwhile); matches that differed: {:.2} per frame, {} since the start; tables {:.1} MB",
+                ph::mode(),
+                mb(st[ph::HASHED]),
+                mb(st[ph::SKIPPED]),
+                mb(st[ph::NO_HASH]),
+                mb(st[ph::OTHER_HASH]),
+                mb(st[ph::MATCH_COMPARED]),
+                mb(st[ph::TAKEN]),
+                mb(st[ph::AGAIN]),
+                st[ph::NOT_WHOLE],
+                st[ph::NOT_KEPT],
+                st[ph::WRONG],
+                ph::WRONG_EVER.load(Ordering::Relaxed),
+                crate::shadow::PART_TABLE_BYTES.load(Ordering::Relaxed) as f64 / (1 << 20) as f64,
+            );
+        }
+        if crate::shadow::compare_times() {
+            let (t, k) = crate::shadow::compare_times_taken();
+            let ms = |ns: u64| ns as f64 / 1e6 / frames;
+            let mb = |b: u64| b as f64 / (1 << 20) as f64 / frames;
+            tracing::info!(
+                "refresh compares timed per frame, all threads (VICTORY_REFRESH_COMPARE_TIMES=1): reading title memory {:.2} ms, \
+                 comparing (and hashing) and taking {:.2} ms, {:.0} stretches; bytes of pages taken before and written since: \
+                 {:.1} MB in copies in the card's memory, {:.1} MB in others; {:.1} MB of pages known only whole (guards, our \
+                 own writes), {:.1} MB of 4 KiB parts the kernel named; {:.1} MB of pages never taken, copied whole",
+                ms(t[0]),
+                ms(t[1]),
+                t[3] as f64 / frames,
+                mb(k[0]),
+                mb(k[1]),
+                mb(k[2]),
+                mb(k[3]),
+                mb(k[4]),
+            );
+        }
     }
 }
 
