@@ -3529,8 +3529,7 @@ mod tests {
     #[test]
     fn our_writes_open_only_their_parts() {
         use windows_sys::Win32::System::Memory::{
-            CreateFileMappingW, FILE_MAP_WRITE, MEMORY_BASIC_INFORMATION, MapViewOfFile, PAGE_READONLY,
-            UnmapViewOfFile, VirtualQuery,
+            CreateFileMappingW, FILE_MAP_WRITE, MEMORY_BASIC_INFORMATION, MapViewOfFile, PAGE_READONLY, VirtualQuery,
         };
         let protection = |at: usize| {
             // SAFETY: plain data filled in by the query.
@@ -3566,9 +3565,9 @@ mod tests {
         unsafe { ((view + 40_000) as *mut u8).write(9) };
         let w = guard(view, view + 2 * BLOCK).expect("view memory");
         assert_eq!(w.iter().map(|&v| noted_page(v)).collect::<Vec<_>>(), [(view / PAGE, WHOLE)]);
-        // SAFETY: our view.
-        unsafe { UnmapViewOfFile(windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS { Value: view as *mut _ }) };
-        title_memory_remapped(view, 2 * BLOCK);
+        // The view stays mapped: the journal keeps its notes, and a test that
+        // allocated at this address afterwards would find its pages written.
+        writing(view, 2 * BLOCK);
     }
 
     #[test]
@@ -3584,16 +3583,19 @@ mod tests {
         } as usize;
         assert_ne!(p, 0);
         let (start, end) = (p, p + 4 * PAGE);
-        let (_, before) = writes(start, end, false).expect("watched");
-        assert!(before.is_empty());
+        // The journal is the process's: a test that freed memory at this
+        // address left its notes, so only notes after this first asking
+        // are this test's.
+        let (first, _) = writes(start, end, false).expect("watched");
+        let ours = |notes: Vec<(usize, u64)>| notes.into_iter().filter(|&(_, w)| w > first).collect::<Vec<_>>();
         // SAFETY: committed pages of ours.
         unsafe { ((p + PAGE + 8) as *mut u8).write(1) };
         let (now, after) = writes(start, end, false).expect("watched");
-        assert_eq!(after, [(p / PAGE + 1, now)]);
+        assert_eq!(ours(after), [(p / PAGE + 1, now)]);
         // Another asker after the kernel's bit was cleared still sees it.
         let (later, again) = writes(p + PAGE, p + 2 * PAGE, false).expect("watched");
         assert!(later > now);
-        assert_eq!(again, [(p / PAGE + 1, now)]);
+        assert_eq!(ours(again), [(p / PAGE + 1, now)]);
         let mut plain = vec![0u8; PAGE];
         assert!(
             writes(
