@@ -5212,6 +5212,88 @@ fn late_line(frames: f64) {
             read / (1 << 20) as f64,
             taken / (1 << 20) as f64
         );
+        if crate::parthash::mode() != crate::parthash::Mode::Off {
+            use crate::parthash as ph;
+            let st = ph::take_stats().map(|n| n as f64 / frames);
+            let mb = |parts: f64| parts * ph::PART as f64 / (1 << 20) as f64;
+            tracing::info!(
+                "refresh prefilter per frame (VICTORY_REFRESH_PREFILTER={:?}): {:.1} MB of whole 4 KiB parts hashed, {:.1} MB \
+                 of them left by their hash; compared {:.1} MB with no hash kept, {:.1} MB with another, {:.1} MB that matched \
+                 (checks, dry runs), {:.1} MB taken; {:.1} MB looked at again in the frame; {:.0} parts not whole, {:.1} hashes \
+                 not kept (forgotten meanwhile); matches that differed: {:.2} per frame, {} since the start; tables {:.1} MB",
+                ph::mode(),
+                mb(st[ph::HASHED]),
+                mb(st[ph::SKIPPED]),
+                mb(st[ph::NO_HASH]),
+                mb(st[ph::OTHER_HASH]),
+                mb(st[ph::MATCH_COMPARED]),
+                mb(st[ph::TAKEN]),
+                mb(st[ph::AGAIN]),
+                st[ph::NOT_WHOLE],
+                st[ph::NOT_KEPT],
+                st[ph::WRONG],
+                ph::WRONG_EVER.load(Ordering::Relaxed),
+                crate::shadow::PART_TABLE_BYTES.load(Ordering::Relaxed) as f64 / (1 << 20) as f64,
+            );
+        }
+        if crate::shadow::compare_times() || crate::watch::part_notes() || crate::watch::own_part_notes() {
+            let p = crate::watch::part_stats().map(|n| n as f64 / frames);
+            let kb64 = |pages: f64| pages * 64.0 / 1024.0;
+            let kb4 = |parts: f64| parts * 4.0 / 1024.0;
+            tracing::info!(
+                "pages noted written per frame, by source (VICTORY_PART_NOTES={}): guards, blocks given back whole and \
+                 guarded again {:.1} MB, blocks still read-only (recheck, views mapped, the runtime's word) {:.1} MB, blocks \
+                 opened by parts {:.0} ({:.1} MB of parts); our writes opening parts {:.0}, title faults opening a part {:.0}; \
+                 our buffer copies (wrote) {:.1} MB whole, {:.1} MB of parts; our own views {:.1} MB whole, {:.1} MB of parts \
+                 (VICTORY_OWN_PART_NOTES={}); the recheck left {:.0} \
+                 of {:.0} blocks it looked at clean (one view, VICTORY_VIEW_RECHECK_ALIASED)",
+                u8::from(crate::watch::part_notes()),
+                kb64(p[0]),
+                kb64(p[1]),
+                p[2],
+                kb4(p[3]),
+                p[4],
+                p[5],
+                kb64(p[6]),
+                kb4(p[7]),
+                kb64(p[8]),
+                kb4(p[11]),
+                u8::from(crate::watch::own_part_notes()),
+                p[9],
+                p[10],
+            );
+        }
+        if crate::watch::journal_split() {
+            let [views, shared, told] = crate::watch::split_stats().map(|n| n as f64 / frames);
+            tracing::info!(
+                "the journal per frame (VICTORY_JOURNAL_SPLIT=1): {views:.0} view ranges asked ahead at submissions' \
+                 starts, {shared:.0} askings answered under the shared lock, {told:.0} writes told while view memory \
+                 stood asked (their ranges asked again)"
+            );
+        }
+        if crate::shadow::compare_times() {
+            tracing::info!(
+                "the refresh step's time per frame, by kind and thread (VICTORY_REFRESH_COMPARE_TIMES=1; ms/calls){}",
+                crate::reftime::line(frames)
+            );
+            let (t, k) = crate::shadow::compare_times_taken();
+            let ms = |ns: u64| ns as f64 / 1e6 / frames;
+            let mb = |b: u64| b as f64 / (1 << 20) as f64 / frames;
+            tracing::info!(
+                "refresh compares timed per frame, all threads (VICTORY_REFRESH_COMPARE_TIMES=1): reading title memory {:.2} ms, \
+                 comparing (and hashing) and taking {:.2} ms, {:.0} stretches; bytes of pages taken before and written since: \
+                 {:.1} MB in copies in the card's memory, {:.1} MB in others; {:.1} MB of pages known only whole (guards, our \
+                 own writes), {:.1} MB of 4 KiB parts the kernel named; {:.1} MB of pages never taken, copied whole",
+                ms(t[0]),
+                ms(t[1]),
+                t[3] as f64 / frames,
+                mb(k[0]),
+                mb(k[1]),
+                mb(k[2]),
+                mb(k[3]),
+                mb(k[4]),
+            );
+        }
     }
 }
 
@@ -7884,6 +7966,8 @@ impl Host {
         } else {
             (Vec::new(), Vec::new())
         };
+        crate::reftime::arm();
+        crate::reftime::in_step(true);
         for list in runs {
             list.run_deferred(&mut batch, &air, &air_gpu_copied);
             firsts.push(lists.len());
@@ -7893,6 +7977,7 @@ impl Host {
             lists.push(list.list.cast().ok());
         }
         batch.flush();
+        crate::reftime::in_step(false);
         laps.lap(6);
         crate::watch::ask_once_end();
         // The snapshots of the ranges shaders may write, if they were left
@@ -7927,6 +8012,27 @@ impl Host {
         }
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
+        }
+        // The stale-copy detector (`VICTORY_STALE_CHECK=1`, inside its
+        // window): what this submission reads, against title memory now.
+        if crate::stale::checking() {
+            let mut sending = crate::stale::Sending::default();
+            for list in runs {
+                for step in &list.deferred().copies {
+                    match step {
+                        Step::Refresh(shadow, address, len) => sending.refreshed.push((shadow.clone(), *address, *len)),
+                        Step::Copy(dst, _, len) => sending.changed.push((*dst, *dst + *len)),
+                        Step::GpuWrite(_, address, len, _) => sending.changed.push((*address, *address + *len)),
+                        Step::GpuCopy(g) => sending.changed.push((g.dst, g.dst + g.len)),
+                        Step::Texture(staging) => {
+                            let (memory, bytes) = staging.memory();
+                            sending.textures.push((std::sync::Arc::as_ptr(staging) as usize, memory, bytes));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            crate::stale::at_send(&sending);
         }
         let prepared = std::time::Instant::now();
         laps.lap(8);
@@ -10918,6 +11024,20 @@ impl HostList {
         let deferred = self.deferred();
         let copies = &deferred.copies;
         for (idx, step) in copies.iter().enumerate() {
+            let _step_timed = crate::reftime::span_of({
+                use crate::reftime::T;
+                match step {
+                    Step::Copy(..) => Some(T::StepCopy),
+                    Step::GpuCopy(_) => Some(T::StepGpuCopy),
+                    Step::Fill(..) => Some(T::StepFill),
+                    Step::Run(_) | Step::Host(_) => Some(T::StepRun),
+                    Step::GpuWrite(..) => Some(T::StepFlushOne),
+                    Step::Texture(_) => Some(T::StepTexture),
+                    Step::Plane(..) => Some(T::StepPlane),
+                    Step::CbvCheckSnapshot(_) => Some(T::StepCbv),
+                    _ => None,
+                }
+            });
             let (us, copied) = match step {
                 &Step::Copy(dst, src, len) => {
                     #[cfg(feature = "diagnostics")]
@@ -11325,6 +11445,7 @@ impl Batch {
         let started = std::time::Instant::now();
         let copied = shadow.update(from, to - from);
         if copied > 0 {
+            let _after = crate::reftime::span(crate::reftime::T::After);
             note_mirror_cpu_dirty(shadow, from, to);
         }
         let us = started.elapsed().as_micros() as u64;
@@ -11385,6 +11506,7 @@ impl Batch {
                 .filter(|r| !r.0.skip_ask_ahead(r.1, r.2))
                 .map(|r| (r.1, r.2))
                 .collect();
+            let _asking = crate::reftime::span(crate::reftime::T::FlushAsk);
             crate::watch::ask_ahead(&ranges);
             preparing(0, started.elapsed().as_micros() as u64);
         }
@@ -11403,12 +11525,15 @@ impl Batch {
                 .drain(..)
                 .map(|(shadow, from, to)| Box::new(move || Self::update(&shadow, from, to)) as Box<dyn FnOnce() + Send>)
                 .collect();
+            let wide = crate::reftime::span(crate::reftime::T::FlushWide);
             crate::shadow::wide_run(jobs);
+            drop(wide);
             let summed = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before);
             let over = summed.saturating_sub(started.elapsed().as_micros() as u64);
             PREPARING[0].fetch_sub(over, Ordering::Relaxed);
             crate::framelog::sub(crate::framelog::T::CopyUs, over);
         } else {
+            let _serial = crate::reftime::span(crate::reftime::T::FlushSerial);
             for (shadow, from, to) in self.refreshes.drain(..) {
                 Self::update(&shadow, from, to);
                 Self::brought(&mut self.current, &shadow, from, to);
@@ -11417,6 +11542,7 @@ impl Batch {
         if ahead {
             crate::watch::ask_ahead_done();
         }
+        let _textures = crate::reftime::span(crate::reftime::T::FlushTextures);
         self.refresh_textures();
     }
 
@@ -11575,7 +11701,7 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     }
     if title_dst {
         // The kernel writes the destination: it must not be guarded.
-        crate::watch::writing(dst as usize, len);
+        crate::watch::writing_ours(dst as usize, len);
     }
     #[cfg(feature = "diagnostics")]
     let moved = std::time::Instant::now();

@@ -69,6 +69,10 @@ pub mod object;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod page_writes;
 #[cfg_attr(not(windows), allow(dead_code))]
+mod parthash;
+#[cfg(windows)]
+mod reftime;
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) mod partial_minlod;
 pub mod pipeline;
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -99,6 +103,8 @@ pub mod shader_cache;
 mod memory;
 #[cfg(windows)]
 mod shadow;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod stale;
 #[cfg(windows)]
 mod tiles;
 #[cfg_attr(not(windows), allow(dead_code))]
