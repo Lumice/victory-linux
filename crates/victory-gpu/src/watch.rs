@@ -642,7 +642,31 @@ fn shared_answer(first: usize, last: usize, written: &mut Vec<(usize, u64)>) -> 
     if CHANGED_ANY.load(std::sync::atomic::Ordering::Acquire) {
         return None;
     }
-    shared_answer_in(&JOURNAL, first, last, written, views_seq_now)
+    shared_answer_in(&JOURNAL, first, last, written, views_seq_now, COPY_ASKING.get())
+}
+
+thread_local! {
+    /// This thread is asking for a host copy's refresh in a submission
+    /// ([`copy_asking`]): only such an asking is answered from the view
+    /// memory asked at the submission's start.
+    static COPY_ASKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` (a host copy's asking in a submission's refresh) with the view
+/// memory asked at the submission's start allowed to answer it.
+///
+/// Only those: what a submission's copies read was written before the
+/// submission, so before its asking (the `VICTORY_ASK_ONCE` rule). A
+/// texture's check (the submission's, or the heap worker's, which runs
+/// beside submissions and records lists of its own) asks the guards as
+/// without the switch, and sees every title store up to its check
+/// (ge-meeyao-refreshpre5-stale-r1: one texture read stale six times when
+/// such checks were answered from the start).
+pub(crate) fn copy_asking<R>(f: impl FnOnce() -> R) -> R {
+    let before = COPY_ASKING.replace(true);
+    let r = f();
+    COPY_ASKING.set(before);
+    r
 }
 
 /// [`shared_answer`] of `journal`, with the mapping numbers from `seq`
@@ -653,11 +677,13 @@ fn shared_answer_in(
     last: usize,
     written: &mut Vec<(usize, u64)>,
     seq: impl Fn() -> (u64, u64),
+    views_ok: bool,
 ) -> Option<u64> {
     let j = journal.read().unwrap_or_else(|e| e.into_inner());
     let inside = |r: &[(usize, usize)]| r.iter().any(|&(a, b)| a <= first && last <= b);
     let by_views = || {
-        !j.told_full
+        views_ok
+            && !j.told_full
             && j.views_seq == seq()
             && inside(&j.views_ahead)
             && !j.told.iter().any(|&(a, b)| a < last * PAGE && b > first * PAGE)
@@ -3821,28 +3847,31 @@ mod tests {
         let j = views_journal();
         let seq = || (3, 4);
         let mut w = Vec::new();
-        assert_eq!(shared_answer_in(&j, 140, 160, &mut w, seq), Some(7));
+        assert_eq!(shared_answer_in(&j, 140, 160, &mut w, seq, true), Some(7));
         assert_eq!(w, [(150, 6)]);
         w.clear();
-        assert_eq!(shared_answer_in(&j, 90, 120, &mut w, seq), None, "partly outside");
-        assert_eq!(shared_answer_in(&j, 140, 160, &mut w, || (3, 5)), None, "a mapping changed");
-        assert_eq!(shared_answer_in(&j, 140, 160, &mut w, || (4, 4)), None, "a remap");
+        assert_eq!(shared_answer_in(&j, 140, 160, &mut w, seq, false), None, "not a copy's asking");
+        w.clear();
+        assert_eq!(shared_answer_in(&j, 90, 120, &mut w, seq, true), None, "partly outside");
+        assert_eq!(shared_answer_in(&j, 140, 160, &mut w, || (3, 5), true), None, "a mapping changed");
+        assert_eq!(shared_answer_in(&j, 140, 160, &mut w, || (4, 4), true), None, "a remap");
         told_in(&j, 155 * PAGE + 10, 20);
-        assert_eq!(shared_answer_in(&j, 140, 160, &mut w, seq), None, "a told write inside");
-        assert_eq!(shared_answer_in(&j, 160, 170, &mut w, seq), Some(7), "beside it");
-        assert_eq!(shared_answer_in(&j, 156, 170, &mut w, seq), Some(7), "the told write's page ends at 156");
+        assert_eq!(shared_answer_in(&j, 140, 160, &mut w, seq, true), None, "a told write inside");
+        assert_eq!(shared_answer_in(&j, 160, 170, &mut w, seq, true), Some(7), "beside it");
+        assert_eq!(shared_answer_in(&j, 156, 170, &mut w, seq, true), Some(7), "the told write's page ends at 156");
         // Out of room: nothing is answered from the start any more.
         for k in 0..4 {
             told_in(&j, (180 + k) * PAGE, 1);
         }
         assert!(j.read().unwrap().told_full);
-        assert_eq!(shared_answer_in(&j, 160, 170, &mut w, seq), None);
+        assert_eq!(shared_answer_in(&j, 160, 170, &mut w, seq, true), None);
         // Write-watched memory asked ahead is answered as before.
         let mut k = Journal::new();
         k.ahead = vec![(10, 20)];
         k.ahead_asked = 9;
         let k = std::sync::RwLock::new(k);
-        assert_eq!(shared_answer_in(&k, 12, 14, &mut w, seq), Some(9));
+        assert_eq!(shared_answer_in(&k, 12, 14, &mut w, seq, true), Some(9));
+        assert_eq!(shared_answer_in(&k, 12, 14, &mut w, seq, false), Some(9), "any asking, as before");
     }
 
     /// Many readers and a writer that tells of writes: once `told_in` has
@@ -3875,7 +3904,7 @@ mod tests {
                     let was_told = told[page].load(Ordering::Acquire);
                     let notes_before = noted.load(Ordering::Acquire);
                     w.clear();
-                    let answer = shared_answer_in(&j, page, page + 1, &mut w, || (1, 1));
+                    let answer = shared_answer_in(&j, page, page + 1, &mut w, || (1, 1), true);
                     if was_told {
                         assert_eq!(answer, None, "page {page} answered after its write was told");
                     }
@@ -3931,7 +3960,7 @@ mod tests {
         let (first, last) = (view / PAGE, view / PAGE + 4);
         assert!(standing.iter().any(|&(a, b)| a <= first && last <= b), "{standing:?}");
         let mut w = Vec::new();
-        assert_eq!(shared_answer_in(&JOURNAL, first, last, &mut w, views_seq_now), Some(now));
+        assert_eq!(shared_answer_in(&JOURNAL, first, last, &mut w, views_seq_now, true), Some(now));
         assert_eq!(w.iter().find(|&&(p, _)| p == first + 2), Some(&(first + 2, now)), "noted at the asking: {w:?}");
         // Guarded again: a second write faults and leaves the block unclean
         // for the next asking, not for this one.
@@ -3939,7 +3968,7 @@ mod tests {
         unsafe { ((view + 2 * BLOCK + 16) as *mut u8).write(6) };
         // A told write in block 1 sends the range back to the guards.
         told_in(&JOURNAL, view + BLOCK + 100, 4);
-        assert_eq!(shared_answer_in(&JOURNAL, first, last, &mut w, views_seq_now), None);
+        assert_eq!(shared_answer_in(&JOURNAL, first, last, &mut w, views_seq_now, true), None);
         ask_once_end();
         assert!(JOURNAL.read().unwrap().views_ahead.is_empty());
         writing(view, 4 * BLOCK);

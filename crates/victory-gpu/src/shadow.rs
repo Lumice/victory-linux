@@ -5841,13 +5841,9 @@ impl Shadow {
             let mut detail = crate::guard_reentry::WatchProbeDetail::default();
             let mut written = WRITTEN.take();
             let asking = crate::reftime::span(crate::reftime::T::Ask);
-            let outcome = crate::watch::writes_into_detail(
-                from,
-                to,
-                true,
-                &mut written,
-                watch_log.then_some(&mut detail),
-            );
+            let outcome = crate::watch::copy_asking(|| {
+                crate::watch::writes_into_detail(from, to, true, &mut written, watch_log.then_some(&mut detail))
+            });
             drop(asking);
             match outcome {
                 crate::watch::WriteWatchResult::Watched { now, split_rescued } => {
