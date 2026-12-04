@@ -155,7 +155,7 @@ the example above:
 
 They hold the runtime switches used for the measurements above, without the
 maintainer's diagnostics. The 8 GB script reads the 12 GB one and then
-changes only the resolution and the pool patches. The switches you are most
+changes only the resolution; both keep the pool patches on. The switches you are most
 likely to change:
 
 | Variable | Meaning |
@@ -164,7 +164,7 @@ likely to change:
 | `VKD3D_CONFIG=descriptor_heap,pipeline_library_app_cache` | vkd3d-proton options the runtime needs; the second keeps pipelines across runs. |
 | `VKD3D_DISABLE_EXTENSIONS=VK_NV_raw_access_chains` | Turns off one NVIDIA Vulkan extension in vkd3d-proton, as upstream does. |
 | `VICTORY_RENDER_SCALE` | Internal 3D resolution as a fraction of the output: 1.0 is 1920×1080 on Series S (12 GB preset), 0.667 is 1280×720 (8 GB preset). |
-| `VICTORY_TITLE_POOL_PATCH=1`, `VICTORY_SERIES_S_POOL2_MB=2048`, `VICTORY_SERIES_S_RT_PAGES=11360` | Enlarge two of the game's fixed Series S memory pools so that render scale 1.0 fits. Without them, 1.0 stops when a pool runs out. The 8 GB preset leaves them off. |
+| `VICTORY_TITLE_POOL_PATCH=1`, `VICTORY_SERIES_S_POOL2_MB=2048`, `VICTORY_SERIES_S_RT_PAGES=11360` | Enlarge two of the game's fixed Series S memory pools so that render scale 1.0 fits. Without them, 1.0 stops when a pool runs out. Both presets keep them on: at 0.667 the unpatched Series S pool is about 96 % full and some boots crashed. They did not raise measured VRAM. |
 | `VICTORY_TEXTURE_DROP_MIPS=2` | Drops the two largest mip levels to save VRAM. Both presets use 2; 0 (full-size textures) has not been measured yet. |
 | `VICTORY_NO_WATCHDOG=1` | Turns off the game's 30-second GPU watchdog, which fires during slow loading. |
 | `VICTORY_PRESENT_QUEUE=1` | Presents from a queue of its own so the game's submissions do not wait behind Present. Set it to 0 if you see stale or torn frames. |
